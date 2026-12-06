@@ -77,6 +77,10 @@ Each stage ends with something you can see, feel or measure. Each stage can be u
 
 **Done when:** the adapter has been switched to WinUSB and back, and the controller works normally again.
 
+**Status: done (2026-12-05), and headless.** [gipbind](../tools/gipbind/README.md) switches both ways with no Device Manager and no replug, needing only one elevated run. After switching back, the controller reconnected by itself.
+- **The removal route is a trap.** Its first version restored the driver by removing the device and rescanning, which stranded the adapter until a physical replug.
+- **The working route** reinstalls Microsoft's driver node in place.
+
 ### Stage 1: Talk to the chip (`tools/gipdongle`, elevated console tool)
 
 - Open the adapter through WinUSB, using the USB device interface `{A5DCBF10-6530-11D2-901F-00C04FB951ED}`.
