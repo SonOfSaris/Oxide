@@ -1,0 +1,8 @@
+# Build output, logs and object files (tools\build.bat writes everything here)
+/build/
+
+# Visual Studio / editor clutter
+*.obj
+*.pdb
+*.ilk
+.vs/
