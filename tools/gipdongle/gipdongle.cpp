@@ -4,15 +4,20 @@
 // (045E:02E6, MediaTek MT76x2U). Talks to the adapter's chip through WinUSB
 // (run `gipbind winusb` first): reads the chip ID and MAC address from EFUSE,
 // starts Microsoft's firmware (warm reset, or a full upload after a cold
-// start), drives the adapter's LED, and logs events the chip sends.
+// start), drives the adapter's LED, and logs events the chip sends. Stage 2:
+// brings the radio up the way xone does (registers, key tables, calibration,
+// channel choice, beacon), turns pairing on, accepts controllers that
+// associate and logs the GIP packets they send.
 //
-// Register access, EFUSE reads, MCU command framing and the firmware upload
-// are ported from xone's transport/mt76.c:
+// Register access, EFUSE reads, MCU command framing, the firmware upload and
+// the radio init are ported from xone's transport/mt76.c; event, frame and
+// client handling from transport/dongle.c:
 //   Copyright (C) 2021 Severin von Wnuck-Lipinski <severinvonw@outlook.de>
 //   https://github.com/dlundqvist/xone (GPL-2.0-or-later)
 //
-//   gipdongle info                 chip ID, MAC, firmware state (read-only)
-//   gipdongle demo [--seconds N]   start firmware, LED sequence, log events
+//   gipdongle info                  chip ID, MAC, firmware state (read-only)
+//   gipdongle demo [--seconds N]    start firmware, LED sequence, log events
+//   gipdongle radio [--seconds N]   start firmware and radio, pair, log clients
 // See tools/gipdongle/README.md.
 
 #include "../common/gip.h"
@@ -21,8 +26,14 @@
 #include <setupapi.h>
 #include <winusb.h>
 
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cwchar>
+#include <deque>
+#include <map>
+#include <mutex>
 #include <thread>
 
 #pragma comment(lib, "winusb.lib")
@@ -70,6 +81,7 @@ constexpr uint16_t kEeMacAddr = 0x0004;
 // MCU messages: header = type | port | command | length, then payload padded
 // to 4 bytes, then a 4-byte zero trailer.
 constexpr uint32_t kMsgTypeCmd = 1u << 30;
+constexpr uint32_t kPortWlan = 0;
 constexpr uint32_t kPortCpuRx = 1;
 constexpr uint32_t kPortCpuTx = 2;
 constexpr uint32_t kCmdFunSetOp = 1;
@@ -77,6 +89,120 @@ constexpr uint32_t kCmdLedModeOp = 16;
 constexpr uint32_t kCmdPowerSavingOp = 20;
 constexpr uint32_t kFunQSelect = 1;
 constexpr uint32_t kRadioOn = 0x31;
+constexpr uint32_t kRadioOff = 0x30;
+
+// More MCU commands (Stage 2)
+constexpr uint32_t kCmdLoadCr = 2;
+constexpr uint32_t kCmdInitGainOp = 3;  // carries the commands of Microsoft's own firmware
+constexpr uint32_t kCmdBurstWrite = 8;
+constexpr uint32_t kCmdWowFeature = 24;
+constexpr uint32_t kCmdSwitchChannelOp = 30;
+constexpr uint32_t kCmdCalibrationOp = 31;
+constexpr uint32_t kRfBbpCr = 2;  // load_cr mode
+constexpr uint32_t kMcuMemmapWlan = 0x410000;
+constexpr uint32_t kCalTempSensor = 2, kCalRxdcoc = 3, kCalRc = 4;
+constexpr uint32_t kWowEnable = 0x01, kWowTraffic = 0x03, kWowToFirmware = 0x00;
+
+// Commands of Microsoft's adapter firmware (xone_mt76_ms_command)
+constexpr uint32_t kMsSetMacAddress = 0x00;
+constexpr uint32_t kMsAddClient = 0x01;
+constexpr uint32_t kMsRemoveClient = 0x02;
+constexpr uint32_t kMsSetIdleTime = 0x05;
+constexpr uint32_t kMsSetChanCandidates = 0x07;
+
+// MAC and baseband registers (xone's mt76_defs.h)
+constexpr uint32_t kCmbCtrl = 0x0020;
+constexpr uint32_t kLdoCtrl1 = 0x0070;
+constexpr uint32_t kXoCtrl5 = 0x0114;
+constexpr uint32_t kXoCtrl5C2Val = 0x7F00;
+constexpr uint32_t kXoCtrl6 = 0x0118;
+constexpr uint32_t kXoCtrl6C2Ctrl = 0x7F00;
+constexpr uint32_t kWpdmaGloCfg = 0x0208;
+constexpr uint32_t kWmmAifsn = 0x0214, kWmmCwmin = 0x0218, kWmmCwmax = 0x021c;
+constexpr uint32_t kUsbDmaCfg = 0x0238;
+constexpr uint32_t kTsoCtrl = 0x0250;
+constexpr uint32_t kPbfSysCtrl = 0x0400, kPbfCfg = 0x0404, kPbfTxMaxPcnt = 0x0408;
+constexpr uint32_t kRfBypass0 = 0x0504, kRfSetting0 = 0x050c;
+constexpr uint32_t kFceL2Stuff = 0x080c;
+constexpr uint32_t kPauseEnableControl1 = 0x0a38;
+constexpr uint32_t kMacSysCtrl = 0x1004;
+constexpr uint32_t kMacSysResetCsr = 1u << 0, kMacSysResetBbp = 1u << 1;
+constexpr uint32_t kMacSysEnableTx = 1u << 2, kMacSysEnableRx = 1u << 3;
+constexpr uint32_t kMacAddrDw0 = 0x1008, kMacBssidDw0 = 0x1010;
+constexpr uint32_t kMaxLenCfg = 0x1018;
+constexpr uint32_t kAmpduMaxLen20M1S = 0x1030, kAmpduMaxLen20M2S = 0x1034;
+constexpr uint32_t kXifsTimeCfg = 0x1100, kBkoffSlotCfg = 0x1104, kChTimeCfg = 0x110c;
+constexpr uint32_t kBeaconTimeCfg = 0x1114;
+// BEACON_TX | TBTT_EN | SYNC_MODE (AP) | TIMER_EN | interval 0x640
+constexpr uint32_t kBeaconTimeOn = (1u << 20) | (1u << 19) | (3u << 17) | (1u << 16) | 0x0640;
+constexpr uint32_t kPwrPinCfg = 0x1204;
+constexpr uint32_t kRfPaModeAdj0 = 0x1228, kRfPaModeAdj1 = 0x122c;
+constexpr uint32_t kDacclkEnDlyCfg = 0x1264;
+constexpr uint32_t kEdcaCfgBase = 0x1300;
+constexpr uint32_t kTxPinCfg = 0x1328, kTxSwCfg0 = 0x1330, kTxSwCfg1 = 0x1334;
+constexpr uint32_t kTxopCtrlCfg = 0x1340, kTxRtsCfg = 0x1344, kTxTimeoutCfg = 0x1348, kTxRetryCfg = 0x134c;
+constexpr uint32_t kCckProtCfg = 0x1364, kOfdmProtCfg = 0x1368, kMm20ProtCfg = 0x136c;
+constexpr uint32_t kGf20ProtCfg = 0x1374, kGf40ProtCfg = 0x1378;
+constexpr uint32_t kExpAckTime = 0x1380;
+constexpr uint32_t kTx0RfGainCorr = 0x13a0, kTx1RfGainCorr = 0x13a4;
+constexpr uint32_t kTxAlcCfg2 = 0x13a8, kTxAlcCfg3 = 0x13ac, kTxAlcCfg0 = 0x13b0, kTxAlcCfg4 = 0x13c0;
+constexpr uint32_t kTxProtCfg6 = 0x13e0, kTxProtCfg7 = 0x13e4, kTxProtCfg8 = 0x13e8;
+constexpr uint32_t kPifsTxCfg = 0x13ec;
+constexpr uint32_t kRxFiltrCfg = 0x1400;
+constexpr uint32_t kRxFilterPairing = 0x014f13;  // promiscuous
+constexpr uint32_t kRxFilterNormal = 0x017f17;
+constexpr uint32_t kAutoRspCfg = 0x1404, kLegacyBasicRate = 0x1408, kHtBasicRate = 0x140c;
+constexpr uint32_t kExtCcaCfg = 0x141c;
+constexpr uint32_t kPnPadMode = 0x150c;
+constexpr uint32_t kTxopHldrEt = 0x1608;
+constexpr uint32_t kBbpAgcBase = 0x2300;
+
+// Chip memory reached with burst writes
+constexpr uint32_t kWcidAddrBase = 0x1800;  // 8 bytes per WCID
+constexpr uint32_t kWcidKeyBase = 0x8000;   // 32 bytes per WCID
+constexpr uint32_t kWcidIvBase = 0xa000;    // 8 bytes per WCID
+constexpr uint32_t kWcidAttrBase = 0xa800;  // 4 bytes per WCID
+constexpr uint32_t kSkeyBase0 = 0xac00, kSkeyBase1 = 0xb400;
+constexpr uint32_t kSkeyModeBase0 = 0xb000, kSkeyModeBase1 = 0xb3f0;
+constexpr uint32_t kBeaconBase = 0xc000;
+
+// EFUSE offsets
+constexpr uint16_t kEeXtalTrim1 = 0x003a;
+constexpr uint16_t kEeXtalTrim2 = 0x009e;
+constexpr uint16_t kEeTxPower2G = 0x0056;
+constexpr uint16_t kEeTxPower5G = 0x0062;
+constexpr uint16_t kTxPowerGroupSize5G = 5;
+
+// TXWI (transmit descriptor) fields
+constexpr uint16_t kTxwiFlagsTs = 1u << 3;                   // insert a beacon timestamp
+constexpr uint16_t kTxwiFlagsMpduDensity4 = 5u << 5;         // IEEE80211_HT_MPDU_DENSITY_4
+constexpr uint16_t kTxwiRateOfdm = 1u << 13;                 // PHY type OFDM
+constexpr uint8_t kTxwiAckReq = 1u << 0, kTxwiAckNseq = 1u << 1;
+// TXD info for 802.11 frames: port WLAN, queue EDCA, WIV, 802.11
+constexpr uint32_t kTxdWlanFrame = (2u << 25) | (1u << 24) | (1u << 19);
+
+// RXWI (receive descriptor)
+constexpr size_t kRxwiLen = 32;
+constexpr uint32_t kRxinfoL2Pad = 1u << 14;
+
+// 802.11 frame control values
+constexpr uint16_t kFcTypeSubtype = 0x00FC;
+constexpr uint16_t kFcAssocReq = 0x0000, kFcAssocResp = 0x0010, kFcBeacon = 0x0080, kFcDisassoc = 0x00A0;
+constexpr uint16_t kFcQosData = 0x0088;
+constexpr uint16_t kFcReserved = 0x0070;  // management, reserved subtype: Microsoft's client commands
+constexpr uint16_t kFcProtected = 0x4000;
+constexpr uint8_t kWlanReserved = 0x70;
+
+// Client commands inside reserved frames (xone_mt76_client_command)
+constexpr uint8_t kClientPairReq = 0x01, kClientPairResp = 0x02, kClientEnableEncryption = 0x10;
+
+// MCU events (port CPU_RX)
+constexpr uint32_t kEvtButton = 0x04, kEvtChannels = 0x0a, kEvtPacketRx = 0x0c, kEvtCoredump = 0x0d,
+                   kEvtClientLost = 0x0e;
+
+constexpr int kMaxClients = 16;  // WCIDs 1..16
+constexpr ULONGLONG kPairingMs = 60000;
+constexpr ULONGLONG kPairScanMs = 2000;
 
 // LED-related registers, read back after LED commands as evidence.
 constexpr uint32_t kLedRegs[] = {0x0770, 0x0774, 0x077c, 0x0780, 0x0784, 0x0788, 0x078c, 0x0790, 0x102c};
@@ -90,8 +216,10 @@ constexpr char kFwSha256[] = "080ce4091e53a4ef3e5fe29939f51fd91f46d6a88be6d67eb6
 
 // Endpoints
 constexpr UCHAR kEpOut = 0x04;
-constexpr UCHAR kEpInEvents = 0x85;
+constexpr UCHAR kEpInEvents = 0x85;  // MCU events
+constexpr UCHAR kEpInWlan = 0x84;    // received 802.11 frames
 constexpr ULONG kEventBufLen = 0x0654;
+constexpr ULONG kWlanBufLen = 0x8400;
 
 enum Led : uint32_t { kLedBlink = 0, kLedOn = 1, kLedOff = 2 };
 
@@ -175,6 +303,7 @@ public:
         WinUsb_SetPipePolicy(usb_, kEpOut, PIPE_TRANSFER_TIMEOUT, sizeof timeout, &timeout);
         ULONG readTimeout = 200;
         WinUsb_SetPipePolicy(usb_, kEpInEvents, PIPE_TRANSFER_TIMEOUT, sizeof readTimeout, &readTimeout);
+        WinUsb_SetPipePolicy(usb_, kEpInWlan, PIPE_TRANSFER_TIMEOUT, sizeof readTimeout, &readTimeout);
         return true;
     }
 
@@ -252,14 +381,37 @@ public:
         return true;
     }
 
-    bool SendCommand(uint32_t cmd, const void* payload, size_t n) {
+    // Header with the padded length, payload padded to 4 bytes, 4-byte zero trailer.
+    bool SendMessage(uint32_t info, const void* payload, size_t n) {
         size_t len = (n + 3) & ~size_t(3);
         std::vector<uint8_t> msg(4 + len + 4, 0);
-        uint32_t info = kMsgTypeCmd | (kPortCpuTx << 27) | ((cmd & 0x7F) << 20) | uint32_t(len & 0xFFFF);
+        info |= uint32_t(len & 0xFFFF);
         memcpy(msg.data(), &info, 4);
         if (n) memcpy(msg.data() + 4, payload, n);
         ULONG done = 0;
         return WinUsb_WritePipe(usb_, kEpOut, msg.data(), ULONG(msg.size()), &done, nullptr) && done == msg.size();
+    }
+
+    bool SendCommand(uint32_t cmd, const void* payload, size_t n) {
+        return SendMessage(kMsgTypeCmd | (kPortCpuTx << 27) | ((cmd & 0x7F) << 20), payload, n);
+    }
+
+    bool SendCommand(uint32_t cmd, const std::vector<uint8_t>& payload) {
+        return SendCommand(cmd, payload.data(), payload.size());
+    }
+
+    // Writes chip memory through the MCU (xone_mt76_write_burst).
+    bool WriteBurst(uint32_t offset, const void* data, size_t n) {
+        std::vector<uint8_t> p(4 + n);
+        uint32_t addr = offset + kMcuMemmapWlan;
+        memcpy(p.data(), &addr, 4);
+        memcpy(p.data() + 4, data, n);
+        return SendCommand(kCmdBurstWrite, p);
+    }
+
+    void FlushInPipes() {
+        WinUsb_FlushPipe(usb_, kEpInEvents);
+        WinUsb_FlushPipe(usb_, kEpInWlan);
     }
 
     bool SelectFunction(uint32_t func, uint32_t val) {
@@ -498,6 +650,690 @@ void EventReader(WINUSB_INTERFACE_HANDLE usb, std::atomic<bool>* stop, std::atom
 }
 
 // ---------------------------------------------------------------------------
+// Stage 2: radio, pairing and clients (xone's mt76.c and dongle.c)
+// ---------------------------------------------------------------------------
+
+void Put8(std::vector<uint8_t>* v, uint8_t x) { v->push_back(x); }
+void Put16(std::vector<uint8_t>* v, uint16_t x) {
+    v->push_back(uint8_t(x));
+    v->push_back(uint8_t(x >> 8));
+}
+void Put32(std::vector<uint8_t>* v, uint32_t x) {
+    for (int i = 0; i < 4; ++i) v->push_back(uint8_t(x >> (8 * i)));
+}
+void PutBytes(std::vector<uint8_t>* v, const uint8_t* p, size_t n) { v->insert(v->end(), p, p + n); }
+
+using Mac = std::array<uint8_t, 6>;
+
+std::string MacText(const uint8_t* m) {
+    char b[20];
+    snprintf(b, sizeof b, "%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]);
+    return b;
+}
+
+// 802.11 header with three addresses (24 bytes); duration and sequence are 0.
+void PutHeader(std::vector<uint8_t>* v, uint16_t fc, const uint8_t* a1, const uint8_t* a2, const uint8_t* a3) {
+    Put16(v, fc);
+    Put16(v, 0);
+    PutBytes(v, a1, 6);
+    PutBytes(v, a2, 6);
+    PutBytes(v, a3, 6);
+    Put16(v, 0);
+}
+
+// TXWI, the chip's transmit descriptor (20 bytes).
+void PutTxwi(std::vector<uint8_t>* v, uint16_t flags, uint8_t ackCtl, uint8_t wcid, uint16_t len) {
+    Put16(v, flags);
+    Put16(v, kTxwiRateOfdm);
+    Put8(v, ackCtl);
+    Put8(v, wcid);
+    Put16(v, len);
+    Put32(v, 0);  // iv
+    Put32(v, 0);  // eiv
+    Put32(v, 0);  // aid, txstream, ctl2, pktid
+}
+
+// Length of an 802.11 header, as ieee80211_hdrlen computes it; 0 for control frames.
+size_t HeaderLength(uint16_t fc) {
+    uint16_t type = fc & 0x000C;
+    if (type == 0x0000) return 24 + ((fc & 0x8000) ? 4 : 0);  // management (+HT control)
+    if (type != 0x0008) return 0;                             // control frames: not ours
+    size_t n = 24;
+    if ((fc & 0x0300) == 0x0300) n += 6;  // four addresses
+    if (fc & 0x0080) {                    // QoS
+        n += 2;
+        if (fc & 0x8000) n += 4;
+    }
+    return n;
+}
+
+struct Channel {
+    uint8_t index;
+    uint8_t band;
+    uint8_t bandwidth;  // 0 = 20 MHz, 1 = 40 MHz, 2 = 80 MHz
+    uint8_t group;      // 5 GHz calibration group
+    bool scan;
+    uint8_t power;
+};
+
+// xone's channel table: 2.4 GHz 1/6/11, then 5 GHz.
+constexpr Channel kChannels[] = {
+    {0x01, 1, 0, 0, true, 0},  {0x06, 2, 0, 0, true, 0},  {0x0b, 3, 0, 0, true, 0},  {0x24, 1, 1, 1, true, 0},
+    {0x28, 1, 1, 1, false, 0}, {0x2c, 2, 1, 1, true, 0},  {0x30, 2, 1, 1, false, 0}, {0x95, 1, 2, 5, true, 0},
+    {0x99, 1, 2, 5, false, 0}, {0x9d, 2, 2, 5, true, 0},  {0xa1, 2, 2, 5, false, 0}, {0xa5, 2, 2, 5, false, 0},
+};
+constexpr int kNumChannels = int(sizeof kChannels / sizeof kChannels[0]);
+
+const char* GipCommandName(uint8_t cmd) {
+    switch (cmd) {
+    case 0x01: return "ACKNOWLEDGE";
+    case 0x02: return "ANNOUNCE";
+    case 0x03: return "STATUS";
+    case 0x04: return "IDENTIFY";
+    case 0x05: return "POWER";
+    case 0x06: return "AUTHENTICATE";
+    case 0x07: return "VIRTUAL_KEY";
+    case 0x0a: return "LED";
+    case 0x1e: return "EXTENDED";
+    case 0x20: return "INPUT";
+    default: return "?";
+    }
+}
+
+// Messages from both IN pipes, handed to the main thread, which does all the sending.
+class Inbox {
+public:
+    void Push(std::vector<uint8_t> m) {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            q_.push_back(std::move(m));
+        }
+        cv_.notify_one();
+    }
+    bool Pop(std::vector<uint8_t>* m, DWORD waitMs) {
+        std::unique_lock<std::mutex> lock(mu_);
+        if (!cv_.wait_for(lock, std::chrono::milliseconds(waitMs), [this] { return !q_.empty(); })) return false;
+        *m = std::move(q_.front());
+        q_.pop_front();
+        return true;
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::vector<uint8_t>> q_;
+};
+
+void PipeReader(WINUSB_INTERFACE_HANDLE usb, UCHAR pipe, ULONG bufLen, std::atomic<bool>* stop, Inbox* inbox) {
+    std::vector<uint8_t> buf(bufLen);
+    while (!stop->load()) {
+        ULONG got = 0;
+        if (!WinUsb_ReadPipe(usb, pipe, buf.data(), bufLen, &got, nullptr)) {
+            DWORD e = GetLastError();
+            if (e == ERROR_SEM_TIMEOUT) continue;
+            if (!stop->load()) printf("  [reader for pipe %02X stopped: %s]\n", pipe, gip::ErrorText(e).c_str());
+            return;
+        }
+        if (got) inbox->Push(std::vector<uint8_t>(buf.begin(), buf.begin() + got));
+    }
+}
+
+class Radio {
+public:
+    explicit Radio(Dongle& d) : d_(d) {}
+
+    // xone_mt76_init_radio
+    bool Init() {
+        printf("Radio init (xone's sequence):\n");
+        return Step("select queue function", d_.SelectFunction(kFunQSelect, 1)) &&
+               Step("radio power on", d_.SetPowerMode(kRadioOn)) &&
+               Step("load RF and baseband registers", LoadCr(kRfBbpCr)) &&
+               Step("MAC registers", InitRegisters()) && Step("clear key tables", ClearKeys()) &&
+               Step("crystal calibration", CalibrateCrystal()) && Step("MAC address", InitAddress()) &&
+               Step("idle time", SetIdleTime()) && Step("radio calibration", CalibrateRadio()) &&
+               Step("channel choice", InitChannels()) && (Sleep(1000), true) &&  // xone: mandatory delay
+               Step("normal traffic routing", SetWowTraffic(kWowToFirmware) && SetWowEnable(false)) &&
+               Step("beacon", SetPairing(false));
+    }
+
+    // xone_dongle_pairing_handler: beacon flag, LED, 60 s window, channel scan.
+    bool TogglePairing(bool enable) {
+        if (pairing_ == enable) return true;
+        if (!SetPairing(enable)) return false;
+        Led led = enable ? kLedBlink : (clients_.empty() ? kLedOff : kLedOn);
+        if (!d_.SetLed(led)) return false;
+        pairing_ = enable;
+        ULONGLONG now = GetTickCount64();
+        if (enable) {
+            lastWlanRx_ = now;
+            scanIdx_ = current_;
+            pairingEnds_ = now + kPairingMs;
+            nextScan_ = now + kPairScanMs;
+        }
+        printf("  %s pairing %s (LED %s)\n", Now().c_str(), enable ? "ON for 60 s" : "off",
+               led == kLedBlink ? "blinking" : led == kLedOn ? "on" : "off");
+        return true;
+    }
+
+    // Pairing timeout and xone's pairing scan: while pairing with no client, hop to
+    // the next channel every 2 s unless a frame arrived recently.
+    void Tick() {
+        if (!pairing_) return;
+        ULONGLONG now = GetTickCount64();
+        if (now >= pairingEnds_) {
+            TogglePairing(false);
+            return;
+        }
+        if (now < nextScan_) return;
+        nextScan_ = now + kPairScanMs;
+        if (!clients_.empty() || now < lastWlanRx_ + kPairScanMs) return;
+        int next = (scanIdx_ + 1) % kNumChannels;
+        if (SwitchChannel(channels_[next])) {
+            current_ = next;
+            ++channelHops_;
+        }
+        scanIdx_ = next;
+        lastWlanRx_ = now;
+    }
+
+    // xone_dongle_process_message
+    void HandleMessage(const uint8_t* p, size_t n) {
+        if (n < 8) return;
+        uint32_t info = gip::Rd32(p);
+        uint32_t port = (info >> 27) & 0x7, seq = (info >> 16) & 0xF, evt = (info >> 20) & 0xF;
+        if (seq == 0x01) return;  // command response
+        const uint8_t* body = p + 4;
+        size_t len = n - 8;  // minus header and trailer
+        if (port == kPortWlan) return HandleWlan(body, len);
+        if (port != kPortCpuRx) return;
+        switch (evt) {
+        case kEvtButton:
+            printf("  %s EVENT: pair button pressed%s\n", Now().c_str(), pairing_ ? " (pairing is already on)" : "");
+            if (pairing_) lastWlanRx_ = GetTickCount64();
+            TogglePairing(true);
+            return;
+        case kEvtPacketRx:
+            return HandleWlan(body, len);
+        case kEvtClientLost:
+            if (len < 1) return;
+            if (!clients_.count(body[0])) {  // e.g. a slot Microsoft's driver used before the warm start
+                ++lostEmpty_;
+                return;
+            }
+            printf("  %s EVENT: client lost (wcid %u)\n", Now().c_str(), body[0]);
+            RemoveClient(body[0]);
+            return;
+        default:
+            if (++otherEvents_[evt] <= 3)
+                printf("  %s EVENT: type 0x%02X %s (%zu bytes): %s\n", Now().c_str(), evt,
+                       evt == kEvtChannels ? "CHANNELS" : evt == kEvtCoredump ? "COREDUMP (firmware crash)" : "",
+                       len, Hex(body, len > 32 ? 32 : len).c_str());
+        }
+    }
+
+    void Shutdown() {
+        for (auto it = clients_.begin(); it != clients_.end();) RemoveClient((it++)->first);
+        TogglePairing(false);
+        d_.SetLed(kLedOff);
+    }
+
+    void PrintSummary() const {
+        printf("Summary:\n  channel %u, %d channel hops while pairing\n", channels_[current_].index, channelHops_);
+        printf("  clients connected now: %zu; associations accepted: %d\n", clients_.size(), associations_);
+        for (const auto& kv : gipCounts_)
+            printf("  GIP %-12s from controllers: %d\n", GipCommandName(kv.first), kv.second);
+        if (encrypted_) printf("  encrypted frames (not readable yet): %d\n", encrypted_);
+        printf("  other frames ignored: %d (truncated/loopback: %d)\n", otherFrames_, truncated_);
+        if (lostEmpty_) printf("  client-lost reports for slots with no client: %d\n", lostEmpty_);
+        for (const auto& kv : otherEvents_) printf("  other events of type 0x%02X: %d\n", kv.first, kv.second);
+    }
+
+private:
+    static bool Step(const char* what, bool ok) {
+        printf("  %-32s %s\n", what, ok ? "ok" : ("FAILED: " + Err()).c_str());
+        return ok;
+    }
+
+    bool LoadCr(uint32_t mode) {
+        uint8_t msg[4] = {uint8_t(mode), 0, 0, 0};
+        return d_.SendCommand(kCmdLoadCr, msg, sizeof msg);
+    }
+
+    bool Calibrate(uint32_t what, uint32_t val) {
+        uint32_t p[2] = {what, val};
+        return d_.SendCommand(kCmdCalibrationOp, p, sizeof p);
+    }
+
+    bool SendMs(uint32_t cmd, const void* data, size_t n) {
+        std::vector<uint8_t> p;
+        Put32(&p, cmd);
+        PutBytes(&p, static_cast<const uint8_t*>(data), n);
+        return d_.SendCommand(kCmdInitGainOp, p);
+    }
+
+    bool InitRegisters() {
+        static const std::pair<uint32_t, uint32_t> kInit[] = {
+            {kMacSysCtrl, kMacSysResetBbp | kMacSysResetCsr},
+            {kUsbDmaCfg, 0},
+            {kMacSysCtrl, 0},
+            {kPwrPinCfg, 0},
+            {kLdoCtrl1, 0x6b006464},
+            {kWpdmaGloCfg, 0x70},
+            {kWmmAifsn, 0x2273},
+            {kWmmCwmin, 0x2344},
+            {kWmmCwmax, 0x34aa},
+            {kFceDmaAddr, 0x041200},  // xone writes this one without the CFG flag
+            {kTsoCtrl, 0},
+            {kPbfSysCtrl, 0x080c00},
+            {kPbfTxMaxPcnt, 0x1fbf1f1f},
+            {kFcePseCtrl, 0x01},
+            {kMacSysCtrl, kMacSysEnableRx | kMacSysEnableTx},
+            {kAutoRspCfg, 0x13},
+            {kMaxLenCfg, 0x3e3fff},
+            {kAmpduMaxLen20M1S, 0xfffc9855},
+            {kAmpduMaxLen20M2S, 0xff},
+            {kBkoffSlotCfg, 0x0109},
+            {kPwrPinCfg, 0},
+            {kEdcaCfgBase + 0, 0x064320},
+            {kEdcaCfgBase + 4, 0x0a4700},
+            {kEdcaCfgBase + 8, 0x043238},
+            {kEdcaCfgBase + 12, 0x03212f},
+            {kTxPinCfg, 0x150f0f},
+            {kTxSwCfg0, 0x101001},
+            {kTxSwCfg1, 0x010000},
+            {kTxopCtrlCfg, 0x10583f},
+            {kTxTimeoutCfg, 0x0a0f90},
+            {kTxRetryCfg, 0x47d01f0f},
+            {kCckProtCfg, 0x03f40003},
+            {kOfdmProtCfg, 0x03f40003},
+            {kMm20ProtCfg, 0x01742004},
+            {kGf20ProtCfg, 0x01742004},
+            {kGf40ProtCfg, 0x03f42084},
+            {kExpAckTime, 0x2c00dc},
+            {kTxAlcCfg2, 0x22160a00},
+            {kTxAlcCfg3, 0x22160a76},
+            {kTxAlcCfg0, 0x3f3f1818},
+            {kTxAlcCfg4, 0x0606},
+            {kPifsTxCfg, 0x060fff},
+            {kRxFiltrCfg, kRxFilterNormal},
+            {kLegacyBasicRate, 0x017f},
+            {kHtBasicRate, 0x8003},
+            {kPnPadMode, 0x02},
+            {kTxopHldrEt, 0x02},
+            {kTxProtCfg6, 0xe3f42004},
+            {kTxProtCfg7, 0xe3f42084},
+            {kTxProtCfg8, 0xe3f42104},
+            {kDacclkEnDlyCfg, 0},
+            {kRfPaModeAdj0, 0xee000000},
+            {kRfPaModeAdj1, 0xee000000},
+            {kTx0RfGainCorr, 0x0f3c3c3c},
+            {kTx1RfGainCorr, 0x0f3c3c3c},
+            {kPbfCfg, 0x1efebcf5},
+            {kPauseEnableControl1, 0x0a},
+            {kRfBypass0, 0x7f000000},
+            {kRfSetting0, 0x1a800000},
+            {kXifsTimeCfg, 0x33a40e0a},
+            {kFceL2Stuff, 0x03ff0223},
+            {kTxRtsCfg, 0},
+            {kBeaconTimeCfg, 0x0640},
+            {kExtCcaCfg, 0xf0e4},
+            {kChTimeCfg, 0x015f},
+        };
+        for (const auto& r : kInit)
+            if (!d_.Write(r.first, r.second)) return false;
+        return true;
+    }
+
+    bool ClearRange(uint32_t start, uint32_t len) {
+        static const uint8_t kZero[32] = {};
+        while (len) {
+            uint32_t n = len < 32 ? len : 32;
+            if (!d_.WriteBurst(start, kZero, n)) return false;
+            start += n;
+            len -= n;
+        }
+        return true;
+    }
+
+    // The WCID and shared key tables hold random data after power-up; a stale
+    // pairwise key makes the chip drop the controller's plaintext announce.
+    bool ClearKeys() {
+        for (uint32_t i = 0; i <= kMaxClients; ++i)
+            if (!ClearRange(kWcidAttrBase + i * 4, 4) || !ClearRange(kWcidIvBase + i * 8, 8) ||
+                !ClearRange(kWcidKeyBase + i * 32, 32))
+                return false;
+        return ClearRange(kSkeyBase0, 8 * 4 * 32) && ClearRange(kSkeyBase1, 8 * 4 * 32) &&
+               ClearRange(kSkeyModeBase0, 4 * 4) && ClearRange(kSkeyModeBase1, 4 * 4);
+    }
+
+    bool CalibrateCrystal() {
+        uint8_t trim[4] = {};
+        if (!d_.ReadEfuse(kEeXtalTrim2, trim, 4)) return false;
+        uint16_t val = uint16_t((trim[3] << 8) | trim[2]);
+        int8_t offset = int8_t(val & 0x7F);
+        if ((val & 0xff) == 0xff)
+            offset = 0;
+        else if (val & 0x80)
+            offset = int8_t(-offset);
+        val >>= 8;
+        if (!val || val == 0xff) {
+            if (!d_.ReadEfuse(kEeXtalTrim1, trim, 4)) return false;
+            val = uint16_t(((trim[3] << 8) | trim[2]) & 0xff);
+            if (!val || val == 0xff) val = 0x14;
+        }
+        val = uint16_t((val & 0x7F) + offset);
+        uint32_t ctrl = 0;
+        return d_.Read(kXoCtrl5 | kTypeCfg, &ctrl) &&
+               d_.Write(kXoCtrl5 | kTypeCfg, (ctrl & ~kXoCtrl5C2Val) | (uint32_t(val) << 8)) &&
+               d_.Write(kXoCtrl6 | kTypeCfg, kXoCtrl6C2Ctrl) && d_.Write(kCmbCtrl, 0x0091a7ff);
+    }
+
+    bool InitAddress() {
+        if (!d_.ReadEfuse(kEeMacAddr, addr_.data(), 6)) return false;
+        if (addr_[0] != 0x62) {  // controllers only connect to 62:45:bx:xx:xx:xx
+            addr_[0] = 0x62;
+            addr_[1] = 0x45;
+            addr_[2] = 0xbd;
+        }
+        printf("  %-32s %s\n", "address", MacText(addr_.data()).c_str());
+        return d_.WriteBurst(kMacAddrDw0, addr_.data(), 6) && d_.WriteBurst(kMacBssidDw0, addr_.data(), 6) &&
+               SendMs(kMsSetMacAddress, addr_.data(), 6);
+    }
+
+    bool SetIdleTime() {
+        uint32_t t = 64;  // keeps idle controllers from disconnecting
+        return SendMs(kMsSetIdleTime, &t, sizeof t);
+    }
+
+    bool CalibrateRadio() {
+        return d_.Write(kBbpAgcBase + (8 << 2), 0x18365efa) && d_.Write(kBbpAgcBase + (9 << 2), 0x18365efa) &&
+               d_.Write(kMacSysCtrl, 0) && d_.Write(kRfBypass0, 0) && d_.Write(kRfSetting0, 0) &&
+               Calibrate(kCalTempSensor, 0) && Calibrate(kCalRxdcoc, 1) && Calibrate(kCalRc, 0) &&
+               d_.Write(kMacSysCtrl, kMacSysEnableRx | kMacSysEnableTx);
+    }
+
+    bool SwitchChannel(const Channel& c) {
+        uint8_t msg[20] = {};
+        msg[0] = c.index;
+        msg[4] = 0x01;  // TX and RX stream 1 (le16 0x0101)
+        msg[5] = 0x01;
+        msg[16] = c.bandwidth;
+        msg[17] = c.power;
+        msg[18] = uint8_t(c.scan ? 1 : 0);
+        return d_.SendCommand(kCmdSwitchChannelOp, msg, sizeof msg);
+    }
+
+    bool ChannelPower(Channel* c) {
+        uint16_t addr = kEeTxPower2G;
+        int idx = 4;
+        if (c->bandwidth != 0) {
+            addr = uint16_t(kEeTxPower5G + c->group * kTxPowerGroupSize5G);
+            idx = 5;
+        }
+        uint8_t entry[8] = {};
+        if (!d_.ReadEfuse(addr, entry, sizeof entry)) return false;
+        uint8_t target = entry[idx], offset = entry[idx + c->band];
+        if (offset & 0x80)
+            c->power = uint8_t((offset & 0x40) ? target + (offset & 0x3F) : target - (offset & 0x3F));
+        else
+            c->power = target;
+        return true;
+    }
+
+    bool InitChannels() {
+        if (!d_.Write(kRxFiltrCfg, kRxFilterPairing)) return false;
+        memcpy(channels_, kChannels, sizeof channels_);
+        current_ = -1;
+        int pow = 0;
+        printf("  %-32s", "channel power:");
+        for (int i = 0; i < kNumChannels; ++i) {
+            if (!ChannelPower(&channels_[i]) || !SwitchChannel(channels_[i])) return false;
+            printf(" %u=%u", channels_[i].index, channels_[i].power);
+            if (channels_[i].power > pow) {  // the first channel with the highest power
+                current_ = i;
+                pow = channels_[i].power;
+            }
+        }
+        printf("\n");
+        if (current_ < 0) current_ = kNumChannels - 1;
+        printf("  %-32s %u\n", "chosen channel", channels_[current_].index);
+        Channel& c = channels_[current_];
+        if (!d_.Write(kRxFiltrCfg, kRxFilterNormal)) return false;
+        c.scan = true;
+        if (!SwitchChannel(c) || !d_.SetPowerMode(kRadioOff)) return false;
+        Sleep(50);
+        if (!d_.SetPowerMode(kRadioOn)) return false;
+        c.scan = false;
+        if (!SwitchChannel(c)) return false;
+        // Candidates: 1, the chosen channel, then the other 11.
+        std::vector<uint8_t> p;
+        Put32(&p, 1);
+        Put32(&p, c.index);
+        Put32(&p, uint32_t(kNumChannels - 1));
+        for (int i = 0; i < kNumChannels; ++i)
+            if (channels_[i].index != c.index) Put32(&p, channels_[i].index);
+        return SendMs(kMsSetChanCandidates, p.data(), p.size());
+    }
+
+    bool SetWowTraffic(uint32_t traffic) {
+        std::vector<uint8_t> p;
+        Put32(&p, kWowTraffic);
+        Put8(&p, uint8_t(traffic));
+        return d_.SendCommand(kCmdWowFeature, p);
+    }
+
+    bool SetWowEnable(bool enable) {
+        std::vector<uint8_t> p;
+        Put32(&p, kWowEnable);
+        Put8(&p, uint8_t(enable ? 1 : 0));
+        Put8(&p, channels_[current_].index);
+        return d_.SendCommand(kCmdWowFeature, p);
+    }
+
+    // The beacon advertises the adapter; its vendor element carries the pairing flag and channel.
+    bool WriteBeacon(bool pair) {
+        static const uint8_t kBroadcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+        std::vector<uint8_t> frame;
+        PutHeader(&frame, kFcBeacon, kBroadcast, addr_.data(), addr_.data());
+        Put32(&frame, 0);  // timestamp (filled in by the chip)
+        Put32(&frame, 0);
+        Put16(&frame, 100);     // beacon interval
+        Put16(&frame, 0xc631);  // capability info, as Microsoft's driver sends it
+        const uint8_t ie[20] = {0x00, 0x00, 0xdd, 0x10, 0x00, 0x50, 0xf2, 0x11, 0x01, 0x10, uint8_t(pair ? 1 : 0),
+                                0xa5, 0x30, 0x99, channels_[current_].index, 0x00, 0x00, 0x00, 0x00, 0x00};
+        PutBytes(&frame, ie, sizeof ie);
+        std::vector<uint8_t> b;
+        PutTxwi(&b, kTxwiFlagsTs, kTxwiAckNseq, 0, uint16_t(frame.size()));
+        PutBytes(&b, frame.data(), frame.size());
+        return d_.WriteBurst(kBeaconBase, b.data(), b.size());
+    }
+
+    bool SetPairing(bool enable) {
+        return d_.Write(kRxFiltrCfg, enable ? kRxFilterPairing : kRxFilterNormal) && WriteBeacon(enable) &&
+               d_.Write(kBeaconTimeCfg, kBeaconTimeOn);
+    }
+
+    bool SendWlan(const std::vector<uint8_t>& frame) {
+        std::vector<uint8_t> p;
+        PutTxwi(&p, kTxwiFlagsMpduDensity4, kTxwiAckReq, 0xff, uint16_t(frame.size()));
+        PutBytes(&p, frame.data(), frame.size());
+        return d_.SendMessage(kTxdWlanFrame, p.data(), p.size());
+    }
+
+    // xone_dongle_add_client + xone_mt76_associate_client
+    void AddClient(const uint8_t* addr) {
+        Mac mac;
+        memcpy(mac.data(), addr, 6);
+        for (const auto& kv : clients_)
+            if (kv.second == mac) return;  // already has a WCID
+        int wcid = 0;
+        for (int i = 1; i <= kMaxClients && !wcid; ++i)
+            if (!clients_.count(uint8_t(i))) wcid = i;
+        if (!wcid) {
+            printf("  %s no free client slot for %s\n", Now().c_str(), MacText(addr).c_str());
+            return;
+        }
+        std::vector<uint8_t> resp;
+        PutHeader(&resp, kFcAssocResp, addr, addr_.data(), addr_.data());
+        Put16(&resp, 0);       // capability info
+        Put16(&resp, 0x0110);  // status code, as Microsoft's driver sends it
+        Put16(&resp, 0x0f00);  // association ID
+        for (int i = 0; i < 8; ++i) Put8(&resp, 0);
+        const uint8_t add[8] = {uint8_t(wcid - 1), 0x00, 0x00, 0x00, 0x40, 0x1f, 0x00, 0x00};
+        bool ok = d_.WriteBurst(kWcidAddrBase + uint32_t(wcid) * 8, addr, 6) && SendMs(kMsAddClient, add, sizeof add) &&
+                  SendWlan(resp) && (pairing_ || d_.SetLed(kLedOn));
+        printf("  %s ASSOCIATION from %s -> wcid %d: %s\n", Now().c_str(), MacText(addr).c_str(), wcid,
+               ok ? "accepted" : ("FAILED: " + Err()).c_str());
+        if (!ok) return;
+        clients_[uint8_t(wcid)] = mac;
+        ++associations_;
+    }
+
+    // xone_dongle_remove_client + xone_mt76_remove_client
+    void RemoveClient(uint8_t wcid) {
+        auto it = clients_.find(wcid);
+        if (it == clients_.end()) return;
+        printf("  %s client %s (wcid %u) removed\n", Now().c_str(), MacText(it->second.data()).c_str(), wcid);
+        clients_.erase(it);
+        static const uint8_t kZero[32] = {};
+        const uint8_t data[4] = {uint8_t(wcid - 1), 0, 0, 0};
+        if (!SendMs(kMsRemoveClient, data, sizeof data) || !d_.WriteBurst(kWcidAddrBase + wcid * 8u, kZero, 6) ||
+            !d_.WriteBurst(kWcidIvBase + wcid * 8u, kZero, 8) || !d_.WriteBurst(kWcidAttrBase + wcid * 4u, kZero, 4) ||
+            !d_.WriteBurst(kWcidKeyBase + wcid * 32u, kZero, 16))
+            printf("  removing it from the chip failed: %s\n", Err().c_str());
+        if (clients_.empty() && !pairing_) d_.SetLed(kLedOff);
+    }
+
+    // xone_mt76_pair_client: answer a pairing request, then end pairing.
+    void PairClient(const uint8_t* addr) {
+        std::vector<uint8_t> f;
+        PutHeader(&f, kFcReserved, addr, addr_.data(), addr_.data());
+        Put8(&f, kWlanReserved);
+        Put8(&f, kClientPairResp);
+        const uint8_t data[9] = {0x00, 0x45, 0x55, 0x01, 0x0f, 0x8f, 0xff, 0x87, 0x1f};
+        PutBytes(&f, data, sizeof data);
+        bool ok = SendWlan(f);
+        printf("  %s PAIRING REQUEST from %s: %s\n", Now().c_str(), MacText(addr).c_str(),
+               ok ? "answered" : ("FAILED: " + Err()).c_str());
+        if (ok) TogglePairing(false);
+    }
+
+    // xone_dongle_process_wlan: RXWI, optional 2-byte pad after the header, MPDU length.
+    void HandleWlan(const uint8_t* p, size_t n) {
+        if (n < kRxwiLen + 2) return;
+        uint32_t rxinfo = gip::Rd32(p), ctl = gip::Rd32(p + 4);
+        const uint8_t* f = p + kRxwiLen;
+        size_t fn = n - kRxwiLen;
+        size_t hdrLen = HeaderLength(gip::Rd16(f));
+        std::vector<uint8_t> frame;
+        if (rxinfo & kRxinfoL2Pad) {
+            if (fn < hdrLen + 2) return;
+            frame.assign(f, f + hdrLen);
+            frame.insert(frame.end(), f + hdrLen + 2, f + fn);
+        } else {
+            frame.assign(f, f + fn);
+        }
+        size_t mpduLen = (ctl >> 16) & 0x3FFF;
+        if (mpduLen > frame.size()) {  // typically the chip's own beacon coming back
+            ++truncated_;
+            return;
+        }
+        frame.resize(mpduLen);
+        HandleFrame(frame, hdrLen, uint8_t(ctl & 0xFF));
+    }
+
+    // xone_dongle_process_frame
+    void HandleFrame(const std::vector<uint8_t>& f, size_t hdrLen, uint8_t wcid) {
+        if (hdrLen < 24 || f.size() < hdrLen) {
+            ++otherFrames_;
+            return;
+        }
+        uint16_t fc = gip::Rd16(f.data());
+        const uint8_t* addr1 = f.data() + 4;
+        const uint8_t* addr2 = f.data() + 10;
+        const uint8_t* body = f.data() + hdrLen;
+        size_t bodyLen = f.size() - hdrLen;
+        switch (fc & kFcTypeSubtype) {
+        case kFcQosData:
+            return HandleGip(wcid, fc, body, bodyLen);
+        case kFcAssocReq: {
+            static const uint8_t kZero[6] = {};
+            // Only real unicast senders, and only requests addressed to this adapter.
+            if ((addr2[0] & 0x01) || !memcmp(addr2, kZero, 6) || memcmp(addr1, addr_.data(), 6)) {
+                ++otherFrames_;
+                return;
+            }
+            if (pairing_) lastWlanRx_ = GetTickCount64();
+            return AddClient(addr2);
+        }
+        case kFcDisassoc:
+            printf("  %s DISASSOCIATION from %s (wcid %u)\n", Now().c_str(), MacText(addr2).c_str(), wcid);
+            return RemoveClient(wcid);
+        case kFcReserved:
+            if (bodyLen < 2 || body[0] != kWlanReserved) return;
+            if (body[1] == kClientPairReq) {
+                if (pairing_) lastWlanRx_ = GetTickCount64();
+                return PairClient(addr2);
+            }
+            printf("  %s client command 0x%02X from %s (wcid %u)%s: %s\n", Now().c_str(), body[1],
+                   MacText(addr2).c_str(), wcid,
+                   body[1] == kClientEnableEncryption ? " ENABLE_ENCRYPTION (Stage 3)" : "",
+                   Hex(body, bodyLen > 24 ? 24 : bodyLen).c_str());
+            return;
+        default:
+            ++otherFrames_;
+        }
+    }
+
+    // GIP packets from a controller: header is command, options, sequence, varint length.
+    void HandleGip(uint8_t wcid, uint16_t fc, const uint8_t* p, size_t n) {
+        if (!clients_.count(wcid)) {
+            ++otherFrames_;
+            return;
+        }
+        if (pairing_) lastWlanRx_ = GetTickCount64();
+        if (fc & kFcProtected) {
+            ++encrypted_;
+            return;
+        }
+        if (n < 4) return;
+        uint8_t cmd = p[0], opts = p[1], seq = p[2];
+        uint32_t length = 0;
+        size_t h = 3;
+        for (int shift = 0; h < n && shift < 28; shift += 7) {
+            uint8_t b = p[h++];
+            length |= uint32_t(b & 0x7F) << shift;
+            if (!(b & 0x80)) break;
+        }
+        int count = ++gipCounts_[cmd];
+        if (cmd == 0x02 && n >= h + 28 && count == 1) {  // announce
+            const uint8_t* a = p + h;
+            printf("  %s GIP ANNOUNCE from wcid %u: address %s, %04X:%04X, firmware %u.%u.%u.%u, hardware %u.%u.%u.%u\n",
+                   Now().c_str(), wcid, MacText(a).c_str(), gip::Rd16(a + 8), gip::Rd16(a + 10), gip::Rd16(a + 12),
+                   gip::Rd16(a + 14), gip::Rd16(a + 16), gip::Rd16(a + 18), gip::Rd16(a + 20), gip::Rd16(a + 22),
+                   gip::Rd16(a + 24), gip::Rd16(a + 26));
+        }
+        if (count <= 3)
+            printf("  %s GIP %s (0x%02X) opts 0x%02X seq %u len %u from wcid %u: %s\n", Now().c_str(),
+                   GipCommandName(cmd), cmd, opts, seq, length, wcid, Hex(p, n > 40 ? 40 : n).c_str());
+        else if (count == 4)
+            printf("  %s (further GIP %s packets are only counted)\n", Now().c_str(), GipCommandName(cmd));
+    }
+
+    Dongle& d_;
+    Mac addr_ = {};
+    Channel channels_[kNumChannels] = {};
+    int current_ = 0;
+    bool pairing_ = false;
+    int scanIdx_ = 0;
+    ULONGLONG lastWlanRx_ = 0, pairingEnds_ = 0, nextScan_ = 0;
+    std::map<uint8_t, Mac> clients_;  // wcid -> address
+    std::map<uint8_t, int> gipCounts_;
+    std::map<uint32_t, int> otherEvents_;
+    int associations_ = 0, channelHops_ = 0, encrypted_ = 0, otherFrames_ = 0, truncated_ = 0, lostEmpty_ = 0;
+};
+
+// ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
 
@@ -577,11 +1413,53 @@ int CmdDemo(int seconds) {
     return 0;
 }
 
+// Stage 2: firmware, xone's radio init, pairing on for 60 s, then accept
+// controllers and log what they send.
+int CmdRadio(int seconds) {
+    std::vector<uint8_t> fw;
+    if (!LoadFirmwareFile(&fw)) return 1;
+
+    Dongle d;
+    if (!d.Open()) return 1;
+    if (!PrintIdentity(d)) return 1;
+    if (!StartFirmware(d, fw)) return 1;
+
+    d.FlushInPipes();
+    Inbox inbox;
+    std::atomic<bool> stop{false};
+    std::thread events(PipeReader, d.usb(), kEpInEvents, kEventBufLen, &stop, &inbox);
+    std::thread frames(PipeReader, d.usb(), kEpInWlan, kWlanBufLen, &stop, &inbox);
+
+    Radio radio(d);
+    int rc = 0;
+    if (radio.Init() && radio.TogglePairing(true)) {
+        printf("Radio up. Listening for %d s: turn the controller on; the adapter's pair button\n"
+               "starts another 60 s of pairing.\n",
+               seconds);
+        ULONGLONG end = GetTickCount64() + ULONGLONG(seconds) * 1000;
+        std::vector<uint8_t> m;
+        while (GetTickCount64() < end) {
+            if (inbox.Pop(&m, 100)) radio.HandleMessage(m.data(), m.size());
+            radio.Tick();
+        }
+        radio.Shutdown();
+        radio.PrintSummary();
+    } else {
+        printf("Radio init failed.\n");
+        rc = 1;
+    }
+    stop = true;
+    events.join();
+    frames.join();
+    return rc;
+}
+
 void Usage() {
     printf(
-        "gipdongle: talk to the Xbox Wireless Adapter's chip over WinUSB (Stage 1)\n\n"
-        "  gipdongle info                 chip ID, MAC, firmware state (read-only)\n"
-        "  gipdongle demo [--seconds N]   start firmware, LED sequence, log events (default 10 s)\n\n"
+        "gipdongle: talk to the Xbox Wireless Adapter's chip over WinUSB (Stages 1 and 2)\n\n"
+        "  gipdongle info                  chip ID, MAC, firmware state (read-only)\n"
+        "  gipdongle demo [--seconds N]    start firmware, LED sequence, log events (default 10 s)\n"
+        "  gipdongle radio [--seconds N]   start firmware and radio, pair, log controllers (default 120 s)\n\n"
         "The adapter must be on WinUSB first: 'gipbind winusb' (elevated). 'gipbind microsoft'\n"
         "restores Microsoft's driver.\n");
 }
@@ -596,14 +1474,14 @@ int wmain(int argc, wchar_t** argv) {
     }
     std::wstring cmd = argv[1];
     if (cmd == L"info" && argc == 2) return CmdInfo();
-    if (cmd == L"demo") {
-        int seconds = 10;
+    if (cmd == L"demo" || cmd == L"radio") {
+        int seconds = cmd == L"demo" ? 10 : 120;
         if (argc == 4 && std::wstring(argv[2]) == L"--seconds") seconds = _wtoi(argv[3]);
         else if (argc != 2) {
             Usage();
             return 2;
         }
-        return CmdDemo(seconds);
+        return cmd == L"demo" ? CmdDemo(seconds) : CmdRadio(seconds);
     }
     Usage();
     return 2;

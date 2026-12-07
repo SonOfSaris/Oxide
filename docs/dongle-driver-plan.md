@@ -97,7 +97,7 @@ Each stage ends with something you can see, feel or measure. Each stage can be u
   - **Cold:** the upload took 157 ms, and the chip started the firmware without dropping off USB.
   - **Warm:** a reset was enough.
 - **LED:** the adapter visibly turned off and on in step with our commands. Register `0x78C` holds the LED mode.
-- **Open for Stage 2:** the chip has sent no events yet, even with the pair button pressed (possibly outside the logging window). The rest of xone's radio init may have to run first.
+- **Events:** the chip sent none in Stage 1. They started once Stage 2 brought the radio up.
 
 ### Stage 2: Radio up, controller associates
 
@@ -109,6 +109,13 @@ Each stage ends with something you can see, feel or measure. Each stage can be u
 - Your controller is already paired to this adapter's radio address, so it should reconnect without re-pairing. This needs verifying.
 
 **Done when:** turning the controller on makes it associate. We then receive its GIP announce: 045E:02DD, firmware 2.3.2385.0, the same data gipmon showed.
+
+**Status: done (2026-12-06).** `gipdongle radio` ran xone's full radio init on the first try:
+- **No re-pairing needed:** the controller connected 6.5 s after the radio came up.
+- **The announce matched:** 045E:02DD, firmware 2.3.2385.0, hardware 2.1.1.1.
+- **The pair button is reported** (event `0x04`) now that the radio runs.
+- **For Stage 3:** the controller repeats its announce about every 510 ms until the host answers. That answer is the first thing to build.
+- **Getting back:** after the run, the controller had not returned to Microsoft's driver 35 s later. In earlier runs, one press of its Xbox button brought it back.
 
 ### Stage 3: GIP session
 
