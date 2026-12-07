@@ -6,18 +6,22 @@
 // starts Microsoft's firmware (warm reset, or a full upload after a cold
 // start), drives the adapter's LED, and logs events the chip sends. Stage 2:
 // brings the radio up the way xone does (registers, key tables, calibration,
-// channel choice, beacon), turns pairing on, accepts controllers that
-// associate and logs the GIP packets they send.
+// channel choice, beacon), turns pairing on and accepts controllers that
+// associate. Stage 3: runs each controller's GIP session (identify, power on,
+// LED, input, rumble, power off) over the radio, without authentication.
 //
 // Register access, EFUSE reads, MCU command framing, the firmware upload and
 // the radio init are ported from xone's transport/mt76.c; event, frame and
-// client handling from transport/dongle.c:
+// client handling from transport/dongle.c; the GIP session from
+// bus/protocol.c and driver/gamepad.c:
 //   Copyright (C) 2021 Severin von Wnuck-Lipinski <severinvonw@outlook.de>
 //   https://github.com/dlundqvist/xone (GPL-2.0-or-later)
 //
 //   gipdongle info                  chip ID, MAC, firmware state (read-only)
 //   gipdongle demo [--seconds N]    start firmware, LED sequence, log events
-//   gipdongle radio [--seconds N]   start firmware and radio, pair, log clients
+//   gipdongle radio [--seconds N] [--trigger-test]
+//                                   start firmware and radio, pair, run each
+//                                   controller's GIP session, log input, rumble test
 // See tools/gipdongle/README.md.
 
 #include "../common/gip.h"
@@ -30,6 +34,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cwchar>
 #include <deque>
 #include <map>
@@ -199,6 +204,19 @@ constexpr uint8_t kClientPairReq = 0x01, kClientPairResp = 0x02, kClientEnableEn
 // MCU events (port CPU_RX)
 constexpr uint32_t kEvtButton = 0x04, kEvtChannels = 0x0a, kEvtPacketRx = 0x0c, kEvtCoredump = 0x0d,
                    kEvtClientLost = 0x0e;
+
+// Sending GIP over the radio (xone_dongle_prep_packet)
+constexpr uint16_t kFcFromDs = 0x0200;
+constexpr size_t kQosHeaderLen = 26;
+constexpr uint8_t kQueueData = 0x00;
+
+// GIP (xone's bus/protocol.c)
+constexpr uint8_t kGipAcknowledge = 0x01, kGipAnnounce = 0x02, kGipStatus = 0x03, kGipIdentify = 0x04,
+                  kGipPower = 0x05, kGipAuthenticate = 0x06, kGipVirtualKey = 0x07, kGipRumble = 0x09,
+                  kGipLed = 0x0a, kGipInput = 0x20;
+constexpr uint8_t kGipOptAcknowledge = 0x10, kGipOptInternal = 0x20, kGipOptChunkStart = 0x40, kGipOptChunk = 0x80;
+constexpr uint8_t kGipPowerOn = 0x00, kGipPowerOff = 0x04;
+constexpr uint8_t kGipLedOn = 0x01;
 
 constexpr int kMaxClients = 16;  // WCIDs 1..16
 constexpr ULONGLONG kPairingMs = 60000;
@@ -740,6 +758,22 @@ const char* GipCommandName(uint8_t cmd) {
     }
 }
 
+// Microsoft's radio-level client commands (xone_mt76_client_command)
+const char* ClientCommandName(uint8_t cmd) {
+    switch (cmd) {
+    case 0x01: return "PAIR_REQ";
+    case 0x02: return "PAIR_RESP";
+    case 0x03: return "CHANGE_CHAN_REQ";
+    case 0x04: return "CHANGE_CHAN_RESP";
+    case 0x05: return "STATISTICS_REQ";
+    case 0x06: return "STATISTICS_RESP";
+    case 0x07: return "SCAN_CHAN_REQ";
+    case 0x08: return "SCAN_CHAN_RESP";
+    case kClientEnableEncryption: return "ENABLE_ENCRYPTION";
+    default: return "?";
+    }
+}
+
 // Messages from both IN pipes, handed to the main thread, which does all the sending.
 class Inbox {
 public:
@@ -778,9 +812,37 @@ void PipeReader(WINUSB_INTERFACE_HANDLE usb, UCHAR pipe, ULONG bufLen, std::atom
     }
 }
 
+struct GipHeader {
+    uint8_t cmd = 0, opts = 0, seq = 0;
+    uint32_t length = 0, chunkOffset = 0;
+};
+
+// A connected controller and its GIP session.
+struct Client {
+    Mac addr = {};
+    uint8_t gipId = 0;    // client ID in the GIP header's option bits
+    uint8_t nextSeq = 1;  // our sequence numbers, never 0
+    bool identified = false;
+    // a chunked packet being received
+    bool chunkActive = false;
+    uint8_t chunkCmd = 0, chunkOpts = 0;
+    std::vector<uint8_t> chunk;
+    // what was last printed
+    bool haveInput = false;
+    uint16_t buttons = 0, lt = 0, rt = 0;
+    int16_t sticks[4] = {};
+    int lastStatus = -1;
+    int announces = 0, authPackets = 0, otherPackets = 0, inputs = 0, inputPrints = 0;
+    // rumble test
+    int rumbleStep = -1;
+    ULONGLONG rumbleAt = 0;
+};
+
 class Radio {
 public:
     explicit Radio(Dongle& d) : d_(d) {}
+
+    void SetTriggerTest(bool on) { triggerTest_ = on; }
 
     // xone_mt76_init_radio
     bool Init() {
@@ -818,8 +880,9 @@ public:
     // Pairing timeout and xone's pairing scan: while pairing with no client, hop to
     // the next channel every 2 s unless a frame arrived recently.
     void Tick() {
-        if (!pairing_) return;
         ULONGLONG now = GetTickCount64();
+        for (auto& kv : clients_) RumbleStep(kv.first, kv.second, now);
+        if (!pairing_) return;
         if (now >= pairingEnds_) {
             TogglePairing(false);
             return;
@@ -871,6 +934,20 @@ public:
         }
     }
 
+    // GIP power off (mode 0x04) to every controller; they disconnect on their own.
+    int PowerOffClients() {
+        int sent = 0;
+        for (auto& kv : clients_) {
+            const uint8_t off = kGipPowerOff;
+            bool ok = SendGip(kv.first, kv.second, kGipPower, kGipOptInternal, &off, 1);
+            printf("  %s power off -> wcid %u: %s\n", Now().c_str(), kv.first, ok ? "sent" : Err().c_str());
+            sent += ok;
+        }
+        return sent;
+    }
+
+    bool HasClients() const { return !clients_.empty(); }
+
     void Shutdown() {
         for (auto it = clients_.begin(); it != clients_.end();) RemoveClient((it++)->first);
         TogglePairing(false);
@@ -881,7 +958,8 @@ public:
         printf("Summary:\n  channel %u, %d channel hops while pairing\n", channels_[current_].index, channelHops_);
         printf("  clients connected now: %zu; associations accepted: %d\n", clients_.size(), associations_);
         for (const auto& kv : gipCounts_)
-            printf("  GIP %-12s from controllers: %d\n", GipCommandName(kv.first), kv.second);
+            printf("  GIP %-12s (0x%02X) from controllers: %d\n", GipCommandName(kv.first), kv.first, kv.second);
+        printf("  GIP packets sent to controllers: %d\n", gipSent_);
         if (encrypted_) printf("  encrypted frames (not readable yet): %d\n", encrypted_);
         printf("  other frames ignored: %d (truncated/loopback: %d)\n", otherFrames_, truncated_);
         if (lostEmpty_) printf("  client-lost reports for slots with no client: %d\n", lostEmpty_);
@@ -1165,7 +1243,7 @@ private:
         Mac mac;
         memcpy(mac.data(), addr, 6);
         for (const auto& kv : clients_)
-            if (kv.second == mac) return;  // already has a WCID
+            if (kv.second.addr == mac) return;  // already has a WCID
         int wcid = 0;
         for (int i = 1; i <= kMaxClients && !wcid; ++i)
             if (!clients_.count(uint8_t(i))) wcid = i;
@@ -1185,7 +1263,9 @@ private:
         printf("  %s ASSOCIATION from %s -> wcid %d: %s\n", Now().c_str(), MacText(addr).c_str(), wcid,
                ok ? "accepted" : ("FAILED: " + Err()).c_str());
         if (!ok) return;
-        clients_[uint8_t(wcid)] = mac;
+        Client c;
+        c.addr = mac;
+        clients_[uint8_t(wcid)] = c;
         ++associations_;
     }
 
@@ -1193,7 +1273,7 @@ private:
     void RemoveClient(uint8_t wcid) {
         auto it = clients_.find(wcid);
         if (it == clients_.end()) return;
-        printf("  %s client %s (wcid %u) removed\n", Now().c_str(), MacText(it->second.data()).c_str(), wcid);
+        printf("  %s client %s (wcid %u) removed\n", Now().c_str(), MacText(it->second.addr.data()).c_str(), wcid);
         clients_.erase(it);
         static const uint8_t kZero[32] = {};
         const uint8_t data[4] = {uint8_t(wcid - 1), 0, 0, 0};
@@ -1275,9 +1355,8 @@ private:
                 if (pairing_) lastWlanRx_ = GetTickCount64();
                 return PairClient(addr2);
             }
-            printf("  %s client command 0x%02X from %s (wcid %u)%s: %s\n", Now().c_str(), body[1],
-                   MacText(addr2).c_str(), wcid,
-                   body[1] == kClientEnableEncryption ? " ENABLE_ENCRYPTION (Stage 3)" : "",
+            printf("  %s client command 0x%02X %s from %s (wcid %u): %s\n", Now().c_str(), body[1],
+                   ClientCommandName(body[1]), MacText(addr2).c_str(), wcid,
                    Hex(body, bodyLen > 24 ? 24 : bodyLen).c_str());
             return;
         default:
@@ -1285,9 +1364,76 @@ private:
         }
     }
 
-    // GIP packets from a controller: header is command, options, sequence, varint length.
+    // -----------------------------------------------------------------------
+    // Stage 3: the GIP session with each controller (xone's bus/protocol.c and
+    // driver/gamepad.c). No authentication yet.
+    // -----------------------------------------------------------------------
+
+    // A GIP packet sent to a controller inside an 802.11 QoS data frame
+    // (xone_dongle_prep_packet): 8 bytes of slot info, TXWI, QoS header from
+    // the AP, 2 bytes of padding, then the GIP header and payload.
+    bool SendGip(uint8_t wcid, Client& c, uint8_t cmd, uint8_t opts, const uint8_t* data, uint32_t len,
+                 uint8_t seq = 0) {
+        if (!seq) {
+            seq = c.nextSeq++;
+            if (!c.nextSeq) c.nextSeq = 1;  // sequence numbers are never 0
+        }
+        std::vector<uint8_t> g = {cmd, uint8_t(opts | c.gipId), seq};
+        uint32_t v = len;
+        do {  // varint length
+            g.push_back(uint8_t((v & 0x7F) | (v > 0x7F ? 0x80 : 0)));
+            v >>= 7;
+        } while (v);
+        if (g.size() % 2) {  // the header length must be even
+            g.back() |= 0x80;
+            g.push_back(0);
+        }
+        if (len) PutBytes(&g, data, len);
+
+        std::vector<uint8_t> p;
+        const uint8_t slot[8] = {0x00, 0x00, kQueueData, uint8_t(wcid - 1), 0x00, 0x00, 0x00, 0x00};
+        PutBytes(&p, slot, sizeof slot);
+        PutTxwi(&p, kTxwiFlagsMpduDensity4, kTxwiAckReq, uint8_t(wcid - 1), uint16_t(kQosHeaderLen + g.size()));
+        Put16(&p, kFcQosData | kFcFromDs);
+        Put16(&p, 144);  // duration (µs)
+        PutBytes(&p, c.addr.data(), 6);
+        PutBytes(&p, addr_.data(), 6);
+        PutBytes(&p, addr_.data(), 6);
+        Put16(&p, 0);  // sequence control
+        Put16(&p, 0);  // QoS control
+        Put16(&p, 0);  // padding
+        PutBytes(&p, g.data(), g.size());
+        ++gipSent_;
+        return d_.SendCommand(0, p);
+    }
+
+    // gip_acknowledge_pkt
+    bool Acknowledge(uint8_t wcid, Client& c, const GipHeader& h, uint32_t remaining) {
+        uint8_t ack[9] = {};
+        uint32_t done = h.chunkOffset + h.length;
+        ack[1] = h.cmd;
+        ack[2] = uint8_t(kGipOptInternal | c.gipId);
+        ack[3] = uint8_t(done);
+        ack[4] = uint8_t(done >> 8);
+        ack[7] = uint8_t(remaining);
+        ack[8] = uint8_t(remaining >> 8);
+        return SendGip(wcid, c, kGipAcknowledge, kGipOptInternal, ack, sizeof ack, h.seq);
+    }
+
+    static size_t DecodeVarint(const uint8_t* p, size_t n, uint32_t* v) {
+        *v = 0;
+        size_t i = 0;
+        for (; i < 4 && i < n; ++i) {
+            *v |= uint32_t(p[i] & 0x7F) << (7 * i);
+            if (!(p[i] & 0x80)) break;
+        }
+        return i + 1;
+    }
+
+    // gip_process_buffer: one frame can carry several GIP packets.
     void HandleGip(uint8_t wcid, uint16_t fc, const uint8_t* p, size_t n) {
-        if (!clients_.count(wcid)) {
+        auto it = clients_.find(wcid);
+        if (it == clients_.end()) {
             ++otherFrames_;
             return;
         }
@@ -1296,28 +1442,221 @@ private:
             ++encrypted_;
             return;
         }
-        if (n < 4) return;
-        uint8_t cmd = p[0], opts = p[1], seq = p[2];
-        uint32_t length = 0;
-        size_t h = 3;
-        for (int shift = 0; h < n && shift < 28; shift += 7) {
-            uint8_t b = p[h++];
-            length |= uint32_t(b & 0x7F) << shift;
-            if (!(b & 0x80)) break;
+        while (n > 3) {
+            GipHeader h;
+            h.cmd = p[0];
+            h.opts = p[1];
+            h.seq = p[2];
+            size_t hl = 3 + DecodeVarint(p + 3, n - 3, &h.length);
+            if ((h.opts & kGipOptChunk) && hl < n) hl += DecodeVarint(p + hl, n - hl, &h.chunkOffset);
+            if (n < hl + h.length) {
+                printf("  %s GIP packet longer than its frame: %s\n", Now().c_str(), Hex(p, n > 24 ? 24 : n).c_str());
+                return;
+            }
+            it->second.gipId = h.opts & 0x0F;
+            ProcessGip(wcid, it->second, h, p + hl);
+            if (!clients_.count(wcid)) return;  // removed while handling
+            p += hl + h.length;
+            n -= hl + h.length;
         }
-        int count = ++gipCounts_[cmd];
-        if (cmd == 0x02 && n >= h + 28 && count == 1) {  // announce
-            const uint8_t* a = p + h;
-            printf("  %s GIP ANNOUNCE from wcid %u: address %s, %04X:%04X, firmware %u.%u.%u.%u, hardware %u.%u.%u.%u\n",
-                   Now().c_str(), wcid, MacText(a).c_str(), gip::Rd16(a + 8), gip::Rd16(a + 10), gip::Rd16(a + 12),
-                   gip::Rd16(a + 14), gip::Rd16(a + 16), gip::Rd16(a + 18), gip::Rd16(a + 20), gip::Rd16(a + 22),
-                   gip::Rd16(a + 24), gip::Rd16(a + 26));
+    }
+
+    // gip_process_pkt and gip_process_pkt_chunked
+    void ProcessGip(uint8_t wcid, Client& c, GipHeader h, const uint8_t* data) {
+        ++gipCounts_[h.cmd];
+        if (h.opts & kGipOptChunkStart) {
+            if (h.chunkOffset > 0xFFFF) return;
+            c.chunkActive = true;
+            c.chunkCmd = h.cmd;
+            c.chunkOpts = uint8_t(h.opts & ~(kGipOptAcknowledge | kGipOptChunkStart));
+            c.chunk.assign(h.chunkOffset, 0);
+            h.chunkOffset = 0;
         }
-        if (count <= 3)
-            printf("  %s GIP %s (0x%02X) opts 0x%02X seq %u len %u from wcid %u: %s\n", Now().c_str(),
-                   GipCommandName(cmd), cmd, opts, seq, length, wcid, Hex(p, n > 40 ? 40 : n).c_str());
-        else if (count == 4)
-            printf("  %s (further GIP %s packets are only counted)\n", Now().c_str(), GipCommandName(cmd));
+        if (h.opts & kGipOptChunk) {
+            if (!c.chunkActive) return;  // older controllers send stray completions
+            if (h.cmd != c.chunkCmd) {
+                printf("  %s GIP chunk for 0x%02X while 0x%02X is in progress; dropped\n", Now().c_str(), h.cmd,
+                       c.chunkCmd);
+                return;
+            }
+            uint32_t end = h.chunkOffset + h.length;
+            uint32_t total = uint32_t(c.chunk.size());
+            if (total < end) {
+                printf("  %s GIP chunk past the announced length; dropped\n", Now().c_str());
+                return;
+            }
+            if (h.length) {
+                if ((h.opts & kGipOptAcknowledge) || end == total) Acknowledge(wcid, c, h, total - end);
+                memcpy(c.chunk.data() + h.chunkOffset, data, h.length);
+                return;
+            }
+            // An empty chunk completes the transfer.
+            std::vector<uint8_t> whole;
+            whole.swap(c.chunk);
+            c.chunkActive = false;
+            GipHeader full = h;
+            full.opts = c.chunkOpts;
+            Dispatch(wcid, c, full, whole.data(), uint32_t(whole.size()));
+            return;
+        }
+        if (h.opts & kGipOptAcknowledge) Acknowledge(wcid, c, h, 0);
+        Dispatch(wcid, c, h, data, h.length);
+    }
+
+    // gip_dispatch_pkt
+    void Dispatch(uint8_t wcid, Client& c, const GipHeader& h, const uint8_t* d, uint32_t len) {
+        if (h.opts & kGipOptInternal) {
+            switch (h.cmd) {
+            case kGipAcknowledge:
+                return;  // we send nothing that needs one
+            case kGipAnnounce:
+                if (++c.announces == 1 && len >= 28)
+                    printf("  %s GIP ANNOUNCE from wcid %u: %04X:%04X, firmware %u.%u.%u.%u, hardware %u.%u.%u.%u\n",
+                           Now().c_str(), wcid, gip::Rd16(d + 8), gip::Rd16(d + 10), gip::Rd16(d + 12),
+                           gip::Rd16(d + 14), gip::Rd16(d + 16), gip::Rd16(d + 18), gip::Rd16(d + 20),
+                           gip::Rd16(d + 22), gip::Rd16(d + 24), gip::Rd16(d + 26));
+                if (c.announces <= 3)
+                    printf("  %s -> identify request (announce #%d)\n", Now().c_str(), c.announces);
+                SendGip(wcid, c, kGipIdentify, kGipOptInternal, nullptr, 0);
+                return;
+            case kGipStatus:
+                return HandleStatus(wcid, c, d, len);
+            case kGipIdentify:
+                return HandleIdentify(wcid, c, d, len);
+            case kGipVirtualKey:
+                if (len >= 2)
+                    printf("  %s XBOX BUTTON %s (key 0x%02X)\n", Now().c_str(), d[0] ? "down" : "up", d[1]);
+                return;
+            case kGipAuthenticate:
+                if (++c.authPackets <= 3)
+                    printf("  %s GIP AUTHENTICATE from the controller (%u bytes): %s\n", Now().c_str(), len,
+                           Hex(d, len > 24 ? 24 : len).c_str());
+                return;
+            default:
+                if (++c.otherPackets <= 5)
+                    printf("  %s GIP %s (0x%02X) opts 0x%02X, %u bytes: %s\n", Now().c_str(), GipCommandName(h.cmd),
+                           h.cmd, h.opts, len, Hex(d, len > 24 ? 24 : len).c_str());
+                return;
+            }
+        }
+        if (h.cmd == kGipInput) return HandleInput(c, d, len);
+        if (++c.otherPackets <= 5)
+            printf("  %s GIP 0x%02X opts 0x%02X, %u bytes: %s\n", Now().c_str(), h.cmd, h.opts, len,
+                   Hex(d, len > 24 ? 24 : len).c_str());
+    }
+
+    void HandleStatus(uint8_t wcid, Client& c, const uint8_t* d, uint32_t len) {
+        if (len < 1) return;
+        uint8_t s = d[0];
+        if (!(s & 0x80)) {
+            printf("  %s GIP STATUS: controller disconnecting\n", Now().c_str());
+            return;
+        }
+        if (s == c.lastStatus) return;
+        c.lastStatus = s;
+        static const char* kType[] = {"none", "AA batteries", "battery kit", "unknown"};
+        static const char* kLevel[] = {"critical", "low", "medium", "full"};
+        printf("  %s GIP STATUS from wcid %u: battery %s, %s\n", Now().c_str(), wcid, kType[(s >> 2) & 3],
+               kLevel[s & 3]);
+    }
+
+    // gip_handle_pkt_identify, then what xone's gamepad driver sends on probe:
+    // power on, LED on, and a rumble stop (which some controllers need before input).
+    void HandleIdentify(uint8_t wcid, Client& c, const uint8_t* d, uint32_t len) {
+        if (c.identified) return;
+        c.identified = true;
+        printf("  %s GIP IDENTIFY from wcid %u: %u bytes\n", Now().c_str(), wcid, len);
+        if (len >= 32) {
+            const uint8_t* info = d + 16;  // offsets count from after a 16-byte header
+            uint32_t infoLen = len - 16;
+            uint16_t off = gip::Rd16(d + 26);  // classes
+            if (off && off < infoLen) {
+                uint8_t count = info[off++];
+                for (uint8_t i = 0; i < count && off + 2u <= infoLen; ++i) {
+                    uint16_t sl = gip::Rd16(info + off);
+                    off = uint16_t(off + 2);
+                    if (!sl || uint32_t(off) + sl > infoLen) break;
+                    printf("    class: %.*s\n", int(sl), reinterpret_cast<const char*>(info + off));
+                    off = uint16_t(off + sl);
+                }
+            }
+        }
+        const uint8_t on = kGipPowerOn;
+        const uint8_t led[3] = {0x00, kGipLedOn, 20};
+        bool ok = SendGip(wcid, c, kGipPower, kGipOptInternal, &on, 1) &&
+                  SendGip(wcid, c, kGipLed, kGipOptInternal, led, sizeof led) && SendRumble(wcid, c, 0, 0, 0, 0);
+        printf("  %s -> power on, guide LED on, rumble stop: %s\n", Now().c_str(), ok ? "sent" : Err().c_str());
+        c.rumbleStep = 0;
+        c.rumbleAt = GetTickCount64() + 2000;
+    }
+
+    bool SendRumble(uint8_t wcid, Client& c, uint8_t lt, uint8_t rt, uint8_t left, uint8_t right) {
+        // xone: all four motors, magnitudes 0-100, duration 0xff and repeat 0xeb
+        const uint8_t r[9] = {0x00, 0x0F, lt, rt, left, right, 0xff, 0x00, 0xeb};
+        return SendGip(wcid, c, kGipRumble, 0, r, sizeof r);
+    }
+
+    // A short rumble test once the session is up: each motor in turn.
+    void RumbleStep(uint8_t wcid, Client& c, ULONGLONG now) {
+        struct Step {
+            uint8_t lt, rt, left, right;
+            DWORD ms;
+            const char* what;
+        };
+        static const Step kMotors[] = {
+            {0, 0, 40, 0, 600, "left motor"},     {0, 0, 0, 0, 400, nullptr}, {0, 0, 0, 40, 600, "right motor"},
+            {0, 0, 0, 0, 400, nullptr},           {40, 0, 0, 0, 600, "left trigger"},  {0, 0, 0, 0, 400, nullptr},
+            {0, 40, 0, 0, 600, "right trigger"}, {0, 0, 0, 0, 0, nullptr},
+        };
+        // --trigger-test: only the trigger motors, at full strength and longer.
+        static const Step kTriggers[] = {
+            {0, 100, 0, 0, 1500, "right trigger"}, {0, 0, 0, 0, 1000, nullptr}, {100, 0, 0, 0, 1500, "left trigger"},
+            {0, 0, 0, 0, 1000, nullptr},            {0, 100, 0, 0, 1500, "right trigger"}, {0, 0, 0, 0, 0, nullptr},
+        };
+        const Step* steps = triggerTest_ ? kTriggers : kMotors;
+        const int count = triggerTest_ ? int(sizeof kTriggers / sizeof kTriggers[0])
+                                       : int(sizeof kMotors / sizeof kMotors[0]);
+        if (c.rumbleStep < 0 || now < c.rumbleAt) return;
+        const Step& s = steps[c.rumbleStep];
+        bool ok = SendRumble(wcid, c, s.lt, s.rt, s.left, s.right);
+        if (s.what || !ok)
+            printf("  %s RUMBLE %s %u%%: %s\n", Now().c_str(), s.what ? s.what : "stop",
+                   unsigned(s.lt | s.rt | s.left | s.right), ok ? "sent" : Err().c_str());
+        c.rumbleAt = now + s.ms;
+        if (++c.rumbleStep == count) {
+            c.rumbleStep = -1;
+            printf("  %s rumble test done\n", Now().c_str());
+        }
+    }
+
+    // xone's gip_gamepad_op_input: buttons, triggers (0-1023), sticks (signed 16-bit).
+    void HandleInput(Client& c, const uint8_t* d, uint32_t len) {
+        ++c.inputs;
+        if (len < 14) return;
+        if (c.inputs == 1)
+            printf("  %s first INPUT packet (%u bytes): %s\n", Now().c_str(), len, Hex(d, len > 32 ? 32 : len).c_str());
+        uint16_t b = gip::Rd16(d), lt = gip::Rd16(d + 2), rt = gip::Rd16(d + 4);
+        int16_t v[4];
+        for (int i = 0; i < 4; ++i) v[i] = int16_t(gip::Rd16(d + 6 + 2 * i));
+        bool changed = !c.haveInput || b != c.buttons || abs(int(lt) - int(c.lt)) >= 100 ||
+                       abs(int(rt) - int(c.rt)) >= 100;
+        for (int i = 0; i < 4; ++i) changed = changed || abs(int(v[i]) - int(c.sticks[i])) >= 6000;
+        if (!changed) return;
+        c.haveInput = true;
+        c.buttons = b;
+        c.lt = lt;
+        c.rt = rt;
+        for (int i = 0; i < 4; ++i) c.sticks[i] = v[i];
+        static const char* kNames[16] = {nullptr, nullptr, "Menu", "View", "A",  "B",  "X",  "Y",
+                                         "Up",    "Down",  "Left", "Right", "LB", "RB", "LS", "RS"};
+        std::string names;
+        for (int i = 0; i < 16; ++i)
+            if ((b & (1u << i)) && kNames[i]) names += std::string(names.empty() ? "" : " ") + kNames[i];
+        if (++c.inputPrints <= 200)
+            printf("  %s INPUT [%s] LT %4u RT %4u  L(%6d,%6d) R(%6d,%6d)\n", Now().c_str(), names.c_str(), lt, rt,
+                   v[0], v[1], v[2], v[3]);
+        else if (c.inputPrints == 201)
+            printf("  %s (further input changes are only counted)\n", Now().c_str());
     }
 
     Dongle& d_;
@@ -1325,12 +1664,14 @@ private:
     Channel channels_[kNumChannels] = {};
     int current_ = 0;
     bool pairing_ = false;
+    bool triggerTest_ = false;
     int scanIdx_ = 0;
     ULONGLONG lastWlanRx_ = 0, pairingEnds_ = 0, nextScan_ = 0;
-    std::map<uint8_t, Mac> clients_;  // wcid -> address
+    std::map<uint8_t, Client> clients_;  // by wcid
     std::map<uint8_t, int> gipCounts_;
     std::map<uint32_t, int> otherEvents_;
     int associations_ = 0, channelHops_ = 0, encrypted_ = 0, otherFrames_ = 0, truncated_ = 0, lostEmpty_ = 0;
+    int gipSent_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -1415,7 +1756,7 @@ int CmdDemo(int seconds) {
 
 // Stage 2: firmware, xone's radio init, pairing on for 60 s, then accept
 // controllers and log what they send.
-int CmdRadio(int seconds) {
+int CmdRadio(int seconds, bool triggerTest) {
     std::vector<uint8_t> fw;
     if (!LoadFirmwareFile(&fw)) return 1;
 
@@ -1431,6 +1772,7 @@ int CmdRadio(int seconds) {
     std::thread frames(PipeReader, d.usb(), kEpInWlan, kWlanBufLen, &stop, &inbox);
 
     Radio radio(d);
+    radio.SetTriggerTest(triggerTest);
     int rc = 0;
     if (radio.Init() && radio.TogglePairing(true)) {
         printf("Radio up. Listening for %d s: turn the controller on; the adapter's pair button\n"
@@ -1441,6 +1783,14 @@ int CmdRadio(int seconds) {
         while (GetTickCount64() < end) {
             if (inbox.Pop(&m, 100)) radio.HandleMessage(m.data(), m.size());
             radio.Tick();
+        }
+        // Turn controllers off over the radio and give them 5 s to leave (as xone does).
+        if (radio.PowerOffClients()) {
+            end = GetTickCount64() + 5000;
+            while (radio.HasClients() && GetTickCount64() < end)
+                if (inbox.Pop(&m, 100)) radio.HandleMessage(m.data(), m.size());
+            printf("  %s %s\n", Now().c_str(),
+                   radio.HasClients() ? "a controller was still connected after 5 s" : "all controllers left");
         }
         radio.Shutdown();
         radio.PrintSummary();
@@ -1456,10 +1806,14 @@ int CmdRadio(int seconds) {
 
 void Usage() {
     printf(
-        "gipdongle: talk to the Xbox Wireless Adapter's chip over WinUSB (Stages 1 and 2)\n\n"
+        "gipdongle: run the Xbox Wireless Adapter from our own code over WinUSB (Stages 1-3)\n\n"
         "  gipdongle info                  chip ID, MAC, firmware state (read-only)\n"
         "  gipdongle demo [--seconds N]    start firmware, LED sequence, log events (default 10 s)\n"
-        "  gipdongle radio [--seconds N]   start firmware and radio, pair, log controllers (default 120 s)\n\n"
+        "  gipdongle radio [--seconds N] [--trigger-test]\n"
+        "                                  start firmware and radio, pair, run each controller's GIP\n"
+        "                                  session: log input, rumble test (only the triggers, at full\n"
+        "                                  strength, with --trigger-test), power off at the end\n"
+        "                                  (default 120 s)\n\n"
         "The adapter must be on WinUSB first: 'gipbind winusb' (elevated). 'gipbind microsoft'\n"
         "restores Microsoft's driver.\n");
 }
@@ -1476,12 +1830,19 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"info" && argc == 2) return CmdInfo();
     if (cmd == L"demo" || cmd == L"radio") {
         int seconds = cmd == L"demo" ? 10 : 120;
-        if (argc == 4 && std::wstring(argv[2]) == L"--seconds") seconds = _wtoi(argv[3]);
-        else if (argc != 2) {
-            Usage();
-            return 2;
+        bool triggerTest = false;
+        for (int i = 2; i < argc; ++i) {
+            std::wstring a = argv[i];
+            if (a == L"--seconds" && i + 1 < argc) {
+                seconds = _wtoi(argv[++i]);
+            } else if (a == L"--trigger-test" && cmd == L"radio") {
+                triggerTest = true;
+            } else {
+                Usage();
+                return 2;
+            }
         }
-        return cmd == L"demo" ? CmdDemo(seconds) : CmdRadio(seconds);
+        return cmd == L"demo" ? CmdDemo(seconds) : CmdRadio(seconds, triggerTest);
     }
     Usage();
     return 2;

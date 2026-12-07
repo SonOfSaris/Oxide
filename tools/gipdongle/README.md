@@ -1,12 +1,14 @@
 # gipdongle
 
-gipdongle talks to the Xbox Wireless Adapter's chip (045E:02E6, MediaTek MT7612U) over WinUSB. It covers Stages 1 and 2 of [our own adapter driver](../../docs/dongle-driver-plan.md):
+gipdongle talks to the Xbox Wireless Adapter's chip (045E:02E6, MediaTek MT7612U) over WinUSB. It covers Stages 1 to 3 of [our own adapter driver](../../docs/dongle-driver-plan.md):
 - **Stage 1:** it reads the chip's identity, starts Microsoft's firmware, drives the adapter's LED and logs the events the chip sends.
-- **Stage 2:** it brings the radio up, turns pairing on, accepts controllers that connect, and logs the GIP packets they send.
+- **Stage 2:** it brings the radio up, turns pairing on and accepts controllers that connect.
+- **Stage 3:** it runs each controller's GIP session over the radio: identification, power on, input, rumble and power off.
 
 The code is ported from [xone](https://github.com/dlundqvist/xone) (GPL-2.0):
 - **From `transport/mt76.c`:** register access, EFUSE reads, MCU command framing, the firmware upload and the radio init.
-- **From `transport/dongle.c`:** event, frame and client handling.
+- **From `transport/dongle.c`:** event, frame and client handling, and how GIP packets travel over the radio.
+- **From `bus/protocol.c` and `driver/gamepad.c`:** the GIP session.
 
 ## Usage
 
@@ -16,9 +18,11 @@ The adapter must be on WinUSB first. While it is, Windows sees no controllers.
 build\gipbind.exe winusb                  rem elevated: put the adapter on WinUSB
 build\gipdongle.exe info                  rem chip ID, MAC address, firmware state (read-only)
 build\gipdongle.exe demo --seconds 15     rem start firmware, LED sequence, then log events for 15 s
-build\gipdongle.exe radio --seconds 120   rem start firmware and radio, pair, log controllers for 120 s
+build\gipdongle.exe radio --seconds 120   rem start firmware and radio, run controller sessions for 120 s
 build\gipbind.exe microsoft               rem elevated: back to Microsoft's driver
 ```
+
+`radio --trigger-test` replaces the rumble test with a trigger-only one at full strength: right trigger, left trigger, right trigger, 1.5 s each.
 
 The gipdongle commands need no administrator rights of their own; only the driver switch does.
 
@@ -51,10 +55,23 @@ The gipdongle commands need no administrator rights of their own; only the drive
    - **Association request** addressed to this adapter: give the controller a client slot (WCID), register it with Microsoft's firmware, and answer.
    - **Pairing request** (a Microsoft-specific management frame): answer it, then end pairing.
    - **Client lost** (event `0x0e`) or **disassociation:** free the slot.
-   - **QoS data from a client:** a GIP packet. gipdongle decodes the announce, and prints the first three packets of every other type.
-4. **At the end** it releases every client, ends pairing, turns the LED off and prints a summary.
+   - **QoS data from a client:** one or more GIP packets, handled as the next section describes.
+4. **At the end** it sends every controller GIP power off and waits up to 5 s for them to leave. It then releases the clients, ends pairing, turns the LED off and prints a summary.
 
-gipdongle does not answer GIP packets yet; that is Stage 3.
+## The GIP session (Stage 3)
+
+GIP packets travel inside 802.11 QoS data frames. Toward a controller, gipdongle wraps each one the way xone does: 8 bytes of slot information, the chip's transmit descriptor, a QoS header from the adapter, 2 bytes of padding, then the GIP header and payload. GIP headers are command, options, sequence number and a variable-length size, padded to an even length.
+
+**What the session does**, following xone's `bus/protocol.c` and its gamepad driver:
+1. **Announce:** the controller announces itself, and gipdongle asks it to identify.
+2. **Identify:** the reply is long, so it arrives in chunks. gipdongle acknowledges them as xone does, reassembles them and prints the device classes.
+3. **Start:** gipdongle then sends what xone's gamepad driver sends: power on, guide LED on, and a rumble stop (which some controllers need before they send input).
+4. **No authentication:** xone also starts its authentication handshake at this point. gipdongle skips it, and both controllers tested sent input without it.
+5. **While connected:**
+   - It acknowledges any packet that asks for it.
+   - It prints input whenever a button changes, a trigger moves by 100 or more (of 1023), or a stick by 6000 or more.
+   - It prints Xbox button presses, battery status, and any other packet types.
+6. **Rumble test:** 2 s after the start, it runs the left motor, the right motor, the left trigger and the right trigger, 0.6 s each at 40%.
 
 ## Results (Windows 10 19045, 2026-12-06)
 
@@ -78,7 +95,23 @@ gipdongle does not answer GIP packets yet; that is Stage 3.
 | Channel power | 2.4 GHz 32–33; 5 GHz 36–48: 39–41; 149–165: 35–36. Channel 36 was chosen. |
 | Association | The controller connected 6.5 s after the radio came up, with no re-pairing. The pairing scan had moved the radio to channel 48 by then. |
 | GIP announce | 045E:02DD, firmware 2.3.2385.0, hardware 2.1.1.1, the same model and firmware Microsoft's stack reports |
-| Announce repeats | About every 510 ms for the whole run (222 times), because nothing answers it yet |
+| Announce repeats | About every 510 ms for the whole run (222 times), while nothing answered it (Stage 3 answers it) |
 | Pair button | Reported as event `0x04` |
 | Leftover state | Right after the warm start, the firmware reported "client lost" for slot 1 about every 300 ms until our controller took that slot. Microsoft's driver had probably used that slot. |
 | After the run | The controller had not reconnected to Microsoft's driver 35 s later. In earlier runs, one press of its Xbox button brought it back. |
+
+### Stage 3 (`radio`, two controllers)
+
+| Check | Original Xbox One controller | Xbox One S controller |
+|---|---|---|
+| Announce | 045E:02DD, firmware 2.3.2385.0, hardware 2.1.1.1 | 045E:02EA, firmware 4.8.1923.0, hardware 1284.1.1.1 |
+| Identify | 214 bytes in 5 chunks; class `Windows.Xbox.Input.Gamepad` | 188 bytes in 3 chunks; same class |
+| Authentication | Not needed: input started right after power on | Not needed either |
+| Input | Every button, the D-pad, both bumpers, both sticks over their full range, both triggers 0–1023 | Buttons, D-pad and sticks |
+| Xbox button | Reported as a virtual key (`0x5B`), down and up | Not pressed |
+| Battery | AA batteries; "critical" with the old set (the controller then shut itself off), "medium" after a swap | AA batteries, "medium" |
+| Rumble | Left motor, right motor and left trigger buzzed. The right trigger stayed silent, even at 100% for 1.5 s (`--trigger-test`), so its motor is most likely broken. | All four buzzed |
+| Power off over the radio | Reported "disconnecting" 14–17 ms after the command, gone 0.5 s later | Same, 16 ms |
+| Radio statistics | Sends client command `0x06` (statistics response) as it leaves | Same |
+
+**Vibration did not show up in the input at 40%.** Neither controller sent a single input report during the 40% rumble test, although the motors ran. So at that strength, input cannot tell a dead motor from a working one. Whether full strength or a half-pulled trigger changes that is still open.

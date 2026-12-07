@@ -18,7 +18,7 @@ All tools build with `tools\build.bat` (Visual Studio 2019+ with C++) into `buil
 | [gipsvc / gipctl](tools/gipsvc/README.md) | Helper service and client: power-off without UAC, off-on-sleep policy |
 | [gipvpad](tools/gipvpad/README.md) | Prototype for Windows' built-in virtual Xbox controller, with rumble forwarding |
 | [gipbind](tools/gipbind/README.md) | Switches the adapter between Microsoft's driver and WinUSB, headlessly, and repairs a stuck adapter without a reboot |
-| [gipdongle](tools/gipdongle/README.md) | Runs the adapter from our own code over WinUSB: firmware, LED, radio, pairing, and controllers connecting (Stages 1 and 2) |
+| [gipdongle](tools/gipdongle/README.md) | Runs the adapter from our own code over WinUSB: firmware, radio and pairing, then each controller's session with input, rumble and power off (Stages 1–3) |
 
 ## License
 

@@ -128,6 +128,13 @@ Each stage ends with something you can see, feel or measure. Each stage can be u
 - **Rumble sent over the radio buzzes the controller.**
 - Power-off works with no admin trick.
 
+**Status: done (2026-12-06), without authentication.** `gipdongle radio` runs the session as xone does: identify request, chunked identify, power on, LED, rumble stop.
+- **Input:** both controllers sent input with no handshake. One is the original model (045E:02DD, firmware 2.3); the other is an Xbox One S (045E:02EA, firmware 4.8). Every button, the D-pad, the sticks and the triggers decode as xone describes.
+- **Rumble over the radio** buzzed all four motors of the One S controller. The original controller's right trigger motor stayed silent even at full strength, so it is most likely broken.
+- **Power off over the radio** works. The controller reports "disconnecting" within about 15 ms and is gone half a second later.
+- **Not ported:** authentication, audio, and the Elite paddles.
+- **For Stage 4:** the input report maps directly onto the virtual pad's report.
+
 ### Stage 4: Bridge to Windows' virtual controller
 
 - Create one virtual pad per connected controller and remove it on disconnect.
