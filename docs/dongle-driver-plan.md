@@ -91,6 +91,14 @@ Each stage ends with something you can see, feel or measure. Each stage can be u
 
 **Done when:** firmware is running, the MAC address is read, and **our code blinks the adapter's LED**.
 
+**Status: done (2026-12-06).** [gipdongle](../tools/gipdongle/README.md) does all three:
+- **Identity:** chip ID `0x7612` and the MAC address, read from EFUSE.
+- **Firmware, both paths:**
+  - **Cold:** the upload took 157 ms, and the chip started the firmware without dropping off USB.
+  - **Warm:** a reset was enough.
+- **LED:** the adapter visibly turned off and on in step with our commands. Register `0x78C` holds the LED mode.
+- **Open for Stage 2:** the chip has sent no events yet. The pair button has not been pressed during a logging window, and the rest of xone's radio init may have to run first.
+
 ### Stage 2: Radio up, controller associates
 
 - Run xone's radio init: register setup, key-table clear, crystal and radio calibration, channel evaluation, beacon.

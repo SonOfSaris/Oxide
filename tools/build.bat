@@ -29,9 +29,9 @@ set "CFLAGS=/nologo /std:c++17 /W4 /WX /O2 /EHsc /DUNICODE /D_UNICODE"
 cl %CFLAGS% /Fo"%OBJ%\\" /Fe"%OUT%\gipmon.exe" "%TOOLS%gipmon\gipmon.cpp" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
 if errorlevel 1 exit /b 1
 
-for %%t in (gippower gipsvc gipctl gipvpad gipbind) do (
+for %%t in (gippower gipsvc gipctl gipvpad gipbind gipdongle) do (
     cl %CFLAGS% /Fo"%OBJ%\\" /Fe"%OUT%\%%t.exe" "%TOOLS%%%t\%%t.cpp" /link /SUBSYSTEM:CONSOLE
     if errorlevel 1 exit /b 1
 )
 
-echo Built gipmon, gippower, gipsvc, gipctl, gipvpad and gipbind in %OUT%
+echo Built gipmon, gippower, gipsvc, gipctl, gipvpad, gipbind and gipdongle in %OUT%
