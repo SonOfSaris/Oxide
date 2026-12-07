@@ -18,10 +18,14 @@ All tools build with `tools\build.bat` (Visual Studio 2019+ with C++) into `buil
 | [gipsvc / gipctl](tools/gipsvc/README.md) | Helper service and client: power-off without UAC, off-on-sleep policy |
 | [gipvpad](tools/gipvpad/README.md) | Prototype for Windows' built-in virtual Xbox controller, with rumble forwarding |
 | [gipbind](tools/gipbind/README.md) | Switches the adapter between Microsoft's driver and WinUSB, headlessly, and repairs a stuck adapter without a reboot |
-| [gipdongle](tools/gipdongle/README.md) | Runs the adapter from our own code over WinUSB: firmware, radio and pairing, then each controller's session with input, rumble and power off (Stages 1–3) |
+| [gipdongle](tools/gipdongle/README.md) | Runs the adapter from our own code over WinUSB: firmware, radio and pairing, each controller's session with input, rumble and power off, and the bridge to Windows' virtual controllers (Stages 1–4) |
+| [gipui](tools/gipui/README.md) | A window for our adapter driver: live controller drawings, virtual slots you drag controllers into, and per-controller names, colours and deadzones |
+| [gipcheck](tools/gipcheck/README.md) | Shows what games see: logs XInput and Windows.Gaming.Input input, and sends rumble the way a game does |
 
 ## License
 
 GPL-2.0; see [LICENSE](LICENSE). The project ports code from [xone](https://github.com/dlundqvist/xone), which is also GPL-2.0.
+
+gipui draws its window with [Dear ImGui](https://github.com/ocornut/imgui) (MIT), vendored in [third_party](third_party/README.md) with its license.
 
 **Not included:** the adapter firmware (`FW_ACC_00U.bin`). It belongs to Microsoft, and the tools load it from the local Windows driver store at runtime.

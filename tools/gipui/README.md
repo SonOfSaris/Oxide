@@ -1,0 +1,116 @@
+# gipui
+
+gipui is a window for [our own adapter driver](../../docs/dongle-driver-plan.md). It runs the driver from [gipdongle](../gipdongle/README.md) (`tools/gipdongle/driver.h`) on a thread of its own. It shows:
+- every controller, live;
+- the virtual slots games see;
+- each controller's settings.
+
+It is drawn with [Dear ImGui](https://github.com/ocornut/imgui) (MIT; vendored in [third_party/imgui](../../third_party/README.md)) on Direct3D 11.
+
+## Running it
+
+```bat
+tools\build.bat
+build\gipui.exe
+```
+
+**It asks for administrator rights.** Two things need them:
+- creating Windows' virtual controllers;
+- switching the adapter's driver, which gipui does by running `gipbind` from the same folder.
+
+Settings are kept in `%LOCALAPPDATA%\XboxControllerCustom\gipui.ini`.
+
+## The window
+
+**Top bar:**
+- **Adapter:** which driver the adapter is on, with buttons to switch between WinUSB and Microsoft's driver.
+- **Our driver:**
+  - **Start**, **Stop**, and **Stop and turn controllers off**.
+  - **Pair (60 s)**.
+  - **Virtual pads:** turn the bridge on or off.
+  - **Auto-assign:** give each new controller the first free slot.
+  - **Radio statistics.**
+- **Show log:** opens the log in a window of its own. It can filter the log and copy it, and it shows errors in red.
+
+**Virtual slots:** four cards. Each one is one of Windows' built-in virtual Xbox controllers.
+- **What games see:** while a controller feeds the slot, the card draws the slot's live XInput state in the controller's colour. Otherwise it draws an empty port.
+- **Plugging in:** drag a controller onto a slot. Drag from one slot to another to swap them; games see no disconnect (see [Swapping slots](#swapping-slots)).
+- **Keep:** keeps the slot's virtual pad while its controller is off, so games keep its player number.
+- **Unplug:** takes the controller out of the slot.
+- **Recreate pads in slot order:** removes every pad and creates them again in slot order, so XInput's player numbers follow the slots.
+
+**Controllers:** a 2 × 2 grid of large live drawings. It holds the connected controllers first, then the remembered ones, which are dimmed. **Customize** opens a dialog with three tabs:
+- **General:**
+  - a nickname;
+  - whether game rumble is passed on;
+  - the Xbox button's brightness;
+  - the body colour;
+  - rumble tests and power off (or **Forget**, for a controller that is off).
+- **Deadzones:** inner and outer deadzones for each stick and trigger (below).
+- **Details:**
+  - model and USB ID;
+  - firmware;
+  - serial number;
+  - radio address;
+  - slot;
+  - how long it has been connected.
+
+The drawings are our own schematic, not Microsoft's artwork.
+
+**Colour.** Neither controller tested reports its colour. GIP has no documented field for it; the identify data and the extended capabilities reply carry none. So the colour is picked in Customize and kept by radio address.
+
+## Which XInput player a slot is
+
+Windows decides the XInput player of each virtual pad. gipui works it out by comparing:
+- **What the driver last sent the slot's pad:** with deadzones applied.
+- **Every XInput player's state:** read on a thread of its own every 5 ms.
+
+**The match:** the one player whose state matches is that slot's player. The tolerances are ±2 on the sticks and ±8 on the triggers, because XInput carries them at 8 bits.
+
+**Why it settles at once:** resting sticks are never exactly centred, so the match is almost always unique. While two pads send the same thing, the last answer stands. Players that are none of our slots are listed as "Other XInput players".
+
+## Deadzones
+
+The driver applies them before the virtual pad, so every game gets them. The controller's own drawing still shows its raw input.
+
+| Setting | Effect |
+|---|---|
+| Stick deadzone (0–50%) | **Radial:** nothing within that radius of the centre. Beyond it, output ramps linearly from zero and keeps the stick's direction. |
+| Stick outer deadzone (0–50%) | Full output that far short of the edge |
+| Trigger deadzone and outer deadzone (0–50%) | The same along the trigger's 0–1023 travel |
+
+**All zeros** passes input through untouched.
+
+**Live preview:** the Deadzones tab plots each stick (from above) and each trigger. It draws the raw position in grey and what games get in green.
+
+## Swapping slots
+
+**Swapping two filled slots creates and removes nothing.** Each slot keeps its virtual pad; only the controller feeding it changes. Each pad gets its new controller's latest input at once, with that controller's deadzones, and games see no disconnect.
+
+**Why:** the first version removed both pads and created two new ones on every swap. After about 20 removes and creates in ten seconds, Windows' `CreateController` never returned (2026-12-07). Every earlier call had taken 0–47 ms.
+
+**Moving into an empty slot** still removes the old slot's pad (unless it is kept) and creates the new one's.
+
+## If Windows hangs
+
+The window never waits for the driver:
+- **Its state:** the window copies the driver's state only when the driver is free, and otherwise shows the last copy.
+- **XInput:** it is read on a thread of its own.
+
+**In the top bar.** If a call into Windows' virtual controller DLL does not return within a second, the top bar names it, for example: "driver stuck for 12 s: Windows' CreateController has not returned".
+
+**Closing.** gipui waits at most 5 s for the driver to stop, then exits anyway. It doesn't linger in the background holding the adapter open.
+
+## Results (Windows 10 19045, 2026-12-07)
+
+| Check | Result |
+|---|---|
+| Two controllers (02DD and 02EA) | Both live in their slots, with each slot matched to its XInput player |
+| Two-player play session | Worked throughout, including random disconnects and reconnects |
+| Swapping slots, many times quickly | Held up after the fix above |
+| Deadzones | Worked as set, in game |
+| Serial numbers (extended command `0x04`) | `02990005062538` (02DD), `02VO0138334711` (02EA) |
+
+**Not measured yet:**
+- **Game rumble:** the round trip from a game through gipui.
+- **Latency:** the driver records it and prints it in the log when it stops, but no figures have been written down.

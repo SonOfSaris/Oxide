@@ -1,9 +1,15 @@
 # gipdongle
 
-gipdongle talks to the Xbox Wireless Adapter's chip (045E:02E6, MediaTek MT7612U) over WinUSB. It covers Stages 1 to 3 of [our own adapter driver](../../docs/dongle-driver-plan.md):
+gipdongle talks to the Xbox Wireless Adapter's chip (045E:02E6, MediaTek MT7612U) over WinUSB. It covers Stages 1 to 4 of [our own adapter driver](../../docs/dongle-driver-plan.md):
 - **Stage 1:** it reads the chip's identity, starts Microsoft's firmware, drives the adapter's LED and logs the events the chip sends.
 - **Stage 2:** it brings the radio up, turns pairing on and accepts controllers that connect.
 - **Stage 3:** it runs each controller's GIP session over the radio: identification, power on, input, rumble and power off.
+- **Stage 4:** it bridges each controller to one of Windows' built-in virtual Xbox controllers, so games see it.
+
+**Where the code is:**
+- **`driver.h`:** the driver itself.
+- **`gipdongle.cpp`:** the command line.
+- **[gipui](../gipui/README.md):** a window that runs the same driver.
 
 The code is ported from [xone](https://github.com/dlundqvist/xone) (GPL-2.0):
 - **From `transport/mt76.c`:** register access, EFUSE reads, MCU command framing, the firmware upload and the radio init.
@@ -19,6 +25,7 @@ build\gipbind.exe winusb                  rem elevated: put the adapter on WinUS
 build\gipdongle.exe info                  rem chip ID, MAC address, firmware state (read-only)
 build\gipdongle.exe demo --seconds 15     rem start firmware, LED sequence, then log events for 15 s
 build\gipdongle.exe radio --seconds 120   rem start firmware and radio, run controller sessions for 120 s
+build\gipdongle.exe bridge --seconds 120  rem elevated: the same, with a virtual pad per controller
 build\gipbind.exe microsoft               rem elevated: back to Microsoft's driver
 ```
 
@@ -28,7 +35,7 @@ Two options replace the short rumble test:
 
 `gipdongle reset` resets the chip's MCU, the "vendor reset" Linux mt76 sends before every firmware upload. `gipbind microsoft` does the same on its own before it hands the adapter back to Microsoft's driver.
 
-The gipdongle commands need no administrator rights of their own; only the driver switch does.
+The other gipdongle commands need no administrator rights of their own; only the driver switch does. `bridge` needs them to create virtual pads.
 
 ## Starting the firmware (`demo` and `radio`)
 
@@ -76,6 +83,49 @@ GIP packets travel inside 802.11 QoS data frames. Toward a controller, gipdongle
    - It prints input whenever a button changes, a trigger moves by 100 or more (of 1023), or a stick by 6000 or more.
    - It prints Xbox button presses, battery status, and any other packet types.
 6. **Rumble test:** 2 s after the start, it runs the left motor, the right motor, the left trigger and the right trigger, 0.6 s each at 40%.
+
+## The bridge (Stage 4)
+
+**Virtual pads.** The pads are Windows' built-in virtual Xbox controllers, from `xboxgipsynthetic.dll`; see [gipvpad](../gipvpad/README.md) for the API.
+
+**Virtual slots.** The driver has four of them. Each slot holds:
+- one pad;
+- the radio address of the controller assigned to it.
+
+**How a controller gets a slot.** Once it has identified, it feeds the slot assigned to its address. With auto-assign on, a new controller takes the first unassigned slot instead.
+- **Creating pads:** a slot's pad is created when its controller arrives.
+- **Removing pads:** a slot's pad is removed when its controller leaves, unless the slot is kept. A kept slot holds its pad with a neutral report, so games keep its player number.
+- **Player order:** pads are created in slot order. `RebuildPads` re-creates them all in that order, so XInput's player numbers follow the slots (as long as nothing else holds an XInput player).
+
+**Input.** The GIP input report is the pad's gamepad report, byte for byte. The driver applies the controller's deadzones, then calls `SendReport`.
+
+**Rumble.** Game rumble arrives through the pad's report callback, on the DLL's thread.
+- **Sending it on:** the driver's thread sends it over the radio, to whichever controller feeds that pad now.
+- **Spacing:** at most every 10 ms per controller, keeping only the newest.
+- **Off switch:** each controller has a setting that stops it.
+
+**Per-controller settings.** They are kept by radio address:
+- **Rumble:** whether game rumble is passed on.
+- **Light:** the Xbox button's brightness (GIP LED command, 0–50).
+- **Deadzones:** see [gipui](../gipui/README.md#deadzones).
+
+**Swapping slots creates and removes nothing.** Each slot keeps its pad, and only the controller feeding it changes. An earlier version removed and created both pads on every swap.
+- **The hang:** after about 20 of each in ten seconds, Windows' `CreateController` never returned (2026-12-07). Every earlier call had taken 0–47 ms.
+- **Naming the call:** every call into the DLL is now recorded, so gipui can name one that hangs.
+
+**Extended commands.** After power on, the driver also sends GIP command `0x1E` (extended) twice: capabilities (`0x00`) and serial number (`0x04`). Replies are subcommand, status, then data.
+
+| Controller | Capabilities reply | Serial number |
+|---|---|---|
+| 045E:02DD | `0x17`, then zeros | `02990005062538` |
+| 045E:02EA | not recorded | `02VO0138334711` |
+
+Neither reply carries the controller's colour.
+
+**Latency.** At the end, the summary prints three figures:
+- from the USB read to the virtual pad having the input;
+- of that, `SendReport` alone;
+- from the game's rumble callback to the radio.
 
 ## Results (Windows 10 19045, 2026-12-06)
 
