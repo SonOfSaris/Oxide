@@ -97,7 +97,7 @@ Each stage ends with something you can see, feel or measure. Each stage can be u
   - **Cold:** the upload took 157 ms, and the chip started the firmware without dropping off USB.
   - **Warm:** a reset was enough.
 - **LED:** the adapter visibly turned off and on in step with our commands. Register `0x78C` holds the LED mode.
-- **Open for Stage 2:** the chip has sent no events yet. The pair button has not been pressed during a logging window, and the rest of xone's radio init may have to run first.
+- **Open for Stage 2:** the chip has sent no events yet, even with the pair button pressed (possibly outside the logging window). The rest of xone's radio init may have to run first.
 
 ### Stage 2: Radio up, controller associates
 

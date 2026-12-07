@@ -40,7 +40,7 @@ build\gipbind.exe microsoft              rem elevated: back to Microsoft's drive
 | Cold start (after a replug) | Uploaded in 157 ms. The chip started the firmware without re-enumerating. |
 | Warm start (right after Microsoft's driver) | Reset only; firmware restarted |
 | LED | The adapter visibly turned off and on in step with the commands |
-| LED registers | Only `0x78C` changes: OFF `00FFFFFF`, ON `00000000`, BLINK `3232FFFF` |
-| Events | None in any run. The pair button has not been pressed during the logging window yet. |
+| LED registers | Only `0x78C` changes: OFF `00FFFFFF`, ON `00000000`, BLINK `3232FFFF`. Once, the ON after BLINK still read `3232FFFF` 150 ms later. |
+| Events | None in any run. In one run the pair button was pressed twice, possibly after the 15 s logging window had closed. |
 
 **Events are Stage 2.** The chip may only report events, the pair button included, after the rest of xone's radio init (calibration, channel setup, beacon).

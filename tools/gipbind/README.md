@@ -11,6 +11,7 @@ build\gipbind.exe status      rem which driver the adapter is on (no admin neede
 build\gipbind.exe winusb      rem bind Windows' inbox "WinUsb Device" driver   (elevated)
 build\gipbind.exe microsoft   rem reinstall Microsoft's Xbox adapter driver    (elevated)
 build\gipbind.exe cycle       rem power-cycle the adapter's USB port            (elevated)
+build\gipbind.exe holders     rem who holds the adapter or a controller open    (elevated)
 ```
 
 While the adapter is on WinUSB, Microsoft's Xbox stack sees no controllers. They only work through our own driver once it exists. `gipbind microsoft` always gets you back.
@@ -29,6 +30,29 @@ Nothing needs signing: both INFs are Microsoft's own and already in the driver s
 **`cycle`** sends `IOCTL_USB_HUB_CYCLE_PORT` to the adapter's parent hub for its own port. That is a soft replug; other devices on the same hub are untouched.
 
 **When the port cycle runs automatically.** After a switch, gipbind waits for the adapter to come up on the wanted driver. It cycles the port if Windows asked for a reboot, or if the adapter does not come up within 15 s.
+
+**`holders`** lists every process with an open handle to the adapter, one of its controllers or `\Device\XboxGIP`. It also lists handles to Xbox devices that are already gone. It reads the system handle table and names each process and the services it hosts.
+
+## Stopping the adapter first
+
+Before either install, gipbind asks Windows to stop the adapter and its controllers, the way a safe removal does (`CM_Query_And_Remove_SubTree`).
+
+**Changing the driver while something still holds a controller breaks the adapter.** Windows asks for a reboot, and the old instance of Microsoft's driver stays in memory. The adapter then fails with problem code 31 (status `0xC00002F0`). A replug does not clear it.
+
+**Who holds the controllers:**
+- **Windows' GameInput services** (`XboxService`, "XBOX Input Service", and `GameInputRedistService`) keep every controller open. They refuse to let go.
+- **Steam** can hold them too.
+
+**What gipbind does about it:**
+1. If something refuses, gipbind pauses the GameInput services and asks again. It starts them again when it exits.
+2. If something still refuses, gipbind names the processes holding the adapter and changes nothing.
+
+## Repairing problem code 31 without a reboot
+
+`gipbind microsoft` repairs an adapter left in that state. `gipbind status` points to it.
+1. **Let the old instance unload.** The GameInput services keep handles to the controllers that are gone. Pausing them lets the old `mt7612US` instance unload within a second. If it stays loaded, gipbind lists who still holds those handles and stops.
+2. **Pass through WinUSB.** The broken switch also left the adapter's network registration half-deleted, so reinstalling Microsoft's driver alone still fails with code 31. Switching to WinUSB first makes Windows rebuild it.
+3. **Reinstall Microsoft's driver** the usual way, and start the services again.
 
 ## Do not remove the device
 
@@ -49,3 +73,22 @@ A physical replug fixed it. Reinstalling the driver node in place avoids the pro
 **First attempt.** The first run used the delete-and-rescan restore and got stuck as described above. In that run Windows also asked for a reboot after switching to WinUSB, and Microsoft's GIP stack briefly still listed the controller. In the second run it did neither.
 
 **Untested:** the automatic port cycle was not needed in the successful run.
+
+## Results with a controller connected (2026-12-06)
+
+**The breakage.** An earlier version changed the driver without stopping the adapter first, while a controller was connected and Steam was open. The adapter got stuck with problem code 31, and a replug did not help.
+
+**The repair, by hand.** The steps were tested by hand, without a reboot:
+1. Stopping the GameInput services unloaded the old driver instance at once.
+2. Reinstalling Microsoft's driver alone still failed with code 31.
+3. A pass through WinUSB fixed it.
+
+`gipbind microsoft` now runs these steps itself. That path has not been run end to end yet, because the adapter has not been stuck since.
+
+**With the safe stop.** The round trip ran again with the controller connected and Steam closed:
+- **Before the switch:** `holders` listed `XboxService`, `GameInputRedistService` and `dwm.exe` holding the controller or `\Device\XboxGIP`.
+- **The stop:** it succeeded on the first request; all three let go, so no services needed pausing.
+- **The round trip:** WinUSB and back, with no reboot.
+- **The controller** was off the radio for about a minute. It turned itself off, then reconnected in XInput slot 0 after one press of the Xbox button.
+
+**Untested:** pausing the GameInput services after a refusal. Nothing has refused since the safe stop was added.
