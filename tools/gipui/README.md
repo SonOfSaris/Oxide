@@ -30,7 +30,8 @@ Settings are kept in `%LOCALAPPDATA%\XboxControllerCustom\gipui.ini`.
   - **Virtual pads:** turn the bridge on or off.
   - **Auto-assign:** give each new controller the first free slot.
   - **Radio statistics.**
-- **Show log:** opens the log in a window of its own. It can filter the log and copy it, and it shows errors in red.
+- **Theme:** picks a colour scheme (see [Themes](#themes)).
+- **Show log:** opens the log in a window of its own. It can filter the log and copy it, and it shows errors in its warning colour.
 
 **Virtual slots:** four cards. Each one is one of Windows' built-in virtual Xbox controllers.
 - **What games see:** while a controller feeds the slot, the card draws the slot's live XInput state in the controller's colour. Otherwise it draws an empty port.
@@ -58,6 +59,31 @@ Settings are kept in `%LOCALAPPDATA%\XboxControllerCustom\gipui.ini`.
 The drawings are our own schematic, not Microsoft's artwork.
 
 **Colour.** Neither controller tested reports its colour. GIP has no documented field for it; the identify data and the extended capabilities reply carry none. So the colour is picked in Customize and kept by radio address.
+
+## Themes
+
+**Theme** in the top bar opens a menu of colour schemes after the major consoles:
+
+| Maker | Themes |
+|---|---|
+| Microsoft | Xbox One (the original look, and the default), Xbox Series X\|S, Xbox 360 |
+| Sony | PlayStation, PlayStation 2, PlayStation 5 |
+| Nintendo | NES, Super Nintendo, Nintendo 64, GameCube, Wii, Nintendo Switch, Game Boy |
+| Sega | Genesis, Dreamcast |
+| Atari | Atari 2600 |
+
+**What a theme covers:**
+- **The window:** every colour, and the log window's.
+- **The title bars:** dark or light to match. On Windows 11 they also take the theme's own colours.
+- **The controller drawings:** the body colour for controllers with none chosen, the buttons and sticks, and the face buttons in that console's colours.
+- **Labels:** the PlayStation themes label the face buttons with shapes in the places they share: cross for A, circle for B, square for X, triangle for Y.
+- **Shape:** the corner rounding. The NES, Game Boy and Atari themes outline their buttons and fields.
+
+**What it doesn't change:** the drawing stays an Xbox controller. The themes borrow each console's colours only, with no logos or artwork.
+
+**Choosing one.** Pointing at a theme in the menu shows it at once; clicking keeps it. The choice is saved as `theme=` in `gipui.ini`.
+
+**Readable text.** Text must keep at least 4.5:1 contrast against buttons, fields and tabs. A theme's own pick that falls short is shaded until it reads.
 
 ## Which XInput player a slot is
 

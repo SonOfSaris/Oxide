@@ -13,7 +13,8 @@
 //     Drag one onto a slot. Customize names it, sets its colour, and shows
 //     its details, tests, power off and settings;
 //   - the log, in a window of its own (Show log), with its newest line along
-//     the bottom of the main window.
+//     the bottom of the main window;
+//   - themes after the major consoles (Theme), for both windows.
 // It needs admin rights (virtual pads, driver switching), so it asks for them.
 // Settings live in %LOCALAPPDATA%\XboxControllerCustom\gipui.ini.
 // Drawn with Dear ImGui (MIT, third_party/imgui). See tools/gipui/README.md.
@@ -21,6 +22,7 @@
 #include "../gipdongle/driver.h"
 
 #include <d3d11.h>
+#include <dwmapi.h>
 #include <dxgi.h>
 #include <fcntl.h>
 #include <io.h>
@@ -36,6 +38,7 @@
 #include "imgui_impl_win32.h"
 
 #pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "xinput.lib")
 
@@ -389,6 +392,268 @@ private:
 DriverHost g_driver;
 
 // ---------------------------------------------------------------------------
+// Themes: colour schemes after the major consoles. They borrow each console's
+// colours only (no logos or artwork). The controller drawing stays an Xbox
+// controller; a theme recolours it, and the PlayStation ones label its face
+// buttons with shapes in the places they share (cross for A, circle for B,
+// square for X, triangle for Y).
+// ---------------------------------------------------------------------------
+
+enum class Glyphs { kLetters, kShapes };
+
+struct Theme {
+    const char* id;     // kept in gipui.ini
+    const char* name;
+    const char* maker;  // the picker groups themes by maker
+    bool light;         // dark text on light backgrounds
+    bool outlined;      // buttons and fields get a border (the pixel-era looks)
+    float rounding;     // corner radius at 100%
+    // 0xRRGGBB from here on
+    uint32_t bg, panel, card, border, text, muted;
+    uint32_t button, accent;    // buttons; check marks, slider grabs, tabs
+    uint32_t live, warn, info;  // working, trouble, pairing
+    // the controller drawing: body (when no colour is chosen) and its edge,
+    // buttons at rest and pressed, the stick wells, and labels on the buttons
+    uint32_t padBody, padEdge, padIdle, padHot, padWell, padText;
+    uint32_t face[4];  // A, B, X, Y: bottom, right, left, top
+    Glyphs glyphs;
+};
+
+// clang-format off
+const Theme kThemes[] = {
+    // id           name               maker        light  outl.  round
+    {"xboxone",     "Xbox One",        "Microsoft", false, false, 4,
+     0x171A1F, 0x1F2129, 0x1C1F26, 0x3B404D, 0xE6EBF0, 0x8A929E,
+     0x335C45, 0x73D98C, 0x5DCAA5, 0xFF9966, 0x80D9FF,
+     0x343A46, 0x5A6270, 0x4E5664, 0x78C8FF, 0x1E2128, 0xE6EBF0,
+     {0x6EC44A, 0xE24A3C, 0x4092E4, 0xECC43C}, Glyphs::kLetters},
+    {"xboxseries",  "Xbox Series X|S", "Microsoft", false, false, 6,
+     0x0C0C0D, 0x151617, 0x1A1B1D, 0x2E3033, 0xF0F0F0, 0x8E9196,
+     0x107C10, 0x5BC236, 0x5BC236, 0xFF8A65, 0x7FD3FF,
+     0x222326, 0x3E4044, 0x3A3C41, 0x9BF00B, 0x0E0E0F, 0xE8E8E8,
+     {0x5DBB3F, 0xE0443A, 0x3B8EDB, 0xEFC23A}, Glyphs::kLetters},
+    {"xbox360",     "Xbox 360",        "Microsoft", true,  false, 6,
+     0xE4E7EA, 0xF2F3F5, 0xFFFFFF, 0xC3C8CE, 0x22262A, 0x646C76,
+     0xB4DB82, 0x3F9418, 0x2B7F17, 0xC2410C, 0x1E6FB5,
+     0xF4F5F6, 0xA9AFB6, 0xC9CED4, 0x6CC417, 0x8E959D, 0x2B2F33,
+     {0x5DAE2F, 0xD93A2E, 0x2F7BD0, 0xE8B91E}, Glyphs::kLetters},
+
+    {"ps1",         "PlayStation",     "Sony",      true,  false, 3,
+     0xCDCED1, 0xDCDDDF, 0xE9EAEB, 0xA2A4A9, 0x1E1F22, 0x52555B,
+     0xB9C0D8, 0x2E5FB0, 0x0B7A3B, 0xB3202A, 0x2E5FB0,
+     0xC4C5C8, 0x8C8E93, 0x85878D, 0x2E5FB0, 0x46484D, 0xF2F2F4,
+     {0x6E9BE0, 0xE8505A, 0xDA78BC, 0x24B394}, Glyphs::kShapes},
+    {"ps2",         "PlayStation 2",   "Sony",      false, false, 2,
+     0x0A0B0F, 0x13151B, 0x171A21, 0x2A2F3B, 0xE7E9EF, 0x878D9A,
+     0x1F3F99, 0x5B8CFF, 0x58B7FF, 0xFF6B5B, 0x8FB3FF,
+     0x1B1C20, 0x3A3D45, 0x30333A, 0x4A7DFF, 0x0B0C0E, 0xE7E9EF,
+     {0x7FA8E8, 0xF06A72, 0xE08BC8, 0x3CC7A6}, Glyphs::kShapes},
+    {"ps5",         "PlayStation 5",   "Sony",      false, false, 10,
+     0x0B1020, 0x121A33, 0x16203D, 0x2A365E, 0xF2F4FA, 0x8E98B8,
+     0x0070D1, 0x4BA3FF, 0x5CC8FF, 0xFF7A6B, 0xA9CCFF,
+     0xE8EBF1, 0xA7ADBB, 0x2B2F3A, 0x3D9BFF, 0x1C1F27, 0xF2F4FA,
+     {0x8DB4F0, 0xF08C92, 0xE6A1D3, 0x6FD8C0}, Glyphs::kShapes},
+
+    {"nes",         "NES",             "Nintendo",  false, true,  0,
+     0x1E1E1F, 0x2A2A2B, 0x313132, 0x4C4C4E, 0xE9E8E4, 0xA09F9A,
+     0xB71C1C, 0xE53935, 0x8BD17C, 0xFF7043, 0x90CAF9,
+     0xCFCECA, 0x8D8C88, 0x505054, 0xE53935, 0x3A3A3B, 0xE9E8E4,
+     {0xD32F2F, 0xD32F2F, 0xD32F2F, 0xD32F2F}, Glyphs::kLetters},
+    {"snes",        "Super Nintendo",  "Nintendo",  true,  false, 5,
+     0xD0D0D7, 0xDEDEE5, 0xE9E9EE, 0xA4A3B3, 0x211F2D, 0x58566A,
+     0xBDB6E3, 0x5B4E9A, 0x2F7D3B, 0xB0303C, 0x4B4FB5,
+     0xDADADF, 0x9C9AA8, 0x4A4757, 0x7B68D8, 0x5E5C6C, 0xF2F1F7,
+     {0xE6B71E, 0xD12F3A, 0x2E9A4B, 0x2B5FC2}, Glyphs::kLetters},
+    {"n64",         "Nintendo 64",     "Nintendo",  false, false, 6,
+     0x1D1E23, 0x26282E, 0x2B2D34, 0x41444D, 0xEDEDED, 0x9A9EA8,
+     0x2E4EB2, 0xF2C12E, 0x4CC266, 0xEF5350, 0xF2C12E,
+     0x9C9EA3, 0x6C6E73, 0x4A4C52, 0xF2C12E, 0x2F3136, 0xEDEDED,
+     {0x2F4FB4, 0x2E9E46, 0xF2C12E, 0xD7262E}, Glyphs::kLetters},
+    {"gamecube",    "GameCube",        "Nintendo",  false, false, 8,
+     0x1A152C, 0x221C3A, 0x282144, 0x40376A, 0xEFEBF9, 0xA59DC4,
+     0x5646A6, 0x9D8BFF, 0x4CD08A, 0xFF6B5E, 0xC3B5FF,
+     0x5B50A3, 0x8479C4, 0x3C3470, 0xF5C518, 0x2A2452, 0xEFEBF9,
+     {0x2BB673, 0xE0453B, 0xC9C5D6, 0xC9C5D6}, Glyphs::kLetters},
+    {"wii",         "Wii",             "Nintendo",  true,  false, 12,
+     0xECEFF3, 0xF7F9FB, 0xFFFFFF, 0xCBD3DC, 0x283039, 0x66717D,
+     0xC4ECFA, 0x18A6DD, 0x0B76A3, 0xD23F3A, 0x0B76A3,
+     0xF5F6F7, 0xB5BCC4, 0xD3D8DE, 0x34BEED, 0xA3AAB2, 0x283039,
+     {0x34BEED, 0x34BEED, 0x34BEED, 0x34BEED}, Glyphs::kLetters},
+    {"switch",      "Nintendo Switch", "Nintendo",  false, false, 12,
+     0x1B1B1D, 0x232325, 0x2A2A2D, 0x3D3D41, 0xF1F1F1, 0x9C9CA1,
+     0xC8101E, 0x00C3E3, 0x00C3E3, 0xFF4554, 0x00C3E3,
+     0x323236, 0x505056, 0x4A4A50, 0xFF4554, 0x161618, 0xF1F1F1,
+     {0xFF4554, 0xFF4554, 0x00C3E3, 0x00C3E3}, Glyphs::kLetters},
+    {"gameboy",     "Game Boy",        "Nintendo",  true,  true,  0,
+     0x9BBC0F, 0x8BAC0F, 0x9BBC0F, 0x306230, 0x0F380F, 0x306230,
+     0x9BBC0F, 0x0F380F, 0x0F380F, 0x7A2E0E, 0x0F380F,
+     0x8BAC0F, 0x306230, 0x306230, 0x0F380F, 0x306230, 0x9BBC0F,
+     {0x0F380F, 0x0F380F, 0x0F380F, 0x0F380F}, Glyphs::kLetters},
+
+    {"genesis",     "Genesis",         "Sega",      false, false, 3,
+     0x0B0B0B, 0x151515, 0x1A1A1A, 0x343434, 0xEDEDED, 0x939393,
+     0xB3121D, 0xE2231A, 0x4DA3FF, 0xFF6A4D, 0x4DA3FF,
+     0x1C1C1C, 0x3C3C3C, 0x343434, 0xE2231A, 0x0A0A0A, 0xEDEDED,
+     {0xBDBDBD, 0xBDBDBD, 0xBDBDBD, 0xBDBDBD}, Glyphs::kLetters},
+    {"dreamcast",   "Dreamcast",       "Sega",      true,  false, 8,
+     0xEBEBE6, 0xF5F5F1, 0xFFFFFF, 0xCDCDC5, 0x25272A, 0x676A6F,
+     0xF7B088, 0xE0581A, 0x1565C0, 0xC62828, 0x1565C0,
+     0xF0F0EB, 0xB3B3AB, 0xCACAC2, 0xF26A21, 0x9E9E96, 0x2B2B2B,
+     {0xE03A3E, 0x2F6FD6, 0xF2C230, 0x2EA055}, Glyphs::kLetters},
+
+    {"atari2600",   "Atari 2600",      "Atari",     false, true,  0,
+     0x16100B, 0x21170F, 0x281D13, 0x4B3726, 0xF2E7D7, 0xA9957C,
+     0x6E4322, 0xE8731C, 0xF0B24A, 0xE5533B, 0xE8731C,
+     0x1B1B1B, 0x3D3D3D, 0x363636, 0xD2401E, 0x0B0B0B, 0xF2E7D7,
+     {0xC8321E, 0xC8321E, 0xC8321E, 0xC8321E}, Glyphs::kLetters},
+};
+// clang-format on
+constexpr int kThemeCount = int(sizeof kThemes / sizeof kThemes[0]);
+
+int g_theme = 0;          // the chosen theme (saved)
+int g_themePreview = -1;  // the one pointed at in the theme menu, shown meanwhile
+
+int ThemeShown() { return g_themePreview >= 0 ? g_themePreview : g_theme; }
+const Theme& T() { return kThemes[ThemeShown()]; }
+
+ImVec4 Vec(uint32_t rgb, float a = 1) {
+    return ImVec4(float((rgb >> 16) & 0xFF) / 255.0f, float((rgb >> 8) & 0xFF) / 255.0f, float(rgb & 0xFF) / 255.0f, a);
+}
+ImU32 Col(uint32_t rgb, float a = 1) { return ImGui::ColorConvertFloat4ToU32(Vec(rgb, a)); }
+
+// a, moved toward b by t (0-1)
+uint32_t Mix(uint32_t a, uint32_t b, float t) {
+    uint32_t out = 0;
+    for (int shift = 0; shift <= 16; shift += 8) {
+        const float x = float((a >> shift) & 0xFF), y = float((b >> shift) & 0xFF);
+        out |= uint32_t(x + (y - x) * t + 0.5f) << shift;
+    }
+    return out;
+}
+
+// WCAG relative luminance and contrast ratio.
+float Luminance(uint32_t rgb) {
+    auto lin = [](uint32_t v) {
+        const float c = float(v & 0xFF) / 255.0f;
+        return c <= 0.03928f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
+    };
+    return 0.2126f * lin(rgb >> 16) + 0.7152f * lin(rgb >> 8) + 0.0722f * lin(rgb);
+}
+float Contrast(uint32_t a, uint32_t b) {
+    const float x = Luminance(a), y = Luminance(b);
+    return (std::max(x, y) + 0.05f) / (std::min(x, y) + 0.05f);
+}
+
+// A background that `text` reads on (4.5:1): moved away from the text's
+// brightness as far as needed.
+uint32_t Readable(uint32_t bg, uint32_t text) {
+    const uint32_t away = Luminance(text) > 0.18f ? 0x000000 : 0xFFFFFF;
+    for (int i = 0; i < 30 && Contrast(bg, text) < 4.5f; ++i) bg = Mix(bg, away, 0.08f);
+    return bg;
+}
+
+// A hovered or pressed shade of a background with text on it: lighter on dark
+// themes and darker on light ones, or the other way if the text would stop
+// reading.
+uint32_t Shade(uint32_t bg, uint32_t text, bool light, float t) {
+    const uint32_t lifted = Mix(bg, light ? 0x000000 : 0xFFFFFF, t);
+    return Contrast(lifted, text) >= 4.5f ? lifted : Readable(Mix(bg, light ? 0xFFFFFF : 0x000000, t), text);
+}
+
+// The theme's colours and corners for the current ImGui context. Sizes come
+// from SetupStyle; `scale` is the window's DPI scale.
+void ApplyTheme(const Theme& t, float scale) {
+    ImGuiStyle& style = ImGui::GetStyle();
+    if (t.light)
+        ImGui::StyleColorsLight(&style);
+    else
+        ImGui::StyleColorsDark(&style);
+    ImVec4* c = style.Colors;
+    auto set = [c](ImGuiCol i, uint32_t rgb, float a = 1) { c[i] = Vec(rgb, a); };
+    const uint32_t frame = Readable(Mix(t.card, t.text, 0.08f), t.text);
+    const uint32_t button = Readable(t.button, t.text);
+    const uint32_t header = Readable(Mix(t.card, t.accent, 0.30f), t.text);
+    const uint32_t tab = Readable(Mix(t.panel, t.accent, 0.15f), t.text);
+    const uint32_t tabOn = Readable(Mix(t.panel, t.accent, 0.32f), t.text);
+    const uint32_t title = Readable(Mix(t.card, t.accent, 0.25f), t.text);
+    set(ImGuiCol_Text, t.text);
+    set(ImGuiCol_TextDisabled, t.muted);
+    set(ImGuiCol_WindowBg, t.bg);
+    set(ImGuiCol_ChildBg, t.panel);
+    set(ImGuiCol_PopupBg, t.card);
+    set(ImGuiCol_Border, t.border);
+    set(ImGuiCol_BorderShadow, 0, 0);
+    set(ImGuiCol_FrameBg, frame);
+    set(ImGuiCol_FrameBgHovered, Readable(Mix(frame, t.accent, 0.18f), t.text));
+    set(ImGuiCol_FrameBgActive, Readable(Mix(frame, t.accent, 0.30f), t.text));
+    set(ImGuiCol_CheckboxSelectedBg, frame);
+    set(ImGuiCol_TitleBg, title);
+    set(ImGuiCol_TitleBgActive, title);
+    set(ImGuiCol_TitleBgCollapsed, title);
+    set(ImGuiCol_MenuBarBg, t.panel);
+    set(ImGuiCol_ScrollbarBg, t.panel, 0);
+    set(ImGuiCol_ScrollbarGrab, Mix(t.panel, t.muted, 0.5f));
+    set(ImGuiCol_ScrollbarGrabHovered, Mix(t.panel, t.muted, 0.75f));
+    set(ImGuiCol_ScrollbarGrabActive, t.muted);
+    set(ImGuiCol_CheckMark, t.accent);
+    set(ImGuiCol_SliderGrab, t.accent);
+    set(ImGuiCol_SliderGrabActive, Mix(t.accent, t.light ? 0x000000 : 0xFFFFFF, 0.2f));
+    set(ImGuiCol_Button, button);
+    set(ImGuiCol_ButtonHovered, Shade(button, t.text, t.light, 0.12f));
+    set(ImGuiCol_ButtonActive, Shade(button, t.text, t.light, 0.22f));
+    set(ImGuiCol_Header, header);
+    set(ImGuiCol_HeaderHovered, Shade(header, t.text, t.light, 0.10f));
+    set(ImGuiCol_HeaderActive, Shade(header, t.text, t.light, 0.18f));
+    set(ImGuiCol_Separator, t.border);
+    set(ImGuiCol_SeparatorHovered, t.accent);
+    set(ImGuiCol_SeparatorActive, t.accent);
+    set(ImGuiCol_ResizeGrip, t.border, 0.5f);
+    set(ImGuiCol_ResizeGripHovered, t.accent, 0.7f);
+    set(ImGuiCol_ResizeGripActive, t.accent);
+    set(ImGuiCol_InputTextCursor, t.text);
+    set(ImGuiCol_Tab, tab);
+    set(ImGuiCol_TabHovered, Shade(tabOn, t.text, t.light, 0.10f));
+    set(ImGuiCol_TabSelected, tabOn);
+    set(ImGuiCol_TabSelectedOverline, t.accent);
+    set(ImGuiCol_TabDimmed, tab);
+    set(ImGuiCol_TabDimmedSelected, tabOn);
+    set(ImGuiCol_TabDimmedSelectedOverline, t.border);
+    set(ImGuiCol_PlotLines, t.muted);
+    set(ImGuiCol_PlotLinesHovered, t.accent);
+    set(ImGuiCol_PlotHistogram, t.live);
+    set(ImGuiCol_PlotHistogramHovered, t.live);
+    set(ImGuiCol_TableHeaderBg, frame);
+    set(ImGuiCol_TableBorderStrong, t.border);
+    set(ImGuiCol_TableBorderLight, t.border);
+    set(ImGuiCol_TextLink, t.info);
+    set(ImGuiCol_TextSelectedBg, t.accent, 0.35f);
+    set(ImGuiCol_TreeLines, t.border);
+    set(ImGuiCol_DragDropTarget, t.accent);
+    set(ImGuiCol_NavCursor, t.accent);
+    c[ImGuiCol_ModalWindowDimBg] = t.light ? ImVec4(0.15f, 0.15f, 0.15f, 0.35f) : ImVec4(0, 0, 0, 0.55f);
+    style.FrameRounding = style.GrabRounding = style.PopupRounding = style.TabRounding = t.rounding * scale;
+    style.ChildRounding = t.rounding * 1.5f * scale;
+    style.FrameBorderSize = t.outlined ? 1.0f : 0.0f;
+}
+
+// The title bar to match: dark or light (Windows 10 and 11), and on Windows 11
+// the theme's own colours. Windows 10 repaints the title bar only when the
+// window's active state changes, so that is toggled and put back.
+void ThemeTitleBar(HWND hwnd, const Theme& t) {
+    const BOOL dark = !t.light;
+    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
+    const COLORREF caption = RGB((t.bg >> 16) & 0xFF, (t.bg >> 8) & 0xFF, t.bg & 0xFF);
+    const COLORREF text = RGB((t.text >> 16) & 0xFF, (t.text >> 8) & 0xFF, t.text & 0xFF);
+    DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof caption);
+    DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */, &text, sizeof text);
+    if (IsWindowVisible(hwnd)) {
+        const BOOL active = GetForegroundWindow() == hwnd;
+        DefWindowProcW(hwnd, WM_NCACTIVATE, !active, 0);
+        DefWindowProcW(hwnd, WM_NCACTIVATE, active, 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Settings file
 // ---------------------------------------------------------------------------
 
@@ -432,6 +697,9 @@ void LoadConfig() {
             g_config.bridge = val == "1";
         } else if (key == "autoassign") {
             g_config.autoAssign = val == "1";
+        } else if (key == "theme") {
+            for (int i = 0; i < kThemeCount; ++i)
+                if (val == kThemes[i].id) g_theme = i;
         } else if (key.size() == 5 && key.compare(0, 4, "slot") == 0) {
             int i = key[4] - '1';
             if (i >= 0 && i < kSlots && ParseMac(val, &m)) {
@@ -470,7 +738,8 @@ void LoadConfig() {
 void SaveConfig() {
     FILE* f = nullptr;
     if (_wfopen_s(&f, ConfigPath().c_str(), L"w") != 0 || !f) return;
-    fprintf(f, "bridge=%d\nautoassign=%d\n", g_config.bridge ? 1 : 0, g_config.autoAssign ? 1 : 0);
+    fprintf(f, "bridge=%d\nautoassign=%d\ntheme=%s\n", g_config.bridge ? 1 : 0, g_config.autoAssign ? 1 : 0,
+            kThemes[g_theme].id);
     for (int i = 0; i < kSlots; ++i) {
         const Slot& s = g_config.slots[size_t(i)];
         if (s.assigned) fprintf(f, "slot%d=%s\n", i + 1, MacText(s.addr.data()).c_str());
@@ -557,10 +826,19 @@ PadState FromXInput(const XINPUT_GAMEPAD& g) {
     return s;
 }
 
-ImU32 Dim(ImU32 c, bool dim) {
-    if (!dim) return c;
-    ImVec4 v = ImGui::ColorConvertU32ToFloat4(c);
-    return ImGui::ColorConvertFloat4ToU32(ImVec4(v.x * 0.45f, v.y * 0.45f, v.z * 0.45f, v.w));
+// a and b mixed (t of the way to b), alpha from a
+ImU32 MixU32(ImU32 a, ImU32 b, float t) {
+    const ImVec4 x = ImGui::ColorConvertU32ToFloat4(a), y = ImGui::ColorConvertU32ToFloat4(b);
+    return ImGui::ColorConvertFloat4ToU32(
+        ImVec4(x.x + (y.x - x.x) * t, x.y + (y.y - x.y) * t, x.z + (y.z - x.z) * t, x.w));
+}
+
+// Faded into the background, for a controller that is off.
+ImU32 Dim(ImU32 c, bool dim) { return dim ? MixU32(c, Col(T().panel), 0.55f) : c; }
+
+float Luma(ImU32 c) {
+    const ImVec4 v = ImGui::ColorConvertU32ToFloat4(c);
+    return 0.299f * v.x + 0.587f * v.y + 0.114f * v.z;
 }
 
 // An outline that stands out from a body colour: darker for light bodies,
@@ -574,17 +852,20 @@ ImU32 EdgeFor(ImU32 c) {
 }
 
 // Our own schematic drawing (not Microsoft's artwork), laid out on a 300 x 200
-// grid and scaled to `width`, with its top left at `o`. `color` is the body
-// colour (0 for the default slate). Labels are left off when it is drawn small.
+// grid and scaled to `width`, with its top left at `o`, in the theme's colours.
+// `color` is the body colour (0 for the theme's). Labels are left off when it
+// is drawn small.
 void DrawPadAt(ImDrawList* dl, ImVec2 o, const PadState& s, float width, bool live, ImU32 color = 0) {
+    const Theme& t = T();
     float k = width / 300.0f;
     const bool labels = k >= 0.45f;
     auto P = [&](float x, float y) { return ImVec2(o.x + x * k, o.y + y * k); };
     bool dim = !live;
-    const ImU32 body = Dim(color ? color : IM_COL32(52, 58, 70, 255), dim);
-    const ImU32 edge = Dim(color ? EdgeFor(color) : IM_COL32(90, 98, 112, 255), dim);
-    const ImU32 idle = Dim(IM_COL32(78, 86, 100, 255), dim), hot = Dim(IM_COL32(120, 200, 255, 255), dim);
-    const ImU32 text = Dim(IM_COL32(230, 235, 240, 255), dim);
+    const ImU32 bodyFull = color ? color : Col(t.padBody);
+    const ImU32 body = Dim(bodyFull, dim);
+    const ImU32 edge = Dim(color ? EdgeFor(color) : Col(t.padEdge), dim);
+    const ImU32 idle = Dim(Col(t.padIdle), dim), hot = Dim(Col(t.padHot), dim);
+    const ImU32 text = Dim(Col(t.padText), dim);
     auto on = [&](uint16_t bit) { return (s.buttons & bit) != 0; };
 
     // triggers (fill rises with the pull) and bumpers
@@ -626,7 +907,7 @@ void DrawPadAt(ImDrawList* dl, ImVec2 o, const PadState& s, float width, bool li
 
     // sticks: base ring, knob moved by the stick, lit when clicked
     auto stick = [&](float cx, float cy, int16_t x, int16_t y, bool click) {
-        dl->AddCircleFilled(P(cx, cy), 21 * k, IM_COL32(30, 33, 40, 255), 32);
+        dl->AddCircleFilled(P(cx, cy), 21 * k, Dim(Col(t.padWell), dim), 32);
         float dx = float(x) / 32768.0f * 11.0f, dy = -float(y) / 32768.0f * 11.0f;
         dl->AddCircleFilled(P(cx + dx, cy + dy), 13 * k, click ? hot : idle, 32);
         dl->AddCircle(P(cx + dx, cy + dy), 13 * k, edge, 32, 1.2f * k);
@@ -642,22 +923,51 @@ void DrawPadAt(ImDrawList* dl, ImVec2 o, const PadState& s, float width, bool li
     dl->AddRectFilled(P(dx - 20, dy - 6), P(dx - 6, dy + 6), on(kBtnLeft) ? hot : idle, 2 * k);
     dl->AddRectFilled(P(dx + 6, dy - 6), P(dx + 20, dy + 6), on(kBtnRight) ? hot : idle, 2 * k);
 
-    // face buttons in their usual colours, bright when pressed
-    auto face = [&](float cx, float cy, bool b, ImU32 col, const char* label) {
-        ImVec4 c = ImGui::ColorConvertU32ToFloat4(col);
-        ImU32 off = Dim(ImGui::ColorConvertFloat4ToU32(ImVec4(c.x * 0.35f, c.y * 0.35f, c.z * 0.35f, 1)), dim);
-        dl->AddCircleFilled(P(cx, cy), 9.5f * k, b ? Dim(col, dim) : off, 24);
-        if (labels) dl->AddText(ImGui::GetFont(), 12 * k, P(cx - 3.5f, cy - 7), text, label);
+    // face buttons in the theme's colours, full when pressed. Letters sit on a
+    // coloured button; PlayStation shapes are coloured on a dark one, and turn
+    // dark on the colour when pressed.
+    auto face = [&](float cx, float cy, bool b, int i, const char* label) {
+        const ImU32 col = Col(t.face[i]);
+        const ImU32 rest = MixU32(col, t.light ? bodyFull : IM_COL32(0, 0, 0, 255), 0.65f);
+        const ImVec2 c = P(cx, cy);
+        if (t.glyphs == Glyphs::kLetters) {
+            const ImU32 fill = Dim(b ? col : rest, dim);
+            dl->AddCircleFilled(c, 9.5f * k, fill, 24);
+            const ImU32 ink = Luma(fill) > 0.55f ? IM_COL32(24, 24, 28, 255) : IM_COL32(246, 246, 248, 255);
+            if (labels) dl->AddText(ImGui::GetFont(), 12 * k, P(cx - 3.5f, cy - 7), MixU32(ink, fill, dim ? 0.35f : 0), label);
+            return;
+        }
+        dl->AddCircleFilled(c, 9.5f * k, Dim(b ? col : Col(t.padWell), dim), 24);
+        if (!labels) return;
+        const ImU32 ink = Dim(b ? Col(t.padWell) : col, dim);
+        const float r = 4.6f * k, w = 1.6f * k;
+        switch (i) {
+        case 0:  // cross
+            dl->AddLine(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), ink, w);
+            dl->AddLine(ImVec2(c.x - r, c.y + r), ImVec2(c.x + r, c.y - r), ink, w);
+            break;
+        case 1:  // circle
+            dl->AddCircle(c, r, ink, 20, w);
+            break;
+        case 2:  // square
+            dl->AddRect(ImVec2(c.x - r * 0.85f, c.y - r * 0.85f), ImVec2(c.x + r * 0.85f, c.y + r * 0.85f), ink, 0, 0, w);
+            break;
+        default:  // triangle
+            dl->AddTriangle(ImVec2(c.x, c.y - r * 1.1f), ImVec2(c.x + r, c.y + r * 0.7f), ImVec2(c.x - r, c.y + r * 0.7f),
+                            ink, w);
+            break;
+        }
     };
-    face(218, 62, on(kBtnY), IM_COL32(236, 196, 60, 255), "Y");
-    face(236, 80, on(kBtnB), IM_COL32(226, 74, 60, 255), "B");
-    face(218, 98, on(kBtnA), IM_COL32(110, 196, 74, 255), "A");
-    face(200, 80, on(kBtnX), IM_COL32(64, 146, 228, 255), "X");
+    face(218, 98, on(kBtnA), 0, "A");
+    face(236, 80, on(kBtnB), 1, "B");
+    face(200, 80, on(kBtnX), 2, "X");
+    face(218, 62, on(kBtnY), 3, "Y");
 
-    // view, menu and the Xbox button
+    // view, menu and the Xbox button (it lights white, or in the theme's
+    // colour where white would not show)
     dl->AddCircleFilled(P(134, 76), 6 * k, on(kBtnView) ? hot : idle, 16);
     dl->AddCircleFilled(P(166, 76), 6 * k, on(kBtnMenu) ? hot : idle, 16);
-    dl->AddCircleFilled(P(150, 52), 11 * k, s.guide ? IM_COL32(245, 245, 245, 255) : idle, 24);
+    dl->AddCircleFilled(P(150, 52), 11 * k, s.guide ? Dim(Col(t.light ? t.padHot : 0xF5F5F5), dim) : idle, 24);
     dl->AddCircle(P(150, 52), 11 * k, edge, 24, 1.2f * k);
 }
 
@@ -719,8 +1029,9 @@ struct Ui {
 Ui g_ui;
 
 constexpr const char* kPayload = "GIP_CONTROLLER";  // drag and drop: a controller's address
-const ImU32 kText = IM_COL32(230, 235, 240, 255), kMuted = IM_COL32(138, 146, 158, 255);
-const ImU32 kLive = IM_COL32(93, 202, 165, 255);
+ImU32 TextCol() { return Col(T().text); }
+ImU32 MutedCol() { return Col(T().muted); }
+ImU32 LiveCol() { return Col(T().live); }
 constexpr uint16_t kAllButtons = kBtnMenu | kBtnView | kBtnA | kBtnB | kBtnX | kBtnY | kBtnUp | kBtnDown | kBtnLeft |
                                  kBtnRight | kBtnLB | kBtnRB | kBtnLS | kBtnRS;
 
@@ -967,7 +1278,7 @@ void DrawPort(ImDrawList* dl, ImVec2 o, float w, float h, float u) {
         pts.push_back(circle(t0 + (t1 - t0) * float(i) / 48));
     }
     corner(circle(pi + side - bend), left, ImVec2(left.x + fillet, top));
-    DashedPolyline(dl, pts, IM_COL32(78, 86, 100, 255), 4.8f * u, 9 * u, 6 * u);  // closing it draws the flat top
+    DashedPolyline(dl, pts, Col(Mix(T().card, T().muted, 0.5f)), 4.8f * u, 9 * u, 6 * u);  // closing it draws the flat top
 }
 
 // The body colour chosen for a controller in Customize, or 0 for none.
@@ -1015,8 +1326,8 @@ void DrawSlotCard(int i, const SlotView& v, bool running, ImVec2 size) {
                         : kept             ? "Kept, waiting"
                                            : "Waiting for it";
     ImGui::PushID(i);
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.11f, 0.12f, 0.15f, 1));
-    ImGui::PushStyleColor(ImGuiCol_Border, cfg.assigned ? ImVec4(0.25f, 0.43f, 0.33f, 1) : ImVec4(0.23f, 0.25f, 0.30f, 1));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, Vec(T().card));
+    ImGui::PushStyleColor(ImGuiCol_Border, Vec(cfg.assigned ? Mix(T().border, T().live, 0.45f) : T().border));
     ImGui::BeginChild("slot", size, ImGuiChildFlags_Borders,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1025,7 +1336,7 @@ void DrawSlotCard(int i, const SlotView& v, bool running, ImVec2 size) {
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
                          std::max(0.0f, ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(state).x));
     if (live)
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kLive), "%s", state);
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(LiveCol()), "%s", state);
     else
         ImGui::TextDisabled("%s", state);
 
@@ -1064,10 +1375,10 @@ void DrawSlotCard(int i, const SlotView& v, bool running, ImVec2 size) {
         snprintf(label, sizeof label, "XInput player not found yet");
     else
         snprintf(label, sizeof label, "No virtual pad");
-    DrawTextCentered(dl, p0.x, w, y, label, seen ? kLive : kMuted);
+    DrawTextCentered(dl, p0.x, w, y, label, seen ? LiveCol() : MutedCol());
     y += lh + 4 * u;
     DrawTextCentered(dl, p0.x, w, y, cfg.assigned ? DisplayName(cfg.addr).c_str() : "Drop a controller here",
-                     cfg.assigned ? kText : kMuted);
+                     cfg.assigned ? TextCol() : MutedCol());
 
     if (cfg.assigned) {
         const ImGuiStyle& st = ImGui::GetStyle();
@@ -1172,7 +1483,7 @@ void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
     if (hovered) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         dl->AddRectFilled(ImVec2(p0.x - 6 * u, p0.y - 6 * u), ImVec2(p0.x + w + 6 * u, p0.y + h + 6 * u),
-                          IM_COL32(255, 255, 255, 10), 10 * u);
+                          T().light ? IM_COL32(0, 0, 0, 14) : IM_COL32(255, 255, 255, 10), 10 * u);
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal) && !ImGui::IsMouseDown(ImGuiMouseButton_Left))
             ImGui::SetTooltip("Drag onto a slot to plug it in");
     }
@@ -1207,9 +1518,9 @@ void DrawEmptyCell(ImVec2 size) {
     const ImVec2 p = ImGui::GetCursorScreenPos();
     ImGui::Dummy(size);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    DashedRect(dl, ImVec2(p.x + 1, p.y + 1), ImVec2(p.x + size.x - 1, p.y + size.y - 1), IM_COL32(58, 65, 76, 255), u,
-               6 * u);
-    DrawTextCentered(dl, p.x, size.x, p.y + size.y / 2 - ImGui::GetTextLineHeight() / 2, "No controller", kMuted);
+    DashedRect(dl, ImVec2(p.x + 1, p.y + 1), ImVec2(p.x + size.x - 1, p.y + size.y - 1),
+               Col(Mix(T().panel, T().muted, 0.35f)), u, 6 * u);
+    DrawTextCentered(dl, p.x, size.x, p.y + size.y / 2 - ImGui::GetTextLineHeight() / 2, "No controller", MutedCol());
 }
 
 // The controllers in a 2 x 2 grid (more rows if more are remembered), in the
@@ -1284,8 +1595,7 @@ void DrawColorChoice(const Mac& m) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     auto ring = [&] {
         const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
-        dl->AddRect(ImVec2(a.x - 3 * u, a.y - 3 * u), ImVec2(b.x + 3 * u, b.y + 3 * u), IM_COL32(240, 240, 240, 255),
-                    5 * u, 0, 2 * u);
+        dl->AddRect(ImVec2(a.x - 3 * u, a.y - 3 * u), ImVec2(b.x + 3 * u, b.y + 3 * u), TextCol(), 5 * u, 0, 2 * u);
     };
     if (ImGui::Button("None")) SetColor(m, false, 0);
     if (!chosen) ring();
@@ -1300,7 +1610,7 @@ void DrawColorChoice(const Mac& m) {
         }
     }
     ImGui::SameLine();
-    const ImVec4 cur = Rgb(chosen ? current : 0x343A46);
+    const ImVec4 cur = Rgb(chosen ? current : T().padBody);
     float rgb[3] = {cur.x, cur.y, cur.z};
     if (ImGui::ColorEdit3("Other", rgb, ImGuiColorEditFlags_NoInputs))
         SetColor(m, true,
@@ -1362,8 +1672,13 @@ void DrawGeneral(const Mac& m, const ControllerView* c) {
     }
 }
 
+// The background of the deadzone plots: darker than the dialog on dark themes,
+// a light grey on light ones.
+uint32_t PlotWell() { return T().light ? Mix(T().card, T().text, 0.06f) : Mix(T().bg, 0x000000, 0.35f); }
+
 // A stick's travel seen from above: the deadzone (red), the outer deadzone
-// (amber ring), where the stick is (grey dot) and what games get (green dot).
+// (amber ring), where the stick is (grey dot) and what games get (a dot in the
+// theme's "live" colour).
 void DrawStickPlot(int16_t x, int16_t y, int inner, int outer, float size, bool live) {
     const float u = U();
     const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -1371,11 +1686,12 @@ void DrawStickPlot(int16_t x, int16_t y, int inner, int outer, float size, bool 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 c(p.x + size / 2, p.y + size / 2);
     const float r = size / 2 - 8 * u;
-    const ImU32 grid = IM_COL32(42, 47, 56, 255);
-    dl->AddRectFilled(p, ImVec2(p.x + size, p.y + size), IM_COL32(15, 17, 20, 255), 8 * u);
+    const uint32_t well = PlotWell();
+    const ImU32 grid = Col(Mix(well, T().text, 0.10f));
+    dl->AddRectFilled(p, ImVec2(p.x + size, p.y + size), Col(well), 8 * u);
     dl->AddLine(ImVec2(c.x - r, c.y), ImVec2(c.x + r, c.y), grid, u);
     dl->AddLine(ImVec2(c.x, c.y - r), ImVec2(c.x, c.y + r), grid, u);
-    dl->AddCircle(c, r, IM_COL32(78, 86, 100, 255), 64, 1.5f * u);
+    dl->AddCircle(c, r, Col(Mix(well, T().text, 0.30f)), 64, 1.5f * u);
     if (outer) dl->AddCircle(c, r * (1 - float(outer) / 100), IM_COL32(220, 170, 60, 220), 64, 2 * u);
     if (inner) {
         dl->AddCircleFilled(c, r * float(inner) / 100, IM_COL32(226, 80, 64, 70), 48);
@@ -1388,18 +1704,20 @@ void DrawStickPlot(int16_t x, int16_t y, int inner, int outer, float size, bool 
         const float lim = size / 2 - 4 * u;
         return ImVec2(c.x + std::clamp(float(sx) / 32767 * r, -lim, lim), c.y - std::clamp(float(sy) / 32767 * r, -lim, lim));
     };
-    dl->AddCircleFilled(at(x, y), 5 * u, IM_COL32(150, 160, 172, 255), 16);
-    dl->AddCircleFilled(at(ox, oy), 4 * u, kLive, 16);
+    dl->AddCircleFilled(at(x, y), 5 * u, Col(Mix(well, T().text, 0.55f)), 16);
+    dl->AddCircleFilled(at(ox, oy), 4 * u, LiveCol(), 16);
 }
 
 // A trigger's travel left to right: the deadzone (red) and outer deadzone
-// (amber), how far it is pulled (grey, top) and what games get (green, below).
+// (amber), how far it is pulled (grey, top) and what games get (the theme's
+// "live" colour, below).
 void DrawTriggerBar(uint16_t v, int inner, int outer, float w, bool live) {
     const float u = U(), h = 22 * u;
     const ImVec2 p = ImGui::GetCursorScreenPos();
     ImGui::Dummy(ImVec2(w, h));
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(15, 17, 20, 255), 4 * u);
+    const uint32_t well = PlotWell();
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), Col(well), 4 * u);
     if (inner) dl->AddRectFilled(p, ImVec2(p.x + w * float(inner) / 100, p.y + h), IM_COL32(226, 80, 64, 70), 4 * u);
     if (outer)
         dl->AddRectFilled(ImVec2(p.x + w * (1 - float(outer) / 100), p.y), ImVec2(p.x + w, p.y + h),
@@ -1408,12 +1726,12 @@ void DrawTriggerBar(uint16_t v, int inner, int outer, float w, bool live) {
         const float raw = float(v) / 1023, out = float(ApplyTriggerDeadzone(v, inner, outer)) / 1023;
         if (raw > 0)
             dl->AddRectFilled(ImVec2(p.x + 2 * u, p.y + 3 * u), ImVec2(p.x + 2 * u + (w - 4 * u) * raw, p.y + h / 2 - u),
-                              IM_COL32(150, 160, 172, 255), 2 * u);
+                              Col(Mix(well, T().text, 0.55f)), 2 * u);
         if (out > 0)
             dl->AddRectFilled(ImVec2(p.x + 2 * u, p.y + h / 2 + u), ImVec2(p.x + 2 * u + (w - 4 * u) * out, p.y + h - 3 * u),
-                              kLive, 2 * u);
+                              LiveCol(), 2 * u);
     }
-    dl->AddRect(p, ImVec2(p.x + w, p.y + h), IM_COL32(58, 65, 76, 255), 4 * u, 0, u);
+    dl->AddRect(p, ImVec2(p.x + w, p.y + h), Col(T().border), 4 * u, 0, u);
 }
 
 // The Deadzones tab. The driver applies them before the virtual pad, so every
@@ -1465,7 +1783,7 @@ void DrawDeadzones(const Mac& m, const ControllerView* c) {
     }
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("Grey is the controller as it is; green is what games get.");
+    ImGui::TextDisabled("Grey: the controller as it is. Coloured: what games get.");
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
     ImGui::TextWrapped("The deadzone ignores small movements near rest, such as stick drift. The outer deadzone gives "
                        "full output before the end of travel, for a stick or trigger that no longer reaches it. Many "
@@ -1539,8 +1857,7 @@ void DrawCustomize(const std::vector<ControllerView>& cs) {
             const int level = c->status & 3;
             char label[64];
             snprintf(label, sizeof label, "%s: %s", kType[(c->status >> 2) & 3], kLevel[level]);
-            ImGui::PushStyleColor(ImGuiCol_PlotHistogram,
-                                  level == 0 ? ImVec4(0.9f, 0.3f, 0.25f, 1) : ImVec4(0.35f, 0.75f, 0.4f, 1));
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, Vec(level == 0 ? T().warn : T().live));
             ImGui::ProgressBar(float(level + 1) / 4.0f, ImVec2(-1, 0), label);
             ImGui::PopStyleColor();
         } else if (c) {
@@ -1579,6 +1896,47 @@ void DrawCustomize(const std::vector<ControllerView>& cs) {
 
 // ---- the top bar and the whole window --------------------------------------
 
+// The theme menu, under its button (`below` is the button's bottom right): the
+// themes by maker, each with a strip of its colours (background, card, button,
+// accent, controller body, face buttons). Pointing at one shows it meanwhile;
+// clicking keeps it.
+void DrawThemeMenu(ImVec2 below) {
+    int pointed = -1;
+    ImGui::SetNextWindowPos(ImVec2(below.x, below.y + 4 * U()), ImGuiCond_Appearing, ImVec2(1, 0));
+    if (ImGui::BeginPopup("themes")) {
+        const float u = U(), lh = ImGui::GetTextLineHeight(), chip = lh * 0.8f, gap = 2 * u;
+        const char* maker = nullptr;
+        for (int i = 0; i < kThemeCount; ++i) {
+            const Theme& t = kThemes[i];
+            if (!maker || strcmp(maker, t.maker) != 0) {
+                maker = t.maker;
+                ImGui::SeparatorText(maker);
+            }
+            ImGui::PushID(i);
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            if (ImGui::Selectable("##theme", i == g_theme, 0, ImVec2(300 * u, lh + 4 * u))) {
+                g_theme = i;
+                SaveConfig();
+            }
+            if (ImGui::IsItemHovered()) pointed = i;
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const uint32_t strip[] = {t.bg,      t.card,      t.button,    t.accent,   t.padBody,
+                                      t.face[0], t.face[1],   t.face[2],   t.face[3]};
+            const float y = p.y + 2 * u + (lh - chip) / 2;
+            float x = p.x + 4 * u;
+            for (uint32_t rgb : strip) {
+                dl->AddRectFilled(ImVec2(x, y), ImVec2(x + chip, y + chip), Col(rgb), 2 * u);
+                dl->AddRect(ImVec2(x, y), ImVec2(x + chip, y + chip), Col(T().text, 0.25f), 2 * u);
+                x += chip + gap;
+            }
+            dl->AddText(ImVec2(x + 8 * u, p.y + 2 * u), TextCol(), t.name);
+            ImGui::PopID();
+        }
+        ImGui::EndPopup();
+    }
+    g_themePreview = pointed;
+}
+
 void DrawTopBar(const RadioView& rv, bool running) {
     AdapterStatus a;
     {
@@ -1587,7 +1945,7 @@ void DrawTopBar(const RadioView& rv, bool running) {
     }
     const DriverHost::State st = g_driver.state();
     const bool busy = g_toolBusy.load(), stopped = st == DriverHost::State::kStopped;
-    const ImVec4 warn(1, 0.6f, 0.4f, 1);
+    const ImVec4 warn = Vec(T().warn);
     const ImGuiStyle& style = ImGui::GetStyle();
     const float labelW = style.WindowPadding.x + ImGui::CalcTextSize("Our driver").x + style.ItemSpacing.x * 2;
 
@@ -1615,9 +1973,15 @@ void DrawTopBar(const RadioView& rv, bool running) {
         ImGui::TextDisabled("gipbind is working...");
     }
     const char* logLabel = g_ui.logOpen ? "Hide log" : "Show log";
+    const std::string themeLabel = std::string("Theme: ") + kThemes[g_theme].name + "###theme";
     const float bw = ImGui::CalcTextSize(logLabel).x + style.FramePadding.x * 2;
+    const float tw = ImGui::CalcTextSize(themeLabel.c_str(), nullptr, true).x + style.FramePadding.x * 2;
     ImGui::SameLine();
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - bw));
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
+                         std::max(0.0f, ImGui::GetContentRegionAvail().x - bw - tw - style.ItemSpacing.x));
+    if (ImGui::Button(themeLabel.c_str())) ImGui::OpenPopup("themes");
+    DrawThemeMenu(ImGui::GetItemRectMax());
+    ImGui::SameLine();
     if (ImGui::Button(logLabel)) g_ui.logOpen = !g_ui.logOpen;
 
     ImGui::AlignTextToFramePadding();
@@ -1658,7 +2022,7 @@ void DrawTopBar(const RadioView& rv, bool running) {
     ImGui::EndDisabled();
     if (running && rv.pairing) {
         ImGui::SameLine();
-        ImGui::TextColored(ImVec4(0.5f, 0.85f, 1, 1), "pairing, %d s left", rv.pairingSecondsLeft);
+        ImGui::TextColored(Vec(T().info), "pairing, %d s left", rv.pairingSecondsLeft);
     }
     if (running && g_driver.BusyMs() > 1000) {  // the window shows its last copy meanwhile
         ImGui::SameLine();
@@ -1795,7 +2159,7 @@ void DrawLogWindow() {
         for (int r = clip.DisplayStart; r < clip.DisplayEnd; ++r) {
             const std::string& l = g_ui.log[size_t(shown[size_t(r)])];
             const bool bad = ContainsNoCase(l, "error") || ContainsNoCase(l, "fail");
-            if (bad) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.55f, 0.45f, 1));
+            if (bad) ImGui::PushStyleColor(ImGuiCol_Text, Vec(T().warn));
             ImGui::TextUnformatted(l.c_str());
             if (bad) ImGui::PopStyleColor();
         }
@@ -1818,6 +2182,7 @@ struct Surface {
     ID3D11RenderTargetView* rtv = nullptr;
     ImGuiContext* ctx = nullptr;
     UINT resizeW = 0, resizeH = 0;
+    int theme = -1;  // the theme its context and title bar have
 };
 
 Surface g_main, g_logWin;
@@ -1887,24 +2252,12 @@ bool CreateSwapChain(Surface& s) {
     return true;
 }
 
+// Sizes; the colours come from the theme (RenderSurface applies it).
 void SetupStyle(float scale) {
     ImGuiStyle& style = ImGui::GetStyle();
-    ImGui::StyleColorsDark();
     style.WindowRounding = 0;
-    style.ChildRounding = 6;
-    style.FrameRounding = 4;
-    style.GrabRounding = 4;
     style.ItemSpacing = ImVec2(8, 6);
     style.FramePadding = ImVec2(8, 4);
-    ImVec4* c = style.Colors;
-    c[ImGuiCol_WindowBg] = ImVec4(0.09f, 0.10f, 0.12f, 1);
-    c[ImGuiCol_ChildBg] = ImVec4(0.12f, 0.13f, 0.16f, 1);
-    c[ImGuiCol_Button] = ImVec4(0.20f, 0.36f, 0.27f, 1);
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.26f, 0.48f, 0.35f, 1);
-    c[ImGuiCol_ButtonActive] = ImVec4(0.30f, 0.56f, 0.40f, 1);
-    c[ImGuiCol_CheckMark] = ImVec4(0.45f, 0.85f, 0.55f, 1);
-    c[ImGuiCol_SliderGrab] = ImVec4(0.40f, 0.75f, 0.50f, 1);
-    c[ImGuiCol_DragDropTarget] = ImVec4(0.47f, 0.78f, 1.0f, 1);
     style.ScaleAllSizes(scale);
     style.FontScaleDpi = scale;
 }
@@ -1998,6 +2351,7 @@ bool ShowLogWindow(HINSTANCE inst) {
         g_logWin.hwnd = CreateWindowW(L"gipui-log", L"Log - Xbox Controller Custom", WS_OVERLAPPEDWINDOW, x, y, w, h,
                                       nullptr, nullptr, inst, nullptr);
         if (!g_logWin.hwnd) return false;
+        ThemeTitleBar(g_logWin.hwnd, T());
         if (!CreateSwapChain(g_logWin)) {
             DestroyWindow(g_logWin.hwnd);
             g_logWin.hwnd = nullptr;
@@ -2013,6 +2367,11 @@ bool ShowLogWindow(HINSTANCE inst) {
 
 void RenderSurface(Surface& s, void (*draw)(), UINT syncInterval) {
     ImGui::SetCurrentContext(s.ctx);
+    if (s.theme != ThemeShown()) {
+        s.theme = ThemeShown();
+        ApplyTheme(kThemes[s.theme], ImGui_ImplWin32_GetDpiScaleForHwnd(s.hwnd));
+        ThemeTitleBar(s.hwnd, kThemes[s.theme]);
+    }
     if (s.resizeW) {
         CleanupRenderTarget(s);
         s.swap->ResizeBuffers(0, s.resizeW, s.resizeH, DXGI_FORMAT_UNKNOWN, 0);
@@ -2024,7 +2383,8 @@ void RenderSurface(Surface& s, void (*draw)(), UINT syncInterval) {
     ImGui::NewFrame();
     draw();
     ImGui::Render();
-    const float clear[4] = {0.09f, 0.10f, 0.12f, 1.0f};
+    const ImVec4 bg = Vec(kThemes[s.theme].bg);
+    const float clear[4] = {bg.x, bg.y, bg.z, 1.0f};
     g_context->OMSetRenderTargets(1, &s.rtv, nullptr);
     g_context->ClearRenderTargetView(s.rtv, clear);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
@@ -2063,6 +2423,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         int x = wa.left + (int(wa.right - wa.left) - w) / 2, y = wa.top + (int(wa.bottom - wa.top) - h) / 2;
         SetWindowPos(hwnd, nullptr, x, y, w, h, SWP_NOZORDER);
     }
+    ThemeTitleBar(hwnd, kThemes[g_theme]);
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);
 
