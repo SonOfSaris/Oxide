@@ -22,7 +22,11 @@ build\gipdongle.exe radio --seconds 120   rem start firmware and radio, run cont
 build\gipbind.exe microsoft               rem elevated: back to Microsoft's driver
 ```
 
-`radio --trigger-test` replaces the rumble test with a trigger-only one at full strength: right trigger, left trigger, right trigger, 1.5 s each.
+Two options replace the short rumble test:
+- **`radio --trigger-test`:** the triggers only, at full strength: right trigger, left trigger, right trigger, 1.5 s each.
+- **`radio --motor-check`:** finds dead rumble motors (see [Checking the rumble motors](#checking-the-rumble-motors)).
+
+`gipdongle reset` resets the chip's MCU, the "vendor reset" Linux mt76 sends before every firmware upload. `gipbind microsoft` does the same on its own before it hands the adapter back to Microsoft's driver.
 
 The gipdongle commands need no administrator rights of their own; only the driver switch does.
 
@@ -52,7 +56,7 @@ The gipdongle commands need no administrator rights of their own; only the drive
 2. **Pairing on for 60 s.** The beacon's pairing flag is set and the LED blinks. While no controller is connected, the radio moves to the next channel every 2 s, as xone does.
 3. **Two reader threads.** One reads chip events on bulk IN `0x85`, and one reads received 802.11 frames on bulk IN `0x84`. The main thread handles both and does all the sending:
    - **Pair button** (event `0x04`): turn pairing on.
-   - **Association request** addressed to this adapter: give the controller a client slot (WCID), register it with Microsoft's firmware, and answer.
+   - **Association request** addressed to this adapter: give the controller a client slot (WCID), register it with Microsoft's firmware, and answer. xone ignores a repeat request from a controller that already has a slot. gipdongle answers it again, logs it, and starts a fresh session. It also logs a data frame whose slot does not match its sender, then handles it by sender address. Both were added after one run in which a controller connected but never sent a GIP packet; neither has happened since.
    - **Pairing request** (a Microsoft-specific management frame): answer it, then end pairing.
    - **Client lost** (event `0x0e`) or **disassociation:** free the slot.
    - **QoS data from a client:** one or more GIP packets, handled as the next section describes.
@@ -114,4 +118,35 @@ GIP packets travel inside 802.11 QoS data frames. Toward a controller, gipdongle
 | Power off over the radio | Reported "disconnecting" 14–17 ms after the command, gone 0.5 s later | Same, 16 ms |
 | Radio statistics | Sends client command `0x06` (statistics response) as it leaves | Same |
 
-**Vibration did not show up in the input at 40%.** Neither controller sent a single input report during the 40% rumble test, although the motors ran. So at that strength, input cannot tell a dead motor from a working one. Whether full strength or a half-pulled trigger changes that is still open.
+**Vibration did not show up in the input at 40%.** Neither controller sent a single input report during the 40% rumble test, although the motors ran. That led to the motor check below.
+
+## Checking the rumble motors
+
+GIP has no "motor OK" report, so `--motor-check` looks for the vibration itself.
+
+**What it measures:**
+- **The method:** a running motor shakes a trigger that is held part-way, and the controller reports every change in its reading. Vibration makes the reading flip direction many times a second; a steady hand drifts slowly.
+- **The sequence:** once both triggers have been part-way in (4–96%) for 2 s, the check runs a 6 s quiet baseline, then each motor at 100% for 6 s with 4 s quiet pauses between.
+- **The report:** for each window, it prints the number of reports, the range of every reading and the direction reversals per second on each trigger.
+- **The verdict:**
+  - 4 or more reversals per second: vibration seen.
+  - Under 2.5 on both triggers: no vibration seen.
+  - A trigger resting fully out or pressed fully in cannot wobble, so then it says it can't tell.
+
+**Results (2026-12-06):**
+
+| Motor | Original controller | One S controller |
+|---|---|---|
+| Quiet windows | 0–1.8 reversals/s | 0–1.8 |
+| Left grip | **seen**: 53/s | can't tell (left trigger at 0) |
+| Right grip | **seen**: 10/s on the right trigger | **seen**: 7.8/s |
+| Left trigger | **seen**: 35/s | **seen**: 15/s |
+| Right trigger | **not seen**: 0.3 and 0.7/s, the motor that never buzzed | can't tell (right trigger at 1023) |
+
+Each motor shows most strongly on the trigger on its own side.
+
+**Not yet confirmed:** a working right-trigger motor has not been measured with that trigger held part-way. That control run would show that the "not seen" above comes from the dead motor and not from the method.
+
+**Battery data does not help.** Every status packet was logged raw throughout the check:
+- **Rate:** they arrive about once a second for the first 10 s, then every 20 s.
+- **Contents:** byte 0 holds the "connected" bit, the battery type and a 2-bit level (critical, low, medium, full). One byte changed once and stayed changed, so it is a flag. There is no voltage or current, and nothing changed during any motor window.

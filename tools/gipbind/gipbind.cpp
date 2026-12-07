@@ -39,6 +39,7 @@
 #include <newdev.h>
 #include <objbase.h>
 #include <setupapi.h>
+#include <winusb.h>
 
 #include <cwchar>
 
@@ -46,6 +47,7 @@
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "newdev.lib")
 #pragma comment(lib, "cfgmgr32.lib")
+#pragma comment(lib, "winusb.lib")
 
 namespace {
 
@@ -541,14 +543,17 @@ bool FindMicrosoftDriver(Adapter& a, SP_DRVINFO_DATA_W* chosen) {
     return found;
 }
 
-// Microsoft's driver is selected but the adapter fails to start. This follows
-// a driver change Windows could only finish at a reboot: the old driver
-// instance stays loaded, kept alive by programs still holding the controllers
-// it had, and the adapter's network registration is left half deleted, so every
-// new start fails with problem code 31 (status 0xC00002F0). A replug does not
-// clear it. Pausing the GameInput services lets the old instance unload, and
-// passing through WinUSB makes Windows drop and rebuild the network
-// registration, after which Microsoft's driver starts again. No reboot.
+// Microsoft's driver is selected but the adapter fails to start. Two causes seen:
+// - Problem code 31 (status 0xC00002F0) follows a driver change Windows could
+//   only finish at a reboot: the old driver instance stays loaded, kept alive by
+//   programs still holding the controllers it had, and the adapter's network
+//   registration is left half deleted. A replug does not clear it. Pausing the
+//   GameInput services lets the old instance unload, and passing through WinUSB
+//   makes Windows drop and rebuild the network registration.
+// - Problem code 10 (status 0xC0000001): the chip's firmware was left in a state
+//   Microsoft's driver cannot start from. RestoreMicrosoft resets the chip while
+//   the adapter is on WinUSB (see ResetChip).
+// Either way, no reboot and no replug.
 bool RepairStuck(const State& before) {
     printf("The adapter is on Microsoft's driver but failed to start (problem code %lu); repairing it.\n",
            before.problem);
@@ -564,8 +569,56 @@ bool RepairStuck(const State& before) {
         }
         printf("  the old instance unloaded.\n");
     }
-    printf("Passing through WinUSB so Windows rebuilds the adapter's network registration...\n");
+    printf("Passing through WinUSB, which rebuilds the adapter's network registration and lets us reset its chip...\n");
     return BindWinUsb() == 0;
+}
+
+// GUID_DEVINTERFACE_USB_DEVICE, the interface WinUSB devices expose
+const GUID kUsbDeviceInterface = {0xA5DCBF10, 0x6530, 0x11D2, {0x90, 0x1F, 0x00, 0xC0, 0x4F, 0xB9, 0x51, 0xED}};
+
+// Resets the adapter chip's MCU over WinUSB: Linux mt76's "vendor reset" (vendor
+// request DEV_MODE, value 0x01), which it sends before every firmware upload.
+// Whatever ran while the adapter was on WinUSB can leave its firmware in a state
+// Microsoft's driver cannot start from (problem code 10, status 0xC0000001), and
+// a port cycle does not clear that because the chip keeps power. After the reset
+// Microsoft's driver starts the firmware fresh.
+bool ResetChip() {
+    HDEVINFO set = SetupDiGetClassDevsW(&kUsbDeviceInterface, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set == INVALID_HANDLE_VALUE) return false;
+    std::wstring path;
+    SP_DEVICE_INTERFACE_DATA ifd = {sizeof ifd};
+    for (DWORD i = 0; path.empty() && SetupDiEnumDeviceInterfaces(set, nullptr, &kUsbDeviceInterface, i, &ifd); ++i) {
+        DWORD need = 0;
+        SetupDiGetDeviceInterfaceDetailW(set, &ifd, nullptr, 0, &need, nullptr);
+        if (!need) continue;
+        std::vector<BYTE> buf(need);
+        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(buf.data());
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &ifd, detail, need, nullptr, nullptr)) continue;
+        std::wstring p = detail->DevicePath;
+        std::wstring lower = p;
+        for (auto& c : lower) c = towlower(c);
+        if (lower.find(L"vid_045e&pid_02e6") != std::wstring::npos) path = p;
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    if (path.empty()) return false;
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    WINUSB_INTERFACE_HANDLE usb = nullptr;
+    bool ok = false;
+    if (WinUsb_Initialize(file, &usb)) {
+        WINUSB_SETUP_PACKET setup = {};
+        setup.RequestType = 0x40;  // vendor, device, OUT
+        setup.Request = 0x01;      // DEV_MODE
+        setup.Value = 0x01;        // MCU reset
+        ULONG done = 0;
+        ok = WinUsb_ControlTransfer(usb, setup, nullptr, 0, &done, nullptr) != FALSE;
+        WinUsb_Free(usb);
+    }
+    CloseHandle(file);
+    if (ok) Sleep(50);
+    return ok;
 }
 
 int RestoreMicrosoft() {
@@ -590,6 +643,10 @@ int RestoreMicrosoft() {
         _wcsicmp(before.cls.c_str(), L"Net") == 0) {
         printf("Already on Microsoft's driver.\n");
         return 0;
+    }
+    if (_wcsicmp(before.service.c_str(), kWinUsbService) == 0 && before.started) {
+        printf("Resetting the adapter's chip so Microsoft's driver starts its firmware fresh... %s\n",
+               ResetChip() ? "done" : "not possible (continuing)");
     }
 
     SP_DRVINFO_DATA_W chosen = {sizeof chosen};

@@ -18,8 +18,9 @@
 //   https://github.com/dlundqvist/xone (GPL-2.0-or-later)
 //
 //   gipdongle info                  chip ID, MAC, firmware state (read-only)
+//   gipdongle reset                 reset the chip's MCU (Linux mt76's vendor reset)
 //   gipdongle demo [--seconds N]    start firmware, LED sequence, log events
-//   gipdongle radio [--seconds N] [--trigger-test]
+//   gipdongle radio [--seconds N] [--trigger-test | --motor-check]
 //                                   start firmware and radio, pair, run each
 //                                   controller's GIP session, log input, rumble test
 // See tools/gipdongle/README.md.
@@ -230,6 +231,7 @@ constexpr uint32_t kFwIlmOffset = 0x080000;
 constexpr uint32_t kFwDlmOffset = 0x110800;
 constexpr uint32_t kFwChunk = 0x3800;
 constexpr USHORT kFwLoadIvb = 0x12;
+constexpr USHORT kVendResetMcu = 0x01;  // DEV_MODE value for an MCU reset
 constexpr char kFwSha256[] = "080ce4091e53a4ef3e5fe29939f51fd91f46d6a88be6d67eb6e99a5723b3a223";  // xone's, for 02E6
 
 // Endpoints
@@ -459,6 +461,9 @@ public:
     }
 
     bool LoadIvb() { return Control(false, kVendDevMode, kFwLoadIvb, 0, nullptr, 0); }
+
+    // Linux mt76's "vendor reset" (mt76x02u_mcu_fw_reset), sent before every firmware upload.
+    bool ResetMcu() { return Control(false, kVendDevMode, kVendResetMcu, 0, nullptr, 0); }
 
     bool ApplyRfPatch() {
         uint32_t v = 0;
@@ -817,6 +822,21 @@ struct GipHeader {
     uint32_t length = 0, chunkOffset = 0;
 };
 
+// Which rumble test runs once a session starts.
+enum class RumbleTest { kShort, kTriggers, kCheck };
+
+// One measurement window of the motor check.
+struct Window {
+    const char* label = "";
+    ULONGLONG start = 0, end = 0;
+    int reports = 0, status = 0;
+    int32_t min[6] = {}, max[6] = {};  // LT, RT, LX, LY, RX, RY
+    // per trigger: direction reversals (vibration flips fast, a drifting finger does not)
+    int reversals[2] = {}, lastSign[2] = {};
+    int32_t last[2] = {};
+    bool pinned[2] = {};  // the trigger touched 0 or 1023, where it cannot wobble
+};
+
 // A connected controller and its GIP session.
 struct Client {
     Mac addr = {};
@@ -836,13 +856,26 @@ struct Client {
     // rumble test
     int rumbleStep = -1;
     ULONGLONG rumbleAt = 0;
+    // motor check
+    std::vector<Window> windows;
+    int window = -1;  // index into windows while a window is open
+    // the check waits until both triggers are held part-way
+    bool checkStarted = false;
+    uint16_t lastLt = 0, lastRt = 0;
+    ULONGLONG triggersReadySince = 0, checkWaitStart = 0;
 };
+
+// Both triggers part-way in (of 0-1023): at either end the reading cannot wobble.
+constexpr uint16_t kTriggerMid0 = 40, kTriggerMid1 = 980;
+// Direction reversals per second on a trigger: quiet hands gave 0-1.8, a running
+// motor 7.8-15.2 (One S controller, 2026-12-06).
+constexpr double kVibrationSeen = 4.0, kVibrationQuiet = 2.5;
 
 class Radio {
 public:
     explicit Radio(Dongle& d) : d_(d) {}
 
-    void SetTriggerTest(bool on) { triggerTest_ = on; }
+    void SetRumbleTest(RumbleTest t) { rumbleTest_ = t; }
 
     // xone_mt76_init_radio
     bool Init() {
@@ -956,11 +989,13 @@ public:
 
     void PrintSummary() const {
         printf("Summary:\n  channel %u, %d channel hops while pairing\n", channels_[current_].index, channelHops_);
-        printf("  clients connected now: %zu; associations accepted: %d\n", clients_.size(), associations_);
+        printf("  clients connected now: %zu; associations accepted: %d, repeated: %d\n", clients_.size(),
+               associations_, reassociations_);
         for (const auto& kv : gipCounts_)
             printf("  GIP %-12s (0x%02X) from controllers: %d\n", GipCommandName(kv.first), kv.first, kv.second);
         printf("  GIP packets sent to controllers: %d\n", gipSent_);
         if (encrypted_) printf("  encrypted frames (not readable yet): %d\n", encrypted_);
+        if (slotMismatches_) printf("  data frames whose wcid did not match the sender: %d\n", slotMismatches_);
         printf("  other frames ignored: %d (truncated/loopback: %d)\n", otherFrames_, truncated_);
         if (lostEmpty_) printf("  client-lost reports for slots with no client: %d\n", lostEmpty_);
         for (const auto& kv : otherEvents_) printf("  other events of type 0x%02X: %d\n", kv.first, kv.second);
@@ -1242,15 +1277,20 @@ private:
     void AddClient(const uint8_t* addr) {
         Mac mac;
         memcpy(mac.data(), addr, 6);
-        for (const auto& kv : clients_)
-            if (kv.second.addr == mac) return;  // already has a WCID
+        // A controller that asks again did not get our answer, or started over. xone
+        // ignores the repeat; we answer again on the same slot, with a fresh session.
         int wcid = 0;
+        for (const auto& kv : clients_)
+            if (kv.second.addr == mac) wcid = kv.first;
+        bool again = wcid != 0;
+        if (again && ++reassociations_ > 20) return;  // do not answer a storm forever
         for (int i = 1; i <= kMaxClients && !wcid; ++i)
             if (!clients_.count(uint8_t(i))) wcid = i;
         if (!wcid) {
             printf("  %s no free client slot for %s\n", Now().c_str(), MacText(addr).c_str());
             return;
         }
+        if (again) printf("  %s %s asked to associate again; answering again\n", Now().c_str(), MacText(addr).c_str());
         std::vector<uint8_t> resp;
         PutHeader(&resp, kFcAssocResp, addr, addr_.data(), addr_.data());
         Put16(&resp, 0);       // capability info
@@ -1266,7 +1306,7 @@ private:
         Client c;
         c.addr = mac;
         clients_[uint8_t(wcid)] = c;
-        ++associations_;
+        if (!again) ++associations_;
     }
 
     // xone_dongle_remove_client + xone_mt76_remove_client
@@ -1335,7 +1375,7 @@ private:
         size_t bodyLen = f.size() - hdrLen;
         switch (fc & kFcTypeSubtype) {
         case kFcQosData:
-            return HandleGip(wcid, fc, body, bodyLen);
+            return HandleGip(wcid, fc, addr2, body, bodyLen);
         case kFcAssocReq: {
             static const uint8_t kZero[6] = {};
             // Only real unicast senders, and only requests addressed to this adapter.
@@ -1431,15 +1471,29 @@ private:
     }
 
     // gip_process_buffer: one frame can carry several GIP packets.
-    void HandleGip(uint8_t wcid, uint16_t fc, const uint8_t* p, size_t n) {
+    void HandleGip(uint8_t wcid, uint16_t fc, const uint8_t* addr2, const uint8_t* p, size_t n) {
         auto it = clients_.find(wcid);
-        if (it == clients_.end()) {
-            ++otherFrames_;
-            return;
+        if (it == clients_.end() || memcmp(it->second.addr.data(), addr2, 6) != 0) {
+            // The chip tagged the frame with a slot that does not match its sender. Find
+            // the sender by address, and say so (the first few times).
+            auto byAddr = clients_.end();
+            for (auto c = clients_.begin(); c != clients_.end(); ++c)
+                if (!memcmp(c->second.addr.data(), addr2, 6)) byAddr = c;
+            if (byAddr == clients_.end()) {
+                ++otherFrames_;
+                return;
+            }
+            if (++slotMismatches_ <= 3)
+                printf("  %s data frame from %s carries wcid %u, but that controller has wcid %u; using its slot\n",
+                       Now().c_str(), MacText(addr2).c_str(), wcid, byAddr->first);
+            wcid = byAddr->first;
+            it = byAddr;
         }
         if (pairing_) lastWlanRx_ = GetTickCount64();
         if (fc & kFcProtected) {
-            ++encrypted_;
+            if (++encrypted_ <= 3)
+                printf("  %s encrypted data frame from wcid %u (%zu bytes); cannot read it without the key\n",
+                       Now().c_str(), wcid, n);
             return;
         }
         while (n > 3) {
@@ -1547,6 +1601,11 @@ private:
 
     void HandleStatus(uint8_t wcid, Client& c, const uint8_t* d, uint32_t len) {
         if (len < 1) return;
+        if (rumbleTest_ == RumbleTest::kCheck) {  // every byte, in case the unknown ones carry battery data
+            const char* window = c.window >= 0 ? c.windows[size_t(c.window)].label : "outside the check";
+            if (c.window >= 0) ++c.windows[size_t(c.window)].status;
+            printf("  %s STATUS raw (%s): %s\n", Now().c_str(), window, Hex(d, len > 16 ? 16 : len).c_str());
+        }
         uint8_t s = d[0];
         if (!(s & 0x80)) {
             printf("  %s GIP STATUS: controller disconnecting\n", Now().c_str());
@@ -1613,19 +1672,119 @@ private:
             {0, 100, 0, 0, 1500, "right trigger"}, {0, 0, 0, 0, 1000, nullptr}, {100, 0, 0, 0, 1500, "left trigger"},
             {0, 0, 0, 0, 1000, nullptr},            {0, 100, 0, 0, 1500, "right trigger"}, {0, 0, 0, 0, 0, nullptr},
         };
-        const Step* steps = triggerTest_ ? kTriggers : kMotors;
-        const int count = triggerTest_ ? int(sizeof kTriggers / sizeof kTriggers[0])
-                                       : int(sizeof kMotors / sizeof kMotors[0]);
+        // --motor-check: a quiet baseline, then each motor at full strength for 6 s with
+        // quiet pauses between. Every step is a measurement window.
+        static const Step kCheck[] = {
+            {0, 0, 0, 0, 6000, "baseline (no rumble)"},
+            {0, 0, 100, 0, 6000, "left motor 100%"},
+            {0, 0, 0, 0, 4000, "pause"},
+            {0, 0, 0, 100, 6000, "right motor 100%"},
+            {0, 0, 0, 0, 4000, "pause"},
+            {100, 0, 0, 0, 6000, "left trigger 100%"},
+            {0, 0, 0, 0, 4000, "pause"},
+            {0, 100, 0, 0, 6000, "right trigger 100%"},
+            {0, 0, 0, 0, 4000, "pause"},
+            {0, 0, 0, 0, 0, nullptr},
+        };
+        const Step* steps = kMotors;
+        int count = int(sizeof kMotors / sizeof kMotors[0]);
+        if (rumbleTest_ == RumbleTest::kTriggers) {
+            steps = kTriggers;
+            count = int(sizeof kTriggers / sizeof kTriggers[0]);
+        } else if (rumbleTest_ == RumbleTest::kCheck) {
+            steps = kCheck;
+            count = int(sizeof kCheck / sizeof kCheck[0]);
+        }
         if (c.rumbleStep < 0 || now < c.rumbleAt) return;
+        if (rumbleTest_ == RumbleTest::kCheck && !c.checkStarted) {
+            // Wait until both triggers have been held part-way for 2 s (at most 30 s).
+            if (!c.checkWaitStart) {
+                c.checkWaitStart = now;
+                printf("  %s MOTOR CHECK: waiting for both triggers to be held about half-way...\n", Now().c_str());
+            }
+            bool ready = c.triggersReadySince && now - c.triggersReadySince >= 2000;
+            if (!ready && now - c.checkWaitStart < 30000) return;
+            c.checkStarted = true;
+            printf("  %s MOTOR CHECK: %s (LT %u, RT %u)\n", Now().c_str(),
+                   ready ? "triggers in position, starting" : "triggers not in position after 30 s, starting anyway",
+                   c.lastLt, c.lastRt);
+        }
         const Step& s = steps[c.rumbleStep];
         bool ok = SendRumble(wcid, c, s.lt, s.rt, s.left, s.right);
-        if (s.what || !ok)
+        if (rumbleTest_ == RumbleTest::kCheck) {
+            if (c.window >= 0) c.windows[size_t(c.window)].end = now;
+            if (s.what) {
+                Window w;
+                w.label = s.what;
+                w.start = now;
+                c.windows.push_back(w);
+                c.window = int(c.windows.size()) - 1;
+                printf("  %s MOTOR CHECK: %s for %lu s%s\n", Now().c_str(), s.what, s.ms / 1000,
+                       ok ? "" : (" (send FAILED: " + Err() + ")").c_str());
+            } else {
+                c.window = -1;
+            }
+        } else if (s.what || !ok) {
             printf("  %s RUMBLE %s %u%%: %s\n", Now().c_str(), s.what ? s.what : "stop",
                    unsigned(s.lt | s.rt | s.left | s.right), ok ? "sent" : Err().c_str());
+        }
         c.rumbleAt = now + s.ms;
         if (++c.rumbleStep == count) {
             c.rumbleStep = -1;
             printf("  %s rumble test done\n", Now().c_str());
+            if (rumbleTest_ == RumbleTest::kCheck) PrintMotorCheck(wcid, c);
+        }
+    }
+
+    // Per window: input reports, how far each reading moved, and for the triggers how
+    // often the reading reversed direction (per second). "pinned" marks a trigger that
+    // touched 0 or 1023 in that window, where vibration cannot show.
+    static void PrintMotorCheck(uint8_t wcid, const Client& c) {
+        printf("  Motor check for wcid %u (ranges are max-min; rev/s = direction reversals per second)\n", wcid);
+        printf("    %-22s %4s %7s %6s %6s %8s %8s %6s %6s %6s %6s %6s\n", "window", "s", "reports", "LT", "LT", "RT",
+               "RT", "LX", "LY", "RX", "RY", "status");
+        printf("    %-22s %4s %7s %6s %6s %8s %8s %6s %6s %6s %6s %6s\n", "", "", "", "range", "rev/s", "range",
+               "rev/s", "range", "range", "range", "range", "");
+        for (const Window& w : c.windows) {
+            double secs = double(w.end - w.start) / 1000.0;
+            char r[6][16], rev[2][16];
+            for (int i = 0; i < 6; ++i) {
+                if (!w.reports)
+                    snprintf(r[i], sizeof r[i], "-");
+                else if (i < 2 && w.pinned[i])
+                    snprintf(r[i], sizeof r[i], "pinned");
+                else
+                    snprintf(r[i], sizeof r[i], "%d", int(w.max[i] - w.min[i]));
+            }
+            for (int i = 0; i < 2; ++i) {
+                if (!w.reports || w.pinned[i] || secs <= 0)
+                    snprintf(rev[i], sizeof rev[i], "-");
+                else
+                    snprintf(rev[i], sizeof rev[i], "%.1f", w.reversals[i] / secs);
+            }
+            printf("    %-22s %4.1f %7d %6s %6s %8s %8s %6s %6s %6s %6s %6d\n", w.label, secs, w.reports, r[0], rev[0],
+                   r[1], rev[1], r[2], r[3], r[4], r[5], w.status);
+        }
+        // Verdict per motor window: a running motor makes a held trigger reading flip
+        // direction many times a second. A trigger at 0 or 1023 cannot show it.
+        printf("  Verdict (reversals per second: %.1f or more = vibration, under %.1f = none):\n", kVibrationSeen,
+               kVibrationQuiet);
+        for (const Window& w : c.windows) {
+            if (!strstr(w.label, "100%")) continue;
+            double secs = double(w.end - w.start) / 1000.0;
+            double rate[2] = {-1, -1};  // -1: pinned or no reports
+            for (int i = 0; i < 2; ++i)
+                if (w.reports && !w.pinned[i] && secs > 0) rate[i] = w.reversals[i] / secs;
+            const char* verdict;
+            if (rate[0] >= kVibrationSeen || rate[1] >= kVibrationSeen)
+                verdict = "VIBRATION SEEN";
+            else if (rate[0] >= 0 && rate[1] >= 0 && rate[0] < kVibrationQuiet && rate[1] < kVibrationQuiet)
+                verdict = "NO VIBRATION SEEN (motor dead or very weak?)";
+            else if (rate[0] < 0 && rate[1] < 0)
+                verdict = "can't tell: no trigger was held part-way";
+            else
+                verdict = "can't tell: weak signal, or one trigger at its end";
+            printf("    %-22s %s\n", w.label, verdict);
         }
     }
 
@@ -1638,6 +1797,35 @@ private:
         uint16_t b = gip::Rd16(d), lt = gip::Rd16(d + 2), rt = gip::Rd16(d + 4);
         int16_t v[4];
         for (int i = 0; i < 4; ++i) v[i] = int16_t(gip::Rd16(d + 6 + 2 * i));
+        // motor check: are both triggers part-way in?
+        c.lastLt = lt;
+        c.lastRt = rt;
+        bool mid = lt >= kTriggerMid0 && lt <= kTriggerMid1 && rt >= kTriggerMid0 && rt <= kTriggerMid1;
+        if (!mid)
+            c.triggersReadySince = 0;
+        else if (!c.triggersReadySince)
+            c.triggersReadySince = GetTickCount64();
+        if (c.window >= 0) {  // motor check: track every reading in the current window
+            Window& w = c.windows[size_t(c.window)];
+            const int32_t vals[6] = {lt, rt, v[0], v[1], v[2], v[3]};
+            for (int i = 0; i < 6; ++i) {
+                if (!w.reports || vals[i] < w.min[i]) w.min[i] = vals[i];
+                if (!w.reports || vals[i] > w.max[i]) w.max[i] = vals[i];
+            }
+            for (int i = 0; i < 2; ++i) {
+                if (vals[i] <= 0 || vals[i] >= 1023) w.pinned[i] = true;
+                if (w.reports) {
+                    int32_t delta = vals[i] - w.last[i];
+                    int sign = delta > 0 ? 1 : delta < 0 ? -1 : 0;
+                    if (sign) {
+                        if (w.lastSign[i] && sign != w.lastSign[i]) ++w.reversals[i];
+                        w.lastSign[i] = sign;
+                    }
+                }
+                w.last[i] = vals[i];
+            }
+            ++w.reports;
+        }
         bool changed = !c.haveInput || b != c.buttons || abs(int(lt) - int(c.lt)) >= 100 ||
                        abs(int(rt) - int(c.rt)) >= 100;
         for (int i = 0; i < 4; ++i) changed = changed || abs(int(v[i]) - int(c.sticks[i])) >= 6000;
@@ -1664,14 +1852,14 @@ private:
     Channel channels_[kNumChannels] = {};
     int current_ = 0;
     bool pairing_ = false;
-    bool triggerTest_ = false;
+    RumbleTest rumbleTest_ = RumbleTest::kShort;
     int scanIdx_ = 0;
     ULONGLONG lastWlanRx_ = 0, pairingEnds_ = 0, nextScan_ = 0;
     std::map<uint8_t, Client> clients_;  // by wcid
     std::map<uint8_t, int> gipCounts_;
     std::map<uint32_t, int> otherEvents_;
     int associations_ = 0, channelHops_ = 0, encrypted_ = 0, otherFrames_ = 0, truncated_ = 0, lostEmpty_ = 0;
-    int gipSent_ = 0;
+    int gipSent_ = 0, slotMismatches_ = 0, reassociations_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -1703,6 +1891,24 @@ int CmdInfo() {
     if (!d.Open()) return 1;
     d.PrintPipes();
     return PrintIdentity(d) ? 0 : 1;
+}
+
+// Resets the chip's MCU, so the next driver finds it without running firmware.
+int CmdReset() {
+    Dongle d;
+    if (!d.Open()) return 1;
+    uint32_t before = 0, after = 0;
+    d.Read(kFceDmaAddr | kTypeCfg, &before);
+    printf("Firmware state before: FCE_DMA_ADDR=0x%08X\n", before);
+    if (!d.ResetMcu()) {
+        printf("MCU reset request failed: %s\n", Err().c_str());
+        return 1;
+    }
+    printf("MCU reset sent.\n");
+    Sleep(50);
+    for (int i = 0; i < 20 && !d.Read(kFceDmaAddr | kTypeCfg, &after); ++i) Sleep(50);
+    printf("Firmware state after:  FCE_DMA_ADDR=0x%08X (%s)\n", after, after ? "firmware still in RAM" : "no firmware");
+    return 0;
 }
 
 int CmdDemo(int seconds) {
@@ -1756,7 +1962,7 @@ int CmdDemo(int seconds) {
 
 // Stage 2: firmware, xone's radio init, pairing on for 60 s, then accept
 // controllers and log what they send.
-int CmdRadio(int seconds, bool triggerTest) {
+int CmdRadio(int seconds, RumbleTest test) {
     std::vector<uint8_t> fw;
     if (!LoadFirmwareFile(&fw)) return 1;
 
@@ -1772,7 +1978,7 @@ int CmdRadio(int seconds, bool triggerTest) {
     std::thread frames(PipeReader, d.usb(), kEpInWlan, kWlanBufLen, &stop, &inbox);
 
     Radio radio(d);
-    radio.SetTriggerTest(triggerTest);
+    radio.SetRumbleTest(test);
     int rc = 0;
     if (radio.Init() && radio.TogglePairing(true)) {
         printf("Radio up. Listening for %d s: turn the controller on; the adapter's pair button\n"
@@ -1808,12 +2014,14 @@ void Usage() {
     printf(
         "gipdongle: run the Xbox Wireless Adapter from our own code over WinUSB (Stages 1-3)\n\n"
         "  gipdongle info                  chip ID, MAC, firmware state (read-only)\n"
+        "  gipdongle reset                 reset the chip's MCU (Linux mt76's vendor reset)\n"
         "  gipdongle demo [--seconds N]    start firmware, LED sequence, log events (default 10 s)\n"
-        "  gipdongle radio [--seconds N] [--trigger-test]\n"
+        "  gipdongle radio [--seconds N] [--trigger-test | --motor-check]\n"
         "                                  start firmware and radio, pair, run each controller's GIP\n"
-        "                                  session: log input, rumble test (only the triggers, at full\n"
-        "                                  strength, with --trigger-test), power off at the end\n"
-        "                                  (default 120 s)\n\n"
+        "                                  session: log input, rumble test, power off at the end\n"
+        "                                  (default 120 s). --trigger-test: only the triggers, at full\n"
+        "                                  strength. --motor-check: each motor at full strength for\n"
+        "                                  6 s against quiet windows, measuring input and status.\n\n"
         "The adapter must be on WinUSB first: 'gipbind winusb' (elevated). 'gipbind microsoft'\n"
         "restores Microsoft's driver.\n");
 }
@@ -1828,21 +2036,24 @@ int wmain(int argc, wchar_t** argv) {
     }
     std::wstring cmd = argv[1];
     if (cmd == L"info" && argc == 2) return CmdInfo();
+    if (cmd == L"reset" && argc == 2) return CmdReset();
     if (cmd == L"demo" || cmd == L"radio") {
         int seconds = cmd == L"demo" ? 10 : 120;
-        bool triggerTest = false;
+        RumbleTest test = RumbleTest::kShort;
         for (int i = 2; i < argc; ++i) {
             std::wstring a = argv[i];
             if (a == L"--seconds" && i + 1 < argc) {
                 seconds = _wtoi(argv[++i]);
             } else if (a == L"--trigger-test" && cmd == L"radio") {
-                triggerTest = true;
+                test = RumbleTest::kTriggers;
+            } else if (a == L"--motor-check" && cmd == L"radio") {
+                test = RumbleTest::kCheck;
             } else {
                 Usage();
                 return 2;
             }
         }
-        return cmd == L"demo" ? CmdDemo(seconds) : CmdRadio(seconds, triggerTest);
+        return cmd == L"demo" ? CmdDemo(seconds) : CmdRadio(seconds, test);
     }
     Usage();
     return 2;

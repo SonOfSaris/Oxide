@@ -54,6 +54,19 @@ Before either install, gipbind asks Windows to stop the adapter and its controll
 2. **Pass through WinUSB.** The broken switch also left the adapter's network registration half-deleted, so reinstalling Microsoft's driver alone still fails with code 31. Switching to WinUSB first makes Windows rebuild it.
 3. **Reinstall Microsoft's driver** the usual way, and start the services again.
 
+## Problem code 10: resetting the chip on the way back
+
+**What goes wrong:** after a session that went wrong on WinUSB, Microsoft's driver can fail to start the adapter. It reports problem code 10 (status `0xC0000001`).
+- **Why it sticks:** the chip keeps power through a port cycle and through driver changes, so its firmware stays in memory, in whatever state it was left in.
+- **The fix:** Linux mt76's "vendor reset" (vendor request `DEV_MODE`, value `0x01`) stops the firmware. After it, `FCE_DMA_ADDR` reads `0x80000000` instead of `0x80000001`, and Microsoft's driver starts the adapter normally.
+
+**What gipbind does:** `gipbind microsoft` now sends that reset whenever the adapter comes back from WinUSB, so Microsoft's driver always gets a fresh chip. `gipbind microsoft` on an adapter already failing with code 10 passes through WinUSB first, so the same reset applies.
+
+**Results (2026-12-06):**
+- **The failure:** it happened once, after a run in which the controller connected at the radio level but never started its session. The port cycle and the WinUSB round trip both failed to clear it.
+- **The recovery:** `gipdongle reset` followed by `gipbind microsoft` brought the adapter back with no replug.
+- **Since then:** the automatic reset has run on two hand-backs, and both ended with the adapter running.
+
 ## Do not remove the device
 
 An earlier version restored Microsoft's driver by deleting the device and rescanning. On this PC that left the adapter stranded:

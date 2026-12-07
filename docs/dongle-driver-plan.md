@@ -133,6 +133,8 @@ Each stage ends with something you can see, feel or measure. Each stage can be u
 - **Rumble over the radio** buzzed all four motors of the One S controller. The original controller's right trigger motor stayed silent even at full strength, so it is most likely broken.
 - **Power off over the radio** works. The controller reports "disconnecting" within about 15 ms and is gone half a second later.
 - **Not ported:** authentication, audio, and the Elite paddles.
+- **Dead rumble motors can be detected** from the input alone: `gipdongle radio --motor-check`, with the triggers held part-way. The controllers report no battery voltage or current.
+- **Recovery:** a session gone wrong can leave the chip in a state Microsoft's driver cannot start from (problem code 10). `gipbind microsoft` now resets the chip first.
 - **For Stage 4:** the input report maps directly onto the virtual pad's report.
 
 ### Stage 4: Bridge to Windows' virtual controller
