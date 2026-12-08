@@ -56,9 +56,13 @@ Settings are kept in `%LOCALAPPDATA%\XboxControllerCustom\gipui.ini`.
   - slot;
   - how long it has been connected.
 
-The drawings are our own schematic, not Microsoft's artwork.
+**The drawing.** It is our own drawing of an Xbox One controller, with no logo and none of Microsoft's artwork. Its outline and the places of its controls were measured from a photograph of one.
+- **Sticks:** each cap sits centred in its dark ring at rest and moves with the stick. It lights when clicked.
+- **Triggers:** they show as fins behind the bumpers, and fill outward as they are pulled.
+- **Buttons:** anything pressed lights in the theme's pressed colour, and a face button takes its own colour. The Xbox button lights white, or in the pressed colour on a light body, where white would not show.
+- **Small sizes:** the letters and the View and Menu marks are left off.
 
-**Colour.** Neither controller tested reports its colour. GIP has no documented field for it; the identify data and the extended capabilities reply carry none. So the colour is picked in Customize and kept by radio address.
+**Colour.** Neither controller tested reports its colour. GIP has no documented field for it; the identify data and the extended capabilities reply carry none. So the colour is picked in Customize and kept by radio address. With a colour chosen, the sticks, D-pad and dark parts take shades of it; with none, the theme colours every part.
 
 ## Themes
 
@@ -75,7 +79,7 @@ The drawings are our own schematic, not Microsoft's artwork.
 **What a theme covers:**
 - **The window:** every colour, and the log window's.
 - **The title bars:** dark or light to match. On Windows 11 they also take the theme's own colours.
-- **The controller drawings:** the body colour for controllers with none chosen, the buttons and sticks, and the face buttons in that console's colours.
+- **The controller drawings:** for controllers with no colour chosen, the body, the sticks and D-pad, and the dark parts (bumpers, stick bases, face buttons). For every controller, the pressed colour and the face buttons' letters in that console's colours.
 - **Labels:** the PlayStation themes label the face buttons with shapes in the places they share: cross for A, circle for B, square for X, triangle for Y.
 - **Shape:** the corner rounding. The NES, Game Boy and Atari themes outline their buttons and fields.
 

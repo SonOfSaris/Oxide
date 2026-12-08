@@ -34,6 +34,7 @@
 #include <string>
 
 #include "imgui.h"
+#include "imgui_internal.h"  // ShadeVertsLinearColorGradientKeepAlpha
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 
@@ -412,8 +413,11 @@ struct Theme {
     uint32_t bg, panel, card, border, text, muted;
     uint32_t button, accent;    // buttons; check marks, slider grabs, tabs
     uint32_t live, warn, info;  // working, trouble, pairing
-    // the controller drawing: body (when no colour is chosen) and its edge,
-    // buttons at rest and pressed, the stick wells, and labels on the buttons
+    // the controller drawing: the body and its outline, the sticks and D-pad at
+    // rest, anything pressed, the dark parts (bumpers, stick bases, face
+    // buttons, back shell), and the label colour to fall back on where a face
+    // button's own would not show. A body colour chosen in Customize replaces
+    // all but the pressed and label colours with shades of itself.
     uint32_t padBody, padEdge, padIdle, padHot, padWell, padText;
     uint32_t face[4];  // A, B, X, Y: bottom, right, left, top
     Glyphs glyphs;
@@ -841,106 +845,378 @@ float Luma(ImU32 c) {
     return 0.299f * v.x + 0.587f * v.y + 0.114f * v.z;
 }
 
-// An outline that stands out from a body colour: darker for light bodies,
-// lighter for dark ones.
-ImU32 EdgeFor(ImU32 c) {
-    const ImVec4 v = ImGui::ColorConvertU32ToFloat4(c);
-    if (0.299f * v.x + 0.587f * v.y + 0.114f * v.z > 0.55f)
-        return ImGui::ColorConvertFloat4ToU32(ImVec4(v.x * 0.6f, v.y * 0.6f, v.z * 0.6f, 1));
-    return ImGui::ColorConvertFloat4ToU32(
-        ImVec4(v.x + (1 - v.x) * 0.35f, v.y + (1 - v.y) * 0.35f, v.z + (1 - v.z) * 0.35f, 1));
+ImU32 Lighter(ImU32 c, float t) { return MixU32(c, IM_COL32(255, 255, 255, 255), t); }
+ImU32 Darker(ImU32 c, float t) { return MixU32(c, IM_COL32(0, 0, 0, 255), t); }
+ImU32 Faded(ImU32 c, float alpha) {
+    return (c & ~IM_COL32_A_MASK) | (ImU32(alpha * 255.0f + 0.5f) << IM_COL32_A_SHIFT);
 }
 
-// Our own schematic drawing (not Microsoft's artwork), laid out on a 300 x 200
-// grid and scaled to `width`, with its top left at `o`, in the theme's colours.
-// `color` is the body colour (0 for the theme's). Labels are left off when it
-// is drawn small.
+// `ink` if it shows on `ground`; otherwise the theme's label colour, or failing
+// that near-white or near-black.
+ImU32 Legible(ImU32 ink, ImU32 ground) {
+    auto shows = [&](ImU32 c) { return fabsf(Luma(c) - Luma(ground)) >= 0.2f; };
+    if (shows(ink)) return ink;
+    const ImU32 label = Col(T().padText);
+    if (shows(label)) return label;
+    return Luma(ground) > 0.5f ? IM_COL32(24, 24, 28, 255) : IM_COL32(246, 246, 248, 255);
+}
+
+// The drawing is laid out on a 300 x 212 grid and scaled to the width asked for.
+constexpr float kPadW = 300, kPadH = 212;
+float PadHeight(float width) { return width * kPadH / kPadW; }
+
+// The parts of the drawing that follow the body's outline, in grid units,
+// worked out once. Those given for the right half are mirrored for the left.
+struct PadShape {
+    std::vector<ImVec2> outline, normal;      // clockwise from the top centre; the outward normal at each point
+    std::vector<float> shade, glint;          // how far in the edge shading and the edge highlight reach
+    std::vector<ImVec2> shell;                // the back shell that shows past the faceplate, grip to grip
+    std::vector<ImVec2> bumper, gloss;        // right bumper, and the highlight along its top
+    std::vector<ImVec2> trigger, triggerOut;  // right trigger: where it meets the bumper, and how far it sticks out
+};
+
+PadShape BuildPadShape() {
+    // The right half of the outline as cubic curves from the top centre to the
+    // bottom centre, measured from a photograph of an Xbox One controller.
+    static const float kHalf[12][6] = {
+        {163, 21.6f, 177, 21.6f, 190, 21.6f},           // flat top between the bumpers
+        {194, 21.5f, 196, 17.2f, 203.5f, 16.4f},        // step up onto the bumper
+        {212, 15.8f, 232, 21, 244.7f, 30.1f},           // along the bumper
+        {247.5f, 33.2f, 251, 41, 258.8f, 51.2f},        // shoulder
+        {262, 60, 272, 88, 279.1f, 110.4f},             // down the side
+        {283.5f, 124.5f, 288.8f, 146, 288.8f, 166},     // to the widest point of the grip
+        {288.8f, 178, 285.5f, 190, 277.3f, 199.2f},     // outside of the grip
+        {273.5f, 203, 268.5f, 208.2f, 262.5f, 208.2f},  // round to its lowest point
+        {257.5f, 208.2f, 252.5f, 205, 247.3f, 199.2f},  // and up the inside
+        {237, 186.5f, 227, 174.5f, 215.5f, 162.2f},     // inner edge of the grip
+        {211, 157.6f, 204, 155.6f, 191.4f, 155.5f},     // corner into the bottom edge
+        {177, 155.5f, 164, 155.5f, 150, 155.5f},        // flat bottom to the centre
+    };
+    constexpr int kN = 12;  // points along each curve
+    auto cubic = [](ImVec2 p, const float* c, float t) {
+        const float u = 1 - t;
+        return ImVec2(u * u * u * p.x + 3 * u * u * t * c[0] + 3 * u * t * t * c[2] + t * t * t * c[4],
+                      u * u * u * p.y + 3 * u * u * t * c[1] + 3 * u * t * t * c[3] + t * t * t * c[5]);
+    };
+    auto mirror = [](ImVec2 p) { return ImVec2(kPadW - p.x, p.y); };
+    auto length = [](ImVec2 v) { return sqrtf(v.x * v.x + v.y * v.y); };
+
+    PadShape s;
+    std::vector<ImVec2>& o = s.outline;
+    ImVec2 from(150, 21.6f);
+    o.push_back(from);
+    for (const auto& c : kHalf) {
+        for (int i = 1; i <= kN; ++i) o.push_back(cubic(from, c, float(i) / kN));
+        from = ImVec2(c[4], c[5]);
+    }
+    const int half = int(o.size()) - 1;  // the bottom centre
+    for (int i = half - 1; i >= 1; --i) o.push_back(mirror(o[i]));
+    const int n = int(o.size());
+
+    // Outward normals, and how tightly the outline turns (the grip tips).
+    std::vector<float> radius(n);
+    s.normal.resize(n);
+    for (int i = 0; i < n; ++i) {
+        const ImVec2 a = o[(i + n - 1) % n], b = o[(i + 1) % n], q = o[i];
+        const ImVec2 along(b.x - a.x, b.y - a.y), in(q.x - a.x, q.y - a.y), out(b.x - q.x, b.y - q.y);
+        s.normal[i] = ImVec2(along.y / length(along), -along.x / length(along));
+        const float turn = asinf(std::clamp((in.x * out.y - in.y * out.x) / (length(in) * length(out)), -1.0f, 1.0f));
+        radius[i] = turn > 1e-3f ? (length(in) + length(out)) / 2 / turn : 1e6f;
+    }
+
+    // Shading along the edges that face away from the light (upper left), and a
+    // highlight along those that face it. Each is kept clear of tight curves,
+    // where it would fold over itself, and smoothed.
+    auto band = [&](float reach, float sign) {
+        std::vector<float> w(n), c(n);
+        for (int i = 0; i < n; ++i) {
+            const float away = sign * (s.normal[i].x * 0.45f + s.normal[i].y * 0.89f);
+            const bool underBumper = sign < 0 && o[i].y < 24;  // the bumpers and top strip cover the top edge
+            w[i] = away > 0 && !underBumper ? reach * powf(away, 0.8f) : 0;
+        }
+        for (int i = 0; i < n; ++i) {
+            float r = 1e6f;
+            for (int d = -3; d <= 3; ++d) r = std::min(r, radius[(i + d + n) % n]);
+            c[i] = std::min(w[i], 0.7f * r);
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            w = c;
+            for (int i = 0; i < n; ++i) {
+                float sum = 0;
+                for (int d = -3; d <= 3; ++d) sum += w[(i + d + n) % n];
+                c[i] = sum / 7;
+            }
+        }
+        return c;
+    };
+    s.shade = band(13, 1);
+    s.glint = band(5.5f, -1);
+
+    // The back shell. The faceplate's edge is a thin line in from the outline
+    // along the bottom, then runs straight to the lowest point of each grip; the
+    // shell is what shows between that edge and the outline. The straight run
+    // leaves the line where it just touches it, so the two join smoothly.
+    const int tip = 8 * kN, corner = 11 * kN;
+    auto inset = [&](int i) { return ImVec2(o[i].x - s.normal[i].x * 1.5f, o[i].y - s.normal[i].y * 1.5f); };
+    int touch = tip + 8;
+    float steepest = 1e9f;
+    for (int i = tip + 8; i < corner; ++i) {
+        const ImVec2 q = inset(i);
+        const float slope = (o[tip].x - q.x) / (o[tip].y - q.y);
+        if (slope < steepest) {
+            steepest = slope;
+            touch = i;
+        }
+    }
+    for (int i = tip; i <= half; ++i) s.shell.push_back(o[i]);
+    for (int i = half - 1; i >= tip; --i) s.shell.push_back(mirror(o[i]));
+    for (int i = touch; i <= half; ++i) s.shell.push_back(mirror(inset(i)));
+    for (int i = half - 1; i >= touch; --i) s.shell.push_back(inset(i));
+
+    // The bumper: the outline from the flat top round to the shoulder, and back
+    // along its lower edge.
+    static const float kUnder[6] = {214, 25.6f, 234, 27.5f, 248, 37};
+    for (int i = kN; i <= 4 * kN && o[i].y <= 36.7f; ++i) s.bumper.push_back(o[i]);
+    for (int i = 10; i >= 0; --i) s.bumper.push_back(cubic(ImVec2(190, 26.4f), kUnder, float(i) / 10));
+    for (int i = kN + 3; i <= 4 * kN && o[i].y <= 32; ++i) s.gloss.push_back(ImVec2(o[i].x, o[i].y + 1.7f));
+
+    // The trigger: a fin behind the bumper, tallest toward its inner end.
+    std::vector<int> at;
+    for (int i = kN; i <= 4 * kN; ++i)
+        if (o[i].x >= 197 && o[i].x <= 244) at.push_back(i);
+    for (size_t j = 0; j < at.size(); ++j) {
+        const float u = float(j) / float(at.size() - 1);
+        const float w = 8 * powf(std::min({1.0f, u / 0.22f, (1 - u) / 0.4f}), 0.6f);
+        s.trigger.push_back(o[at[j]]);
+        s.triggerOut.push_back(ImVec2(s.normal[at[j]].x * w, s.normal[at[j]].y * w));
+    }
+    return s;
+}
+
+// Our own drawing of an Xbox One controller (no logo, and not Microsoft's
+// artwork), scaled to `width` with its top left at `o`. `color` is the body
+// colour chosen in Customize; with none (0) the theme colours every part, and
+// with one the other parts take shades of it. Labels are left off when it is
+// drawn small.
 void DrawPadAt(ImDrawList* dl, ImVec2 o, const PadState& s, float width, bool live, ImU32 color = 0) {
+    static const PadShape shape = BuildPadShape();
     const Theme& t = T();
-    float k = width / 300.0f;
-    const bool labels = k >= 0.45f;
+    const float k = width / kPadW;
+    const bool labels = k >= 0.45f, dim = !live;
     auto P = [&](float x, float y) { return ImVec2(o.x + x * k, o.y + y * k); };
-    bool dim = !live;
-    const ImU32 bodyFull = color ? color : Col(t.padBody);
-    const ImU32 body = Dim(bodyFull, dim);
-    const ImU32 edge = Dim(color ? EdgeFor(color) : Col(t.padEdge), dim);
-    const ImU32 idle = Dim(Col(t.padIdle), dim), hot = Dim(Col(t.padHot), dim);
-    const ImU32 text = Dim(Col(t.padText), dim);
     auto on = [&](uint16_t bit) { return (s.buttons & bit) != 0; };
 
-    // triggers (fill rises with the pull) and bumpers
-    for (int side = 0; side < 2; ++side) {
-        float x0 = side ? 195.0f : 70.0f;
-        float pull = float(side ? s.rt : s.lt) / 1023.0f;
-        dl->AddRectFilled(P(x0, 2), P(x0 + 36, 22), idle, 5 * k);
-        if (pull > 0.004f) dl->AddRectFilled(P(x0, 22 - 20 * pull), P(x0 + 36, 22), hot, 5 * k);
-        if (labels) dl->AddText(ImGui::GetFont(), 12 * k, P(x0 + 10, 5), text, side ? "RT" : "LT");
-        bool b = on(side ? kBtnRB : kBtnLB);
-        float bx = side ? 180.0f : 55.0f;
-        dl->AddRectFilled(P(bx, 25), P(bx + 65, 38), b ? hot : idle, 6 * k);
-        if (labels) dl->AddText(ImGui::GetFont(), 11 * k, P(bx + 25, 25), text, side ? "RB" : "LB");
+    // The body; the dark parts (bumpers, stick bases, face buttons, back
+    // shell); the sticks and D-pad; the outline; and anything pressed.
+    const ImU32 bodyFull = color ? color : Col(t.padBody);
+    const bool darkBody = Luma(bodyFull) < 0.3f;
+    const ImU32 partsFull = color ? MixU32(Darker(color, 0.7f), IM_COL32(8, 10, 16, 255), 0.3f) : Col(t.padWell);
+    const ImU32 capFull = color ? Lighter(color, darkBody ? 0.1f : 0.05f) : Col(t.padIdle);
+    const ImU32 rimFull = color ? (darkBody ? Lighter(color, 0.28f) : Darker(color, 0.5f)) : Col(t.padEdge);
+    const ImU32 seamFull = darkBody ? Lighter(bodyFull, 0.16f) : Darker(bodyFull, 0.3f);
+    ImU32 hotFull = Col(t.padHot);
+    if (color) {  // pressed has to stand out from a body of any colour
+        const ImVec4 a = ImGui::ColorConvertU32ToFloat4(hotFull), b = ImGui::ColorConvertU32ToFloat4(color);
+        if (sqrtf((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)) < 0.51f)
+            hotFull = Luma(color) > 0.6f ? Darker(hotFull, 0.3f) : Lighter(hotFull, 0.6f);
     }
-    // body: one outline, right half as cubic curves from the top centre to the
-    // bottom centre, then the same curves mirrored back up the left side
-    static const float kHalf[][6] = {
-        {190, 34, 222, 34, 240, 38},   // top edge to the right shoulder
-        {262, 44, 276, 90, 280, 128},  // outer side
-        {286, 166, 276, 194, 254, 192},  // round the end of the grip
-        {234, 190, 226, 160, 212, 150},  // inner edge of the grip
-        {196, 142, 170, 146, 150, 146},  // bottom edge to the centre
+    const float fade = dim ? 0.45f : 1.0f;  // shadows and highlights fade with a controller that is off
+    auto D = [&](ImU32 c) { return Dim(c, dim); };
+    auto black = [&](float a) { return IM_COL32(0, 0, 0, int(a * fade * 255.0f + 0.5f)); };
+    auto white = [&](float a) { return IM_COL32(255, 255, 255, int(a * fade * 255.0f + 0.5f)); };
+    const ImU32 body = D(bodyFull), parts = D(partsFull), cap = D(capFull), rim = D(rimFull), hot = D(hotFull);
+    const ImU32 partsLit = D(Lighter(partsFull, 0.26f)), partsEdge = D(Lighter(partsFull, 0.2f));
+    const ImU32 capLit = D(Lighter(capFull, 0.16f)), capShade = D(Darker(capFull, 0.14f));
+
+    // A shape from grid points (clockwise, as the fills need), or its mirror image.
+    auto path = [&](const std::vector<ImVec2>& pts, bool mirrored) {
+        dl->PathClear();
+        if (!mirrored)
+            for (const ImVec2& p : pts) dl->PathLineTo(P(p.x, p.y));
+        else
+            for (size_t i = pts.size(); i-- > 0;) dl->PathLineTo(P(kPadW - pts[i].x, pts[i].y));
     };
-    auto outline = [&] {
-        dl->PathLineTo(P(150, 36));
-        for (const auto& c : kHalf) dl->PathBezierCubicCurveTo(P(c[0], c[1]), P(c[2], c[3]), P(c[4], c[5]));
-        for (int i = 4; i >= 0; --i) {  // mirrored, walked backwards
-            const float* c = kHalf[i];
-            const float* prev = i ? kHalf[i - 1] + 4 : nullptr;
-            float ex = prev ? 300 - prev[0] : 150, ey = prev ? prev[1] : 36;
-            dl->PathBezierCubicCurveTo(P(300 - c[2], c[3]), P(300 - c[0], c[1]), P(ex, ey));
+    // Recolours everything drawn since `first` as a gradient from a to b.
+    auto gradient = [&](int first, ImVec2 a, ImVec2 b, ImU32 ca, ImU32 cb) {
+        ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, first, dl->VtxBuffer.Size, a, b, ca, cb);
+    };
+    auto disc = [&](float cx, float cy, float r, ImU32 top, ImU32 bottom, int segments) {
+        const int first = dl->VtxBuffer.Size;
+        dl->AddCircleFilled(P(cx, cy), r * k, top, segments);
+        if (top != bottom) gradient(first, P(cx, cy - r), P(cx, cy + r), top, bottom);
+    };
+    // A short highlight round the upper left of a dome.
+    auto gleam = [&](float cx, float cy, float r, ImU32 col, float thick) {
+        dl->PathArcTo(P(cx, cy), r * k, -2.763f, -1.370f, 8);
+        dl->PathStroke(col, thick * k);
+    };
+    // A band along the body's edge that fades out toward the middle.
+    auto edgeBand = [&](const std::vector<float>& reach, ImU32 atEdge) {
+        const ImU32 clear = atEdge & ~IM_COL32_A_MASK;
+        const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+        const int n = int(shape.outline.size());
+        for (int i = 0; i < n; ++i) {
+            const int j = (i + 1) % n;
+            if (reach[i] < 0.05f && reach[j] < 0.05f) continue;
+            const ImVec2 a = shape.outline[i], b = shape.outline[j], na = shape.normal[i], nb = shape.normal[j];
+            dl->PrimReserve(6, 4);
+            const ImDrawIdx v = ImDrawIdx(dl->_VtxCurrentIdx);
+            for (int corner : {0, 1, 2, 0, 2, 3}) dl->PrimWriteIdx(ImDrawIdx(v + corner));
+            dl->PrimWriteVtx(P(a.x, a.y), uv, atEdge);
+            dl->PrimWriteVtx(P(b.x, b.y), uv, atEdge);
+            dl->PrimWriteVtx(P(b.x - nb.x * reach[j], b.y - nb.y * reach[j]), uv, clear);
+            dl->PrimWriteVtx(P(a.x - na.x * reach[i], a.y - na.y * reach[i]), uv, clear);
         }
-        dl->_Path.pop_back();  // the walk ends on the starting point; the fill and stroke close it
     };
-    outline();
+
+    // triggers: fins behind the bumpers, filling outward with the pull
+    std::vector<ImVec2> fin;
+    for (int side = 0; side < 2; ++side) {
+        const float pull = float(side ? s.rt : s.lt) / 1023.0f;
+        auto finPath = [&](float f) {
+            const size_t m = shape.trigger.size();
+            fin.clear();
+            for (size_t i = 0; i < m; ++i)
+                fin.push_back(ImVec2(shape.trigger[i].x + shape.triggerOut[i].x * f,
+                                     shape.trigger[i].y + shape.triggerOut[i].y * f));
+            for (size_t i = m - 1; i-- > 1;) fin.push_back(shape.trigger[i]);
+            path(fin, side == 0);
+        };
+        const int first = dl->VtxBuffer.Size;
+        finPath(1);
+        dl->PathFillConcave(parts);
+        gradient(first, P(0, 8), P(0, 30), D(Lighter(partsFull, 0.3f)), D(Darker(partsFull, 0.2f)));
+        if (pull > 0.004f) {
+            finPath(pull);
+            dl->PathFillConcave(hot);
+        }
+        finPath(1);
+        dl->PathStroke(rim, 0.9f * k, ImDrawFlags_Closed);
+    }
+
+    // body: lit from the upper left, with the back shell showing along the
+    // bottom and the two creases either side of the Xbox button
+    int first = dl->VtxBuffer.Size;
+    path(shape.outline, false);
     dl->PathFillConcave(body);
-    outline();
-    dl->PathStroke(edge, 1.5f * k, ImDrawFlags_Closed);
+    gradient(first, P(11, 16), P(289, 208), D(Lighter(bodyFull, 0.13f)), D(Darker(bodyFull, 0.2f)));
+    edgeBand(shape.shade, black(0.3f));
+    edgeBand(shape.glint, white(0.2f));
+    path(shape.shell, false);
+    dl->PathFillConcave(parts);
+    for (int side = 0; side < 2; ++side) {
+        auto X = [&](float x) { return side ? x : kPadW - x; };
+        for (int lit = 0; lit < 2; ++lit) {  // a dark line with a light one just under it
+            const float y = float(lit);
+            dl->AddBezierCubic(P(X(198.8f), 26.8f + y), P(X(194), 34 + y), P(X(186), 43 + y), P(X(179.2f), 48.4f + y),
+                               lit ? white(0.13f) : black(0.2f), (lit ? 0.8f : 1.0f) * k);
+        }
+    }
 
-    // sticks: base ring, knob moved by the stick, lit when clicked
-    auto stick = [&](float cx, float cy, int16_t x, int16_t y, bool click) {
-        dl->AddCircleFilled(P(cx, cy), 21 * k, Dim(Col(t.padWell), dim), 32);
-        float dx = float(x) / 32768.0f * 11.0f, dy = -float(y) / 32768.0f * 11.0f;
-        dl->AddCircleFilled(P(cx + dx, cy + dy), 13 * k, click ? hot : idle, 32);
-        dl->AddCircle(P(cx + dx, cy + dy), 13 * k, edge, 32, 1.2f * k);
+    // the strip between the bumpers, the bumpers, then the outline over it all
+    dl->AddRectFilled(P(110, 21.6f), P(190, 26.4f), parts);
+    for (int side = 0; side < 2; ++side) {
+        const bool pressed = on(side ? kBtnRB : kBtnLB);
+        first = dl->VtxBuffer.Size;
+        path(shape.bumper, side == 0);
+        dl->PathFillConcave(pressed ? hot : parts);
+        if (!pressed) gradient(first, P(0, 16), P(0, 37), partsLit, parts);
+        path(shape.bumper, side == 0);
+        dl->PathStroke(D(seamFull), 0.6f * k, ImDrawFlags_Closed);
+        path(shape.gloss, side == 0);
+        dl->PathStroke(white(pressed ? 0.6f : 0.34f), 1.1f * k);
+    }
+    path(shape.outline, false);
+    dl->PathStroke(rim, 0.9f * k, ImDrawFlags_Closed);
+
+    // sticks: a dark base ring with the cap centred in it at rest; the cap
+    // moves with the stick and lights when clicked
+    auto stick = [&](float cx0, float cy0, int16_t x, int16_t y, bool click) {
+        const float cx = cx0 + float(x) / 32768.0f * 6.0f, cy = cy0 - float(y) / 32768.0f * 6.0f;
+        dl->AddCircleFilled(P(cx0, cy0), 19.8f * k, black(0.14f), 40);
+        dl->AddCircleFilled(P(cx0, cy0), 17.8f * k, parts, 40);
+        dl->AddCircle(P(cx0, cy0), 17.8f * k, partsEdge, 40, 0.7f * k);
+        if (click) {
+            disc(cx, cy, 15.6f, hot, hot, 40);
+        } else {
+            disc(cx, cy, 15.6f, capLit, capShade, 40);
+        }
+        dl->AddCircle(P(cx, cy), 15.6f * k, D(Darker(click ? hotFull : capFull, 0.45f)), 40, 0.6f * k);
+        dl->AddCircle(P(cx, cy), 12.6f * k, white(0.16f), 40, 1.1f * k);
+        if (click) {
+            disc(cx, cy, 9.5f, D(Darker(hotFull, 0.16f)), D(Darker(hotFull, 0.16f)), 32);
+        } else {
+            disc(cx, cy, 9.5f, D(Darker(capFull, 0.26f)), D(Lighter(capFull, 0.03f)), 32);  // dished
+        }
+        gleam(cx, cy, 14, white(0.28f), 1);
     };
-    stick(95, 80, s.lx, s.ly, on(kBtnLS));
-    stick(182, 120, s.rx, s.ry, on(kBtnRS));
+    stick(77.8f, 70, s.lx, s.ly, on(kBtnLS));
+    stick(187.2f, 113.3f, s.rx, s.ry, on(kBtnRS));
 
-    // D-pad
-    const float dx = 120, dy = 120;
-    dl->AddRectFilled(P(dx - 6, dy - 6), P(dx + 6, dy + 6), idle);
-    dl->AddRectFilled(P(dx - 6, dy - 20), P(dx + 6, dy - 6), on(kBtnUp) ? hot : idle, 2 * k);
-    dl->AddRectFilled(P(dx - 6, dy + 6), P(dx + 6, dy + 20), on(kBtnDown) ? hot : idle, 2 * k);
-    dl->AddRectFilled(P(dx - 20, dy - 6), P(dx - 6, dy + 6), on(kBtnLeft) ? hot : idle, 2 * k);
-    dl->AddRectFilled(P(dx + 6, dy - 6), P(dx + 20, dy + 6), on(kBtnRight) ? hot : idle, 2 * k);
+    // D-pad: a plus with rounded ends and filleted inside corners, grown by
+    // `grow` all round and moved by (ox, oy)
+    const float dx = 112.8f, dy = 115.9f, arm = 5, reach = 19;
+    auto plus = [&](float grow, float ox, float oy) {
+        const float a = arm + grow, r = reach + grow, fillet = std::max(0.0f, 1.8f - grow), quarter = 1.5707963f;
+        dl->PathClear();
+        for (int q = 0; q < 4; ++q) {  // the up arm, then the same turned to the right, down and left
+            auto X = [&](float x, float y) {
+                const float rx = q == 0 ? x : q == 1 ? -y : q == 2 ? -x : y;
+                const float ry = q == 0 ? y : q == 1 ? x : q == 2 ? -y : -x;
+                return P(dx + ox + rx, dy + oy + ry);
+            };
+            const float turn = float(q) * quarter;
+            if (fillet > 0.05f)
+                dl->PathArcTo(X(-a - fillet, -a - fillet), fillet * k, turn + quarter, turn, 4);
+            else
+                dl->PathLineTo(X(-a, -a));
+            dl->PathArcTo(X(-a + grow, -r + grow), grow * k, turn + 2 * quarter, turn + 3 * quarter, 4);
+            dl->PathArcTo(X(a - grow, -r + grow), grow * k, turn + 3 * quarter, turn + 4 * quarter, 4);
+        }
+    };
+    dl->AddCircleFilled(P(dx, dy), 23.5f * k, black(0.13f), 40);
+    plus(1.2f, 1.0f, 2.4f);  // its shadow
+    dl->PathFillConcave(black(0.3f));
+    plus(2.1f, 0, 0);  // the dark groove round it
+    dl->PathFillConcave(parts);
+    first = dl->VtxBuffer.Size;
+    plus(0.8f, 0, 0);
+    dl->PathFillConcave(cap);
+    gradient(first, P(dx, dy - reach), P(dx, dy + reach), capLit, capShade);
+    if (on(kBtnUp)) dl->AddRectFilled(P(dx - arm, dy - reach), P(dx + arm, dy - arm), hot, 1.5f * k);
+    if (on(kBtnDown)) dl->AddRectFilled(P(dx - arm, dy + arm), P(dx + arm, dy + reach), hot, 1.5f * k);
+    if (on(kBtnLeft)) dl->AddRectFilled(P(dx - reach, dy - arm), P(dx - arm, dy + arm), hot, 1.5f * k);
+    if (on(kBtnRight)) dl->AddRectFilled(P(dx + arm, dy - arm), P(dx + reach, dy + arm), hot, 1.5f * k);
+    dl->AddLine(P(dx - arm + 0.8f, dy - reach + 0.9f), P(dx + arm - 0.8f, dy - reach + 0.9f), white(0.22f), 0.9f * k);
+    dl->AddLine(P(dx - reach + 0.9f, dy - arm + 0.9f), P(dx - arm - 0.1f, dy - arm + 0.9f), white(0.22f), 0.9f * k);
+    dl->AddLine(P(dx + arm + 0.2f, dy - arm + 0.9f), P(dx + reach - 0.8f, dy - arm + 0.9f), white(0.22f), 0.9f * k);
+    dl->AddCircleFilled(P(dx, dy), arm * 0.56f * k, D(Darker(capFull, 0.12f)), 16);
 
-    // face buttons in the theme's colours, full when pressed. Letters sit on a
-    // coloured button; PlayStation shapes are coloured on a dark one, and turn
-    // dark on the colour when pressed.
+    // face buttons: dark domes with the theme's colour in the letter (or the
+    // PlayStation shape); pressed, the dome takes the colour
     auto face = [&](float cx, float cy, bool b, int i, const char* label) {
-        const ImU32 col = Col(t.face[i]);
-        const ImU32 rest = MixU32(col, t.light ? bodyFull : IM_COL32(0, 0, 0, 255), 0.65f);
+        const ImU32 colFull = Col(t.face[i]), col = D(colFull);
         const ImVec2 c = P(cx, cy);
+        if (b) dl->AddCircle(c, 13 * k, Faded(col, 0.3f * fade), 32, 2.4f * k);
+        dl->AddCircleFilled(P(cx + 1, cy + 2.3f), 10.3f * k, black(0.34f), 32);
+        if (b) {
+            disc(cx, cy, 10, col, col, 32);
+        } else {
+            disc(cx, cy, 10, partsLit, parts, 32);
+        }
+        dl->AddCircle(c, 10 * k, b ? D(Lighter(colFull, 0.3f)) : D(Lighter(partsFull, 0.18f)), 32, 0.7f * k);
+        gleam(cx, cy, 7.6f, white(b ? 0.55f : 0.3f), 1.2f);
+        if (!labels) return;
+        const ImU32 ink = D(b ? Darker(colFull, 0.78f) : Legible(colFull, partsFull));
         if (t.glyphs == Glyphs::kLetters) {
-            const ImU32 fill = Dim(b ? col : rest, dim);
-            dl->AddCircleFilled(c, 9.5f * k, fill, 24);
-            const ImU32 ink = Luma(fill) > 0.55f ? IM_COL32(24, 24, 28, 255) : IM_COL32(246, 246, 248, 255);
-            if (labels) dl->AddText(ImGui::GetFont(), 12 * k, P(cx - 3.5f, cy - 7), MixU32(ink, fill, dim ? 0.35f : 0), label);
+            const float size = 13 * k, bold = size * 0.04f;  // drawn twice, a little apart, to thicken it
+            const ImVec2 box = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, label);
+            const ImVec2 at(c.x - (box.x + bold) / 2, c.y - box.y / 2 - size * 0.06f);
+            dl->AddText(ImGui::GetFont(), size, at, ink, label);
+            dl->AddText(ImGui::GetFont(), size, ImVec2(at.x + bold, at.y), ink, label);
             return;
         }
-        dl->AddCircleFilled(c, 9.5f * k, Dim(b ? col : Col(t.padWell), dim), 24);
-        if (!labels) return;
-        const ImU32 ink = Dim(b ? Col(t.padWell) : col, dim);
-        const float r = 4.6f * k, w = 1.6f * k;
+        const float r = 4.8f * k, w = 1.6f * k;
         switch (i) {
         case 0:  // cross
             dl->AddLine(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), ink, w);
@@ -950,7 +1226,7 @@ void DrawPadAt(ImDrawList* dl, ImVec2 o, const PadState& s, float width, bool li
             dl->AddCircle(c, r, ink, 20, w);
             break;
         case 2:  // square
-            dl->AddRect(ImVec2(c.x - r * 0.85f, c.y - r * 0.85f), ImVec2(c.x + r * 0.85f, c.y + r * 0.85f), ink, 0, 0, w);
+            dl->AddRect(ImVec2(c.x - r * 0.85f, c.y - r * 0.85f), ImVec2(c.x + r * 0.85f, c.y + r * 0.85f), ink, 0, w);
             break;
         default:  // triangle
             dl->AddTriangle(ImVec2(c.x, c.y - r * 1.1f), ImVec2(c.x + r, c.y + r * 0.7f), ImVec2(c.x - r, c.y + r * 0.7f),
@@ -958,23 +1234,53 @@ void DrawPadAt(ImDrawList* dl, ImVec2 o, const PadState& s, float width, bool li
             break;
         }
     };
-    face(218, 98, on(kBtnA), 0, "A");
-    face(236, 80, on(kBtnB), 1, "B");
-    face(200, 80, on(kBtnX), 2, "X");
-    face(218, 62, on(kBtnY), 3, "Y");
+    face(222.2f, 89.7f, on(kBtnA), 0, "A");
+    face(241.1f, 70.8f, on(kBtnB), 1, "B");
+    face(203.3f, 70.8f, on(kBtnX), 2, "X");
+    face(222.2f, 51.9f, on(kBtnY), 3, "Y");
 
-    // view, menu and the Xbox button (it lights white, or in the theme's
-    // colour where white would not show)
-    dl->AddCircleFilled(P(134, 76), 6 * k, on(kBtnView) ? hot : idle, 16);
-    dl->AddCircleFilled(P(166, 76), 6 * k, on(kBtnMenu) ? hot : idle, 16);
-    dl->AddCircleFilled(P(150, 52), 11 * k, s.guide ? Dim(Col(t.light ? t.padHot : 0xF5F5F5), dim) : idle, 24);
-    dl->AddCircle(P(150, 52), 11 * k, edge, 24, 1.2f * k);
+    // view (two windows) and menu (three lines)
+    for (int side = 0; side < 2; ++side) {
+        const float cx = side ? 171.1f : 128.9f, cy = 70.6f;
+        const bool b = on(side ? kBtnMenu : kBtnView);
+        dl->AddCircleFilled(P(cx + 0.6f, cy + 1.5f), 6.2f * k, black(0.3f), 20);
+        if (b) {
+            disc(cx, cy, 5.9f, hot, hot, 20);
+        } else {
+            disc(cx, cy, 5.9f, capLit, capShade, 20);
+        }
+        dl->AddCircle(P(cx, cy), 5.9f * k, parts, 20, 1.3f * k);
+        if (!labels) continue;
+        const ImU32 ink = D(b ? Darker(hotFull, 0.65f) : Legible(partsFull, capFull));
+        if (side) {
+            for (int row = -1; row <= 1; ++row)
+                dl->AddLine(P(cx - 2.6f, cy + 2.1f * float(row)), P(cx + 2.6f, cy + 2.1f * float(row)), ink, 0.8f * k);
+        } else {
+            dl->AddRect(P(cx - 2.9f, cy - 2.6f), P(cx + 1.0f, cy + 0.9f), ink, 0.6f * k, 0.8f * k);
+            dl->AddRect(P(cx - 1.0f, cy - 0.9f), P(cx + 2.9f, cy + 2.6f), ink, 0.6f * k, 0.8f * k);
+        }
+    }
+
+    // the Xbox button: it lights white, or in the pressed colour on a body
+    // where white would not show
+    const float gx = 150, gy = 41.5f;
+    const ImU32 glow = D(Luma(bodyFull) > 0.55f ? hotFull : IM_COL32(246, 246, 248, 255));
+    if (s.guide) dl->AddCircle(P(gx, gy), 13.4f * k, Faded(glow, 0.28f * fade), 32, 3 * k);
+    dl->AddCircleFilled(P(gx + 0.6f, gy + 1.8f), 10.4f * k, black(0.32f), 32);
+    if (s.guide) {
+        disc(gx, gy, 10, glow, glow, 32);
+    } else {
+        disc(gx, gy, 10, partsLit, parts, 32);
+    }
+    dl->AddCircle(P(gx, gy), 10 * k, s.guide ? white(1) : partsEdge, 32, 0.8f * k);
+    if (!s.guide) dl->AddCircle(P(gx, gy), 6.3f * k, partsEdge, 24, 0.9f * k);
+    gleam(gx, gy, 7.8f, white(s.guide ? 0.9f : 0.3f), 1.2f);
 }
 
 // The same, at the cursor, reserving its space in the current window.
 void DrawPad(const PadState& s, float width, bool live, ImU32 color = 0) {
     ImVec2 o = ImGui::GetCursorScreenPos();
-    ImGui::Dummy(ImVec2(width, width * 2.0f / 3.0f));
+    ImGui::Dummy(ImVec2(width, PadHeight(width)));
     DrawPadAt(ImGui::GetWindowDrawList(), o, s, width, live, color);
 }
 
@@ -1310,7 +1616,7 @@ void DrawTextCentered(ImDrawList* dl, float x0, float w, float y, const char* t,
 float SlotPadWidth(float w) { return std::min(w, 190 * U()); }
 float SlotArtHeight(float w) {
     const float u = U(), lh = ImGui::GetTextLineHeight();
-    return SlotPadWidth(w) * 2 / 3 + 2 * u + lh + 4 * u + lh;
+    return PadHeight(SlotPadWidth(w)) + 2 * u + lh + 4 * u + lh;
 }
 
 void DrawSlotCard(int i, const SlotView& v, bool running, ImVec2 size) {
@@ -1341,7 +1647,7 @@ void DrawSlotCard(int i, const SlotView& v, bool running, ImVec2 size) {
         ImGui::TextDisabled("%s", state);
 
     const float w = ImGui::GetContentRegionAvail().x, lh = ImGui::GetTextLineHeight();
-    const float padW = SlotPadWidth(w), padH = padW * 2 / 3;
+    const float padW = SlotPadWidth(w), padH = PadHeight(padW);
     const ImU32 color = cfg.assigned ? ColorOf(cfg.addr) : 0;
     const ImVec2 p0 = ImGui::GetCursorScreenPos();
     ImGui::InvisibleButton("art", ImVec2(w, SlotArtHeight(w)));
@@ -1466,8 +1772,9 @@ void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
     // The drawing and the row under it, centred in the cell.
     const ImVec2 inner = ImGui::GetContentRegionAvail();
     const float rowH = ImGui::GetFrameHeight();
-    const float w = std::max(80 * u, std::min({inner.x, (inner.y - rowH - st.ItemSpacing.y) * 1.5f, 420 * u}));
-    const float h = w * 2 / 3;
+    const float w =
+        std::max(80 * u, std::min({inner.x, (inner.y - rowH - st.ItemSpacing.y) * kPadW / kPadH, 420 * u}));
+    const float h = PadHeight(w);
     ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + (inner.x - w) / 2,
                                ImGui::GetCursorPosY() + std::max(0.0f, (inner.y - h - st.ItemSpacing.y - rowH) / 2)));
     const ImVec2 p0 = ImGui::GetCursorScreenPos();
