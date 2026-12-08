@@ -41,7 +41,8 @@ The DLL is undocumented. The signatures below come from [GipSyntheticEx](https:/
 | `SendReport(void* pad, ULONG type, void* buf, ULONG size)` | Type 0 is the 14-byte GIP gamepad report (buttons, LT, RT 0–1023, LX, LY, RX, RY). Type 1 needs at least 4 bytes (purpose unknown). Size limit 0x800. Fails with `ERROR_NOT_CONNECTED` before `Connect`. |
 | `Disconnect(void* pad)`, `RemoveController(void* pad)` | Tear down |
 | `RegisterReportCallback(pad, kind, callback, context)` | `kind` is 0 or −1, and can be registered before `Connect`. The callback is `callback(pad, kind, const BYTE* buf, ULONG size)`; the context does not appear among those four arguments. |
-| `SetTargetProcess`, `AddAudioHeadset`, `SendAudio`, … | Not used yet |
+| `AddAudioHeadset`, `RemoveAudioHeadset`, `SendAudio` | Not used yet. What the disassembly shows: [audio-jack.md](../../docs/audio-jack.md#getting-sound-in-and-out-of-windows) |
+| `SetTargetProcess`, `UnregisterReportCallback` | Not used yet |
 
 **Two rules the DLL imposes:**
 - **COM:** the caller must initialize COM first. Without it, `CreateController` fails with `CO_E_NOTINITIALIZED`.

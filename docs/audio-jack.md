@@ -1,0 +1,135 @@
+# The controller's 3.5 mm jack
+
+What a host can do with the headset jack on our Xbox One controllers, and what stands between us and it. Both controllers have one: the 1697 (045E:02DD) and the One S (045E:02EA).
+
+Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL. **Nothing here has been tried on the hardware yet.**
+
+## Short answer
+
+- **We get audio both ways plus a small mixer, nothing lower-level.**
+  - The controller's own audio chip drives the jack, and the controller presents it as a GIP audio device.
+  - The host picks the format, streams 16-bit PCM to the headphones and receives the mic.
+  - The host can set speaker volume, mic volume, game/chat balance, sidetone and mute, but only those the jack marks as writable.
+  - The chip itself is out of reach: the spec leaves the link between the controller and its sub-devices undefined.
+- **Windows' own driver already does the basics.** When Microsoft's driver owns the adapter, a headset in the jack becomes a Windows sound device; the spec notes that Windows exposes its mic level in the legacy Sound control panel. xone does the same on Linux.
+- **While our driver owns the adapter, the jack is dead.** gipdongle never sets up audio, and it would mix the jack's packets up with the controller's.
+- **The likely blocker is authentication.** The spec says sub-devices like the jack appear only after the controller finishes the security handshake, which Stage 3 skipped.
+- **Windows' virtual-controller DLL has a headset API** (`AddAudioHeadset`, `SendAudio`). If it does what its shape suggests, each virtual pad gets its own Windows headset device without a driver of ours, and we carry the sound across.
+
+## How the jack shows up in GIP
+
+- **A sub-device at expansion index 1** (MS-GIPUSB 2.2.1.4). The spec's example table lists sub-device 1 as "3.5 mm Audio": its own product ID (0x0B01 beside the controller's 0x0B00) and its own device ID derived from the controller's.
+- **The index sits in every packet:** the low 3 bits of the GIP flags byte (2.2.10.2). The controller itself is 0. xone calls this the client ID.
+- **It enumerates like a controller,** with its own hello and metadata.
+  - The metadata lists `SupportedAudioFormats`, pairs of capture and render formats with the preferred pair first (2.2.2.4.3).
+  - It also lists the interface `IHeadset` {BC25D1A3-C24E-4992-9DDA-EF4F123EF5DC}. xone's headset driver binds to the class `Windows.Xbox.Input.Headset`.
+  - That is why the controller's own metadata, read in [feasibility.md](feasibility.md), listed no audio formats: they belong to the jack's device.
+- **Set-up order** (2.2.11):
+  1. The host sends Set Device State **Stop**.
+  2. The host sends Audio Control **Format** with the first format pair listed.
+  3. The jack echoes it, or answers with another pair from its list.
+  4. The host sends **Start**.
+  5. The jack reports its **volume** state.
+  6. Audio flows continuously, silence included, until a stop or power-off.
+
+## What the host controls
+
+| Message | Payload | Direction | What it does |
+|---|---|---|---|
+| Set Device State (`0x05`) | `00` Start, `01` Stop | host → jack | Stop before configuring, Start to stream (3.1.5.5.5) |
+| Audio Control: Format (`0x08`) | `02`, capture format, render format | both | Codes `0x01`–`0x10` step through 8, 12, 16, 20, 24, 32, 40 and 48 kHz; odd is mono, even is stereo; `0x00` is none. All 16-bit little-endian PCM. |
+| Audio Control: Volume Extended (`0x08`) | `03`, flags, speaker, game/chat, mic, sidetone, `00`, `00` | both | Fields below |
+| Audio data (`0x60`) to the jack | PCM | host → jack | The headphones |
+| Audio data (`0x60`) from the jack | 2-byte flow rate, then PCM | jack → host | The mic. The flow rate says how many render bytes to send per packet, which absorbs clock drift (3.2.5.1.5). |
+
+**Volume Extended fields** (3.2.5.1.1):
+- **Flags:** `0x01` mic muted, `0x02` headphones muted, `0x04` headset detected.
+- **Speaker volume:** 0–100, default 50.
+- **Game/chat balance:** 0–100, where 0 is all game and 100 is all chat.
+- **Mic volume:** 0–100, default 100.
+- **Sidetone** (hearing your own mic): 0–100, default 0.
+- **Who may change them:** bit 7 of each byte says whether the host may write it. The jack decides which fields are writable, so we only learn what ours allow from their first volume message.
+
+**xone agrees byte for byte, under other names:**
+- Its `gip_pkt_audio_volume` reads `mute, out, chat, in, unknown1`. `unknown1` is sidetone, and its "unmuted" value `0x04` is the headset-detected flag.
+- It sets speaker 100, balance 50 and mic 100, then ignores the hardware volume and leaves volume to software.
+
+**Not on offer:**
+- EQ or bass boost.
+- Any sample format other than 16-bit PCM.
+- Direct access to the audio chip. Per the spec (3.2.5.1.5), the controller may buffer for the jack rather than pass packets through.
+
+**Over the wireless adapter, as xone does it:**
+- Audio travels as ordinary data frames to the controller, on queue 2 instead of 0 (`XONE_DONGLE_QUEUE_AUDIO`).
+- One packet goes every 8 ms (`GIP_AUDIO_INTERVAL`) with 8 ms of sound: 1,536 bytes at 48 kHz stereo. Audio is exempt from GIP's usual 58-byte packet limit.
+- Microsoft's limit per adapter is 4 controllers with chat headsets or 2 with stereo headsets ([feasibility.md](feasibility.md)).
+
+## What is in the way
+
+1. **Authentication.**
+   - MS-GIPUSB 2.2.1.4: sub-devices are enumerated "after the primary device has completed the Security Handshake successfully."
+   - Our controllers send input without it (Stage 3), but the jack may never say hello until it is done.
+   - xone runs the handshake (RSA and ECDH), loads the session key into the adapter chip, and from then on the link is encrypted.
+   - Porting that with Windows' CNG was the plan's Stage 3 fallback. It would be the largest piece of the audio work.
+2. **Our driver mixes the jack's packets with the controller's.**
+   - `HandleGip` in [driver.h](../tools/gipdongle/driver.h) copies each packet's index into the controller's single `Client::gipId`.
+   - A hello from the jack would overwrite the controller's VID, PID and versions, and the jack's metadata would be read as the controller's.
+   - Each index needs its own session state.
+3. **A steady 8 ms clock in user mode.** Audio has to flow without gaps. A high-resolution waitable timer plus the flow-rate feedback should manage it, but this is untested.
+4. **Nothing yet on the Windows side**; see the next section.
+
+## Getting sound in and out of Windows
+
+**Windows' virtual-controller DLL has a headset API.** Besides the functions gipui uses, `xboxgipsynthetic.dll` (Windows 10 19045) exports three for audio. Read from its disassembly:
+
+| Export | What the code does |
+|---|---|
+| `SyntheticController_AddAudioHeadset(pad, callback, context)` | Sets up a headset on the virtual pad. It stores `callback` and `context` in the second of the pad's three callback slots, with a 2,050-byte buffer. The other slots hold 12 bytes (rumble reports are 12 bytes) and 8 bytes (the state notices gipvpad logged are 8 bytes). This slot is very likely where Windows hands over what it plays to the headset. |
+| `SyntheticController_SendAudio(pad, buffer, size)` | Passes the buffer down with index 1. `SendReport` passes index 0 for report type 0 and index 2 for type 1. That matches the spec's numbering (controller 0, jack 1, other 2), so `SendAudio` most likely speaks as the jack: mic audio into Windows. |
+| `SyntheticController_RemoveAudioHeadset(pad)` | Removes it. |
+
+**If it works:**
+- Each virtual pad gets its own headset sound device.
+- Games and Windows' Sound settings can play to that device, and we pass the PCM across to the real controller.
+- No driver of ours is needed.
+
+**Unknown until tried:**
+- Whether Windows creates the sound device for a virtual pad.
+- The callback's exact arguments.
+- The audio format.
+- Whether we have to answer the format and volume handshake ourselves through `SendAudio`.
+
+**Fallbacks without the DLL:**
+- Capture what Windows plays on an output device with WASAPI loopback (no admin needed) and send it to a controller.
+- Play gipui's own sounds.
+
+## What we could build
+
+Once sound reaches the jack:
+- **Headphones per player with the bridge on,** as with Microsoft's driver.
+- **Different sound per controller:** each player's own device, or music to one and the game to another.
+- **gipui sliders** for whatever the jack marks writable: sidetone, mic level, game/chat balance, mute.
+- **A headset indicator** on each controller cell, from the detected flag.
+- **Cues in one player's ears** from gipui, for example "you're player 2" or "battery low".
+- **Each controller's mic as its own Windows microphone,** through `SendAudio`.
+
+## Next tests, cheapest first
+
+1. **Windows side, no controller needed.**
+   - Add `--audio` to gipvpad: create a pad, call `AddAudioHeadset` with a logging callback, and see whether a sound device appears.
+   - Play a tone to it and log what arrives. One UAC prompt.
+2. **Controller side.** Run the bridge with a log of every packet by expansion index, and plug headphones into a controller. If the jack says hello, no handshake is needed, and its first messages tell us its formats and which controls are writable.
+3. **If test 2 shows nothing,** port xone's authentication and repeat test 2.
+
+## Sources
+
+- [MS-GIPUSB](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gipusb/e7c90904-5e21-426e-b9ad-d82adeee0dbc) 1.0 (2024-09-16):
+  - 2.2.1.4 Secondary Device ID
+  - 2.2.2.4.3 SupportedAudioFormats
+  - 2.2.10.2 Flags
+  - 2.2.11 Audio Initialization
+  - 3.1.5.5.5 Set Device State Command
+  - 3.2.5.1 Audio System Messages
+  - product note 8
+- [xone](https://github.com/dlundqvist/xone): `bus/protocol.c`, `bus/protocol.h`, `driver/headset.c`, `transport/dongle.c`.
+- `xboxgipsynthetic.dll` from Windows 10 19045, disassembled with `dumpbin /disasm`.
