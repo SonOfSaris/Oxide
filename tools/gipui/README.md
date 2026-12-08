@@ -18,7 +18,11 @@ build\gipui.exe
 - creating Windows' virtual controllers;
 - switching the adapter's driver, which gipui does by running `gipbind` from the same folder.
 
-Settings are kept in `%LOCALAPPDATA%\XboxControllerCustom\gipui.ini`.
+Settings are kept in `%ProgramData%\XboxControllerCustom\gipui.ini`.
+
+**Why there.** They used to be in `%LOCALAPPDATA%\XboxControllerCustom\gipui.ini`. Windows gives a program started from a packaged (Store-style) app that app's private copy of `AppData`, so gipui found different settings depending on what had started it. `%ProgramData%` is the same folder for every caller.
+
+**Carrying old settings over.** The first time gipui finds no file in the new place, it reads the old one and saves it to the new place. The old file is left where it was and is not read again.
 
 ## The window
 

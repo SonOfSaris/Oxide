@@ -16,7 +16,7 @@
 //     the bottom of the main window;
 //   - themes after the major consoles (Theme), for both windows.
 // It needs admin rights (virtual pads, driver switching), so it asks for them.
-// Settings live in %LOCALAPPDATA%\XboxControllerCustom\gipui.ini.
+// Settings live in %ProgramData%\XboxControllerCustom\gipui.ini.
 // Drawn with Dear ImGui (MIT, third_party/imgui). See tools/gipui/README.md.
 
 #include "../gipdongle/driver.h"
@@ -671,13 +671,26 @@ struct Config {
 
 Config g_config;
 
+// The settings file is under %ProgramData%, which is one folder whatever
+// starts gipui. It used to be under %LOCALAPPDATA%, but Windows gives a program
+// started from a packaged app (a Store-style one) that app's private copy of
+// AppData, so gipui found different settings depending on what had started it.
 std::wstring ConfigPath() {
     wchar_t base[MAX_PATH] = {};
-    GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH);
     std::wstring dir = std::wstring(base) + L"\\XboxControllerCustom";
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir + L"\\gipui.ini";
 }
+
+// Where the settings were kept before. Read once, when ConfigPath() has none yet.
+std::wstring OldConfigPath() {
+    wchar_t base[MAX_PATH] = {};
+    GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    return std::wstring(base) + L"\\XboxControllerCustom\\gipui.ini";
+}
+
+void SaveConfig();
 
 bool ParseMac(const std::string& s, Mac* m) {
     unsigned v[6];
@@ -688,7 +701,11 @@ bool ParseMac(const std::string& s, Mac* m) {
 
 void LoadConfig() {
     FILE* f = nullptr;
-    if (_wfopen_s(&f, ConfigPath().c_str(), L"r") != 0 || !f) return;
+    bool fromOld = false;
+    if (_wfopen_s(&f, ConfigPath().c_str(), L"r") != 0 || !f) {
+        if (_wfopen_s(&f, OldConfigPath().c_str(), L"r") != 0 || !f) return;
+        fromOld = true;
+    }
     char line[512];
     while (fgets(line, sizeof line, f)) {
         std::string s = line;
@@ -737,6 +754,7 @@ void LoadConfig() {
         }
     }
     fclose(f);
+    if (fromOld) SaveConfig();  // carried over: from now on they live in the new place
 }
 
 void SaveConfig() {
