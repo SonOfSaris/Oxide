@@ -20,9 +20,12 @@
 //   gipdongle info                  chip ID, MAC, firmware state (read-only)
 //   gipdongle reset                 reset the chip's MCU (Linux mt76's vendor reset)
 //   gipdongle demo [--seconds N]    start firmware, LED sequence, log events
-//   gipdongle radio [--seconds N] [--trigger-test | --motor-check]
+//   gipdongle radio [--seconds N] [--trigger-test | --motor-check] [--auth]
 //                                   start firmware and radio, pair, run each
 //                                   controller's GIP session, log input, rumble test
+//   gipdongle authtest              check the handshake's crypto (no adapter needed)
+// The security handshake (--auth) is ported from xone's auth/auth.c and
+// auth/crypto.c (Copyright (C) 2023 Severin von Wnuck-Lipinski); see auth.h.
 // See tools/gipdongle/README.md.
 
 #include "driver.h"
@@ -109,7 +112,7 @@ int CmdDemo(int seconds) {
 
 // Stage 2: firmware, xone's radio init, pairing on for 60 s, then accept
 // controllers and log what they send.
-int CmdRadio(int seconds, RumbleTest test, bool bridge) {
+int CmdRadio(int seconds, RumbleTest test, bool bridge, bool auth) {
     std::vector<uint8_t> fw;
     if (!LoadFirmwareFile(&fw)) return 1;
 
@@ -138,11 +141,13 @@ int CmdRadio(int seconds, RumbleTest test, bool bridge) {
 
     Radio radio(d);
     radio.SetRumbleTest(test);
+    radio.SetAuth(auth);
     int rc = 0;
     if ((!bridge || radio.EnableBridge()) && radio.Init() && radio.TogglePairing(true)) {
         printf("Radio up%s. Listening for %d s: turn the controller on; the adapter's pair button\n"
                "starts another 60 s of pairing.\n",
                bridge ? ", bridging controllers to virtual pads" : "", seconds);
+        if (auth) printf("Each controller is authenticated (security handshake) after it identifies.\n");
         ULONGLONG end = GetTickCount64() + ULONGLONG(seconds) * 1000;
         Message m;
         auto handle = [&radio, &m] {
@@ -176,6 +181,14 @@ int CmdRadio(int seconds, RumbleTest test, bool bridge) {
     return rc;
 }
 
+// The handshake's crypto on its own: PRF, RSA and ECDH through Windows CNG.
+int CmdAuthTest() {
+    printf("Security handshake self-test (Windows CNG):\n");
+    bool ok = gipauth::SelfTest();
+    printf(ok ? "All checks passed.\n" : "Some checks FAILED.\n");
+    return ok ? 0 : 1;
+}
+
 void Usage() {
     printf(
         "gipdongle: run the Xbox Wireless Adapter from our own code over WinUSB (Stages 1-4)\n\n"
@@ -190,7 +203,10 @@ void Usage() {
         "                                  6 s against quiet windows, measuring input and status.\n"
         "  gipdongle bridge [--seconds N]  like radio, and every controller gets one of Windows' built-in\n"
         "                                  virtual Xbox controllers: input goes to it, game rumble comes\n"
-        "                                  back over the radio (needs admin; default 120 s)\n\n"
+        "                                  back over the radio (needs admin; default 120 s)\n"
+        "  --auth (radio, bridge)          authenticate each controller (security handshake, as xone\n"
+        "                                  does), then encrypt the link; needed for the headset jack\n"
+        "  gipdongle authtest              check the handshake's crypto (no adapter needed)\n\n"
         "The adapter must be on WinUSB first: 'gipbind winusb' (elevated). 'gipbind microsoft'\n"
         "restores Microsoft's driver.\n");
 }
@@ -206,9 +222,11 @@ int wmain(int argc, wchar_t** argv) {
     std::wstring cmd = argv[1];
     if (cmd == L"info" && argc == 2) return CmdInfo();
     if (cmd == L"reset" && argc == 2) return CmdReset();
+    if (cmd == L"authtest" && argc == 2) return CmdAuthTest();
     if (cmd == L"demo" || cmd == L"radio" || cmd == L"bridge") {
         int seconds = cmd == L"demo" ? 10 : 120;
         RumbleTest test = cmd == L"bridge" ? RumbleTest::kNone : RumbleTest::kShort;
+        bool auth = false;
         for (int i = 2; i < argc; ++i) {
             std::wstring a = argv[i];
             if (a == L"--seconds" && i + 1 < argc) {
@@ -217,13 +235,15 @@ int wmain(int argc, wchar_t** argv) {
                 test = RumbleTest::kTriggers;
             } else if (a == L"--motor-check" && cmd == L"radio") {
                 test = RumbleTest::kCheck;
+            } else if (a == L"--auth" && cmd != L"demo") {
+                auth = true;
             } else {
                 Usage();
                 return 2;
             }
         }
         if (cmd == L"demo") return CmdDemo(seconds);
-        return CmdRadio(seconds, test, cmd == L"bridge");
+        return CmdRadio(seconds, test, cmd == L"bridge", auth);
     }
     Usage();
     return 2;

@@ -29,6 +29,8 @@ build\gipdongle.exe bridge --seconds 120  rem elevated: the same, with a virtual
 build\gipbind.exe microsoft               rem elevated: back to Microsoft's driver
 ```
 
+**`--auth`** (`radio` or `bridge`) authenticates each controller after it identifies, then encrypts the link, as xone does. The controller's headset jack only appears this way. See [Authentication](#authentication---auth). `gipdongle authtest` checks the handshake's crypto without an adapter.
+
 Two options replace the short rumble test:
 - **`radio --trigger-test`:** the triggers only, at full strength: right trigger, left trigger, right trigger, 1.5 s each.
 - **`radio --motor-check`:** finds dead rumble motors (see [Checking the rumble motors](#checking-the-rumble-motors)).
@@ -77,7 +79,7 @@ GIP packets travel inside 802.11 QoS data frames. Toward a controller, gipdongle
 1. **Announce:** the controller announces itself, and gipdongle asks it to identify.
 2. **Identify:** the reply is long, so it arrives in chunks. gipdongle acknowledges them as xone does, reassembles them and prints the device classes.
 3. **Start:** gipdongle then sends what xone's gamepad driver sends: power on, guide LED on, and a rumble stop (which some controllers need before they send input).
-4. **No authentication:** xone also starts its authentication handshake at this point. gipdongle skips it, and both controllers tested sent input without it. The controller's headset jack does need it: see [Sub-devices](#sub-devices-the-headset-jack).
+4. **Authentication only with `--auth`:** xone also starts its authentication handshake at this point. Without `--auth` gipdongle skips it, and both controllers tested sent input without it. The controller's headset jack does need it: see [Authentication](#authentication---auth).
 5. **While connected:**
    - It acknowledges any packet that asks for it.
    - It prints input whenever a button changes, a trigger moves by 100 or more (of 1023), or a stick by 6000 or more.
@@ -90,7 +92,44 @@ The low bits of a GIP header's options byte are the expansion index: 0 is the co
 
 - **Kept apart from the controller.** A packet with a nonzero index gets its own session state: sequence numbers, chunk reassembly and acknowledgements. Before this, such a packet would have changed the index gipdongle sends to the controller with.
 - **Listen only, for now.** gipdongle logs a sub-device's packets raw, as `SUB n` lines. It asks an announcing sub-device to identify, and prints the device classes and audio formats it reports. The summary counts packets per sub-device.
-- **Result (2026-12-08):** the jack sent nothing. A 1697 controller was on the radio for 2 minutes while a headset was plugged in, unplugged and plugged in again, and no packet came from any sub-device. That matches the spec: sub-devices appear only after the security handshake.
+- **Without `--auth` (2026-12-08):** the jack sent nothing. A 1697 controller was on the radio for 2 minutes while a headset was plugged in, unplugged and plugged in again, and no packet came from any sub-device. That matches the spec: sub-devices appear only after the security handshake.
+- **With `--auth`:** the jack appears as sub-device **3**, not 1 as the spec's example suggests. Its details are under [Authentication](#authentication---auth).
+
+## Authentication (`--auth`)
+
+[`auth.h`](auth.h) ports xone's `auth/auth.c` and `auth/crypto.c` to Windows CNG (bcrypt). The handshake is shaped like TLS 1.2 and comes in two versions:
+- **v1:** the controller's certificate carries an RSA-2048 key. The host sends a random 48-byte premaster secret encrypted to it (PKCS#1 v1.5).
+- **v2:** an ECDH P-256 key exchange instead.
+
+The host always starts with v1; a v2 controller answers with v2 command codes, and the host starts over in v2.
+
+**How it runs:**
+1. **Hellos:** host hello, then client hello. Both carry 32 random bytes.
+2. **Certificate:** the controller sends it. xone finds the RSA key by its DER header rather than parsing X.509, since Microsoft's certificates break RFC 5280.
+3. **Key exchange:** host secret (v1), or both public keys (v2). The master secret comes from the TLS 1.2 PRF (HMAC-SHA256).
+4. **Finished:** both sides send a PRF over the SHA-256 transcript of the handshake; gipdongle checks the controller's.
+5. **Key:** the session key is 16 bytes from the PRF. gipdongle sends "complete" and writes the key, a starting IV and AES-CCMP into the controller's WCID tables in the chip.
+6. **Encryption on:** the controller then sends client command `0x10`. gipdongle answers it and from then on marks its frames protected, and the chip encrypts them. The chip also decrypts the controller's frames and strips the CCMP header; gipdongle accepts a protected frame only when the chip flags it decrypted with no ICV or MIC error.
+
+**Sending long packets.** The host secret (274 bytes) and the v2 public key (82 bytes) are longer than one GIP packet (58 bytes). gipdongle now sends them in chunks as xone does. The first chunk carries the total length and asks for an acknowledgement; each acknowledgement says how much arrived; the rest follows, five chunks at most at a time; an empty chunk ends it.
+
+**A controller that reconnects** on the same slot gets its old key cleared from the chip first. A key left there would make the chip drop the fresh session's unencrypted packets.
+
+**Results (Windows 10 19045, 2026-12-08):**
+- **`authtest`:**
+  - The PRF matches an independent Python implementation of TLS 1.2's PRF byte for byte, on the standard SHA-256 test vector.
+  - RSA key import and encryption round-trip.
+  - ECDH: both sides agree, and the raw secret's byte order is right.
+- **The 1697 controller** (045E:02DD, firmware 2.3.2385.0) uses **v1**.
+  - Its certificate is 815 bytes, with the RSA key at offset 212.
+  - The whole handshake took 1.5 s, and its finished message matched.
+- **The encrypted link worked:** 967 frames from the controller were decrypted by the chip, with none rejected. Input, status and the final power off all worked encrypted.
+- **The jack appeared** 47 s after encryption started, as sub-device 3. Whether unplugging and replugging the headset triggered it is not known.
+  - It announced itself as 045E:02E4 (firmware 2.3.2385.0) and answered the identify request.
+  - Class: `Windows.Xbox.Input.Headset`.
+  - Audio formats, capture/render: `09/10` (24 kHz mono mic, 48 kHz stereo headphones) and `09/09` (24 kHz mono both ways).
+- **Unknown:** the controller also sent client command `0x0E` nine times, with 16 bytes that vary. It may be radio statistics; xone ignores it.
+- **One run before this failed to connect** for an unrelated reason. The chip delivered two 33,784-byte buffers that parse as nothing, and no association request came through. `gipdongle reset` and a fresh run fixed it.
 
 ## The bridge (Stage 4)
 

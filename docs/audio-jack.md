@@ -2,7 +2,7 @@
 
 What a host can do with the headset jack on our Xbox One controllers, and what stands between us and it. Both controllers have one: the 1697 (045E:02DD) and the One S (045E:02EA).
 
-Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL. Tested on 2026-12-08: Windows' virtual headset ([test 1](#test-1-windows-virtual-headset-2026-12-08)) and the jack over our driver ([test 2](#test-2-the-jack-over-our-driver-2026-12-08)). **No sound has reached the jack yet.**
+Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL. Tested on 2026-12-08: Windows' virtual headset ([test 1](#test-1-windows-virtual-headset-2026-12-08)), the jack over our driver ([test 2](#test-2-the-jack-over-our-driver-2026-12-08)), and the jack after our own security handshake ([test 3](#test-3-after-the-handshake-2026-12-08)). **No sound has reached the jack yet.**
 
 ## Short answer
 
@@ -13,12 +13,12 @@ Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL.
   - The chip itself is out of reach: the spec leaves the link between the controller and its sub-devices undefined.
 - **Windows' own driver already does the basics.** When Microsoft's driver owns the adapter, a headset in the jack becomes a Windows sound device; the spec notes that Windows exposes its mic level in the legacy Sound control panel. xone does the same on Linux.
 - **While our driver owns the adapter, the jack is dead.** gipdongle never sets up audio.
-- **The blocker is authentication.** The spec says sub-devices like the jack appear only after the controller finishes the security handshake, which Stage 3 skipped. In test 2 the jack sent nothing at all without it.
+- **Authentication was the blocker, and it is solved.** The spec says sub-devices like the jack appear only after the controller finishes the security handshake, which Stage 3 skipped; in test 2 the jack sent nothing without it. gipdongle now runs the handshake (`--auth`), and in test 3 the jack appeared and described itself.
 - **Windows' virtual headset gives us no sound device.** The virtual-controller DLL's `AddAudioHeadset` works, and Windows streams audio to the headset at once. On Windows 10 19045, though, no sound device appears for it, so games have nothing to play to. Getting sound out of Windows needs another route, such as loopback capture.
 
 ## How the jack shows up in GIP
 
-- **A sub-device at expansion index 1** (MS-GIPUSB 2.2.1.4). The spec's example table lists sub-device 1 as "3.5 mm Audio": its own product ID (0x0B01 beside the controller's 0x0B00) and its own device ID derived from the controller's.
+- **A sub-device with its own expansion index** (MS-GIPUSB 2.2.1.4). The spec's example table lists sub-device 1 as "3.5 mm Audio", with its own product ID (0x0B01 beside the controller's 0x0B00) and its own device ID derived from the controller's. **On the 1697 the jack is sub-device 3,** product 045E:02E4 ([test 3](#test-3-after-the-handshake-2026-12-08)).
 - **The index sits in every packet:** the low 3 bits of the GIP flags byte (2.2.10.2). The controller itself is 0. xone calls this the client ID.
 - **It enumerates like a controller,** with its own hello and metadata.
   - The metadata lists `SupportedAudioFormats`, pairs of capture and render formats with the preferred pair first (2.2.2.4.3).
@@ -66,11 +66,10 @@ Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL.
 
 ## What is in the way
 
-1. **Authentication.**
+1. ~~**Authentication.**~~ Solved on 2026-12-08.
    - MS-GIPUSB 2.2.1.4: sub-devices are enumerated "after the primary device has completed the Security Handshake successfully."
    - Our controllers send input without it (Stage 3), but the jack stays silent until it is done ([test 2](#test-2-the-jack-over-our-driver-2026-12-08)).
-   - xone runs the handshake (RSA and ECDH), loads the session key into the adapter chip, and from then on the link is encrypted.
-   - Porting that with Windows' CNG was the plan's Stage 3 fallback. It is the largest piece of the audio work.
+   - gipdongle now runs xone's handshake through Windows CNG (`--auth`), loads the session key into the adapter chip, and encrypts the link ([gipdongle README](../tools/gipdongle/README.md#authentication---auth)).
 2. ~~**Our driver mixes the jack's packets with the controller's.**~~ Fixed on 2026-12-08: each expansion index now has its own session state in [driver.h](../tools/gipdongle/driver.h) (`SubDevice`).
 3. **A steady 8 ms clock in user mode.** Audio has to flow without gaps. A high-resolution waitable timer plus the flow-rate feedback should manage it, but this is untested.
 4. **No Windows sound device per controller** yet; see the next section.
@@ -131,8 +130,8 @@ Once sound reaches the jack:
 
 1. ~~**Windows side, no controller needed.**~~ Done; see [Test 1](#test-1-windows-virtual-headset-2026-12-08). Windows streams to a virtual headset but makes no sound device for it.
 2. ~~**Controller side.**~~ Done; see [Test 2](#test-2-the-jack-over-our-driver-2026-12-08). Without the handshake the jack sends nothing.
-3. **Port xone's authentication** and repeat test 2. Once the jack says hello, its identify reply gives its formats, and its first volume message says which controls are writable.
-4. **First sound, off the ear.** Set the speaker volume low before streaming, start with a quiet tone, and keep the headset off the ear until the level is known.
+3. ~~**Port xone's authentication** and repeat test 2.~~ Done; see [Test 3](#test-3-after-the-handshake-2026-12-08). The jack says hello and lists its formats.
+4. **First sound, off the ear.** Agree a format, start the jack, read its volume message to learn which controls are writable, set the speaker volume low, then stream a quiet tone. Keep the headset off the ear until the level is known.
 
 ### Test 2: the jack over our driver (2026-12-08)
 
@@ -142,6 +141,20 @@ gipdongle now gives each expansion index its own session, logs every packet from
 - **The controller's session was normal:** announce, identify, input, rumble test and power off. Its identify lists the class `Windows.Xbox.Input.Gamepad` and no audio formats.
 - **Nothing came from the jack.** In 2 minutes not one packet arrived with a nonzero expansion index: no hello, no metadata, no volume message.
 - **So the handshake comes first.** The jack is hidden until the controller is authenticated, as the spec says. There is no way around it through the format or volume messages, since the host has no sub-device to send them to.
+
+### Test 3: after the handshake (2026-12-08)
+
+`gipdongle radio --auth`, with the 1697 controller and the headset plugged in ([gipdongle README](../tools/gipdongle/README.md#authentication---auth)).
+
+- **The handshake:** v1 (RSA). It took 1.5 s, and the controller's finished message matched ours.
+- **The encrypted link:** with the session key in the chip, 967 frames from the controller were decrypted and none were rejected.
+- **The jack appeared** 47 s after encryption started:
+  - announce from **sub-device 3**, product **045E:02E4**, firmware 2.3.2385.0, the controller's own version
+  - identify: class `Windows.Xbox.Input.Headset`, and the `IHeadset` interface GUID
+- **Its audio formats** (capture/render), preferred first:
+  - `09/10`: 24 kHz mono mic, **48 kHz stereo headphones**
+  - `09/09`: 24 kHz mono both ways, the chat format
+- **Then it waited.** It sent nothing more: as the spec says, the host has to pick a format and start it.
 
 ## Sources
 

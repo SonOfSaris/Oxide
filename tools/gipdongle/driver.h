@@ -17,6 +17,7 @@
 #pragma once
 
 #include "../common/gip.h"
+#include "auth.h"
 
 #include <bcrypt.h>
 #include <objbase.h>
@@ -33,6 +34,7 @@
 #include <cwchar>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -185,6 +187,10 @@ constexpr uint32_t kTxdWlanFrame = (2u << 25) | (1u << 24) | (1u << 19);
 // RXWI (receive descriptor)
 constexpr size_t kRxwiLen = 32;
 constexpr uint32_t kRxinfoL2Pad = 1u << 14;
+constexpr uint32_t kRxinfoIcvErr = 1u << 9, kRxinfoMicErr = 1u << 10, kRxinfoDecrypt = 1u << 16;
+
+// WCID attributes: AES-CCMP as the pairwise cipher (MT_WCID_ATTR_PKEY_MODE = 4, PAIRWISE)
+constexpr uint32_t kWcidAttrAesPairwise = (4u << 1) | 1u;
 
 // 802.11 frame control values
 constexpr uint16_t kFcTypeSubtype = 0x00FC;
@@ -207,6 +213,7 @@ constexpr size_t kQosHeaderLen = 26;
 constexpr uint8_t kQueueData = 0x00;
 
 // GIP (xone's bus/protocol.c)
+constexpr uint32_t kGipMaxPacket = 58;  // longer packets go in acknowledged chunks
 constexpr uint8_t kGipAcknowledge = 0x01, kGipAnnounce = 0x02, kGipStatus = 0x03, kGipIdentify = 0x04,
                   kGipPower = 0x05, kGipAuthenticate = 0x06, kGipVirtualKey = 0x07, kGipRumble = 0x09,
                   kGipLed = 0x0a, kGipExtended = 0x1e, kGipInput = 0x20;
@@ -963,6 +970,14 @@ struct Client {
     Mac addr = {};
     uint8_t gipId = 0;    // the controller's expansion index in the GIP header: always 0
     std::map<uint8_t, SubDevice> subs;  // by expansion index
+    // --auth: the security handshake, once started; then the session key in
+    // the chip, then encrypted frames both ways once the controller asks
+    std::shared_ptr<gipauth::Handshake> auth;
+    bool keyLoaded = false, encrypted = false, authFailCounted = false;
+    // a packet longer than kGipMaxPacket being sent in chunks (xone's chunk_buf_in)
+    bool outActive = false;
+    uint8_t outCmd = 0, outOpts = 0, outSeq = 0;
+    std::vector<uint8_t> out;
     uint8_t nextSeq = 1;  // our sequence numbers, never 0
     bool identified = false;
     // a chunked packet being received
@@ -1105,6 +1120,9 @@ public:
     explicit Radio(Dongle& d) : d_(d) {}
 
     void SetRumbleTest(RumbleTest t) { rumbleTest_ = t; }
+    // Run the security handshake with each controller (xone's auth), so its
+    // sub-devices, such as the headset jack, show up. Off by default.
+    void SetAuth(bool on) { auth_ = on; }
 
     static void PrintLatency(const char* what, std::vector<double> us) {
         if (us.empty()) {
@@ -1514,7 +1532,10 @@ public:
             PrintLatency("  of which SendReport itself", sendReportUs_);
             PrintLatency("rumble: game callback -> sent to the adapter", rumbleLatencyUs_);
         }
-        if (encrypted_) printf("  encrypted frames (not readable yet): %d\n", encrypted_);
+        if (auth_)
+            printf("  handshakes: %d started, %d finished with the key loaded, %d failed; frames decrypted: %d\n",
+                   authStarted_, authOk_, authFailed_, decrypted_);
+        if (encrypted_) printf("  encrypted frames not decrypted: %d\n", encrypted_);
         if (slotMismatches_) printf("  data frames whose wcid did not match the sender: %d\n", slotMismatches_);
         printf("  other frames ignored: %d (truncated/loopback: %d)\n", otherFrames_, truncated_);
         if (lostEmpty_) printf("  client-lost reports for slots with no client: %d\n", lostEmpty_);
@@ -1823,7 +1844,15 @@ private:
         printf("  %s ASSOCIATION from %s -> wcid %d: %s\n", Now().c_str(), MacText(addr).c_str(), wcid,
                ok ? "accepted" : ("FAILED: " + Err()).c_str());
         if (!ok) return;
-        if (again) DetachClient(uint8_t(wcid), clients_[uint8_t(wcid)]);  // the fresh session attaches again
+        if (again) {
+            DetachClient(uint8_t(wcid), clients_[uint8_t(wcid)]);  // the fresh session attaches again
+            // The fresh session starts unencrypted: a session key left in the
+            // chip would make it drop the controller's plaintext packets.
+            static const uint8_t kZero[16] = {};
+            d_.WriteBurst(kWcidIvBase + uint32_t(wcid) * 8, kZero, 8);
+            d_.WriteBurst(kWcidAttrBase + uint32_t(wcid) * 4, kZero, 4);
+            d_.WriteBurst(kWcidKeyBase + uint32_t(wcid) * 32, kZero, 16);
+        }
         Client c;
         c.addr = mac;
         c.connectedAt = GetTickCount64();
@@ -1882,11 +1911,11 @@ private:
             return;
         }
         frame.resize(mpduLen);
-        HandleFrame(frame, hdrLen, uint8_t(ctl & 0xFF));
+        HandleFrame(frame, hdrLen, uint8_t(ctl & 0xFF), rxinfo);
     }
 
     // xone_dongle_process_frame
-    void HandleFrame(const std::vector<uint8_t>& f, size_t hdrLen, uint8_t wcid) {
+    void HandleFrame(const std::vector<uint8_t>& f, size_t hdrLen, uint8_t wcid, uint32_t rxinfo) {
         if (hdrLen < 24 || f.size() < hdrLen) {
             ++otherFrames_;
             return;
@@ -1898,7 +1927,7 @@ private:
         size_t bodyLen = f.size() - hdrLen;
         switch (fc & kFcTypeSubtype) {
         case kFcQosData:
-            return HandleGip(wcid, fc, addr2, body, bodyLen);
+            return HandleGip(wcid, fc, addr2, body, bodyLen, rxinfo);
         case kFcAssocReq: {
             static const uint8_t kZero[6] = {};
             // Only real unicast senders, and only requests addressed to this adapter.
@@ -1918,6 +1947,7 @@ private:
                 if (pairing_) lastWlanRx_ = GetTickCount64();
                 return PairClient(addr2);
             }
+            if (body[1] == kClientEnableEncryption && wcid) return EnableEncryption(wcid);
             printf("  %s client command 0x%02X %s from %s (wcid %u): %s\n", Now().c_str(), body[1],
                    ClientCommandName(body[1]), MacText(addr2).c_str(), wcid,
                    Hex(body, bodyLen > 24 ? 24 : bodyLen).c_str());
@@ -1954,23 +1984,39 @@ private:
             seq = nextSeq++;
             if (!nextSeq) nextSeq = 1;  // sequence numbers are never 0
         }
-        std::vector<uint8_t> g = {cmd, uint8_t(opts | index), seq};
-        uint32_t v = len;
-        do {  // varint length
-            g.push_back(uint8_t((v & 0x7F) | (v > 0x7F ? 0x80 : 0)));
-            v >>= 7;
-        } while (v);
-        if (g.size() % 2) {  // the header length must be even
+        return SendGipFrame(wcid, c, cmd, uint8_t(opts | index), seq, data, len, 0);
+    }
+
+    // One GIP packet in one radio frame. `opts` carries the expansion index.
+    // With kGipOptChunk, `chunkOffset` follows the length in the header
+    // (gip_encode_header).
+    bool SendGipFrame(uint8_t wcid, Client& c, uint8_t cmd, uint8_t opts, uint8_t seq, const uint8_t* data,
+                      uint32_t len, uint32_t chunkOffset) {
+        std::vector<uint8_t> g = {cmd, opts, seq};
+        auto putVarint = [&g](uint32_t v) {
+            do {
+                g.push_back(uint8_t((v & 0x7F) | (v > 0x7F ? 0x80 : 0)));
+                v >>= 7;
+            } while (v);
+        };
+        putVarint(len);
+        size_t offsetBytes = 0;  // counted as gip_get_actual_header_length counts them
+        if (opts & kGipOptChunk)
+            for (uint32_t v = chunkOffset; v; v >>= 7) ++offsetBytes;
+        if ((g.size() + offsetBytes) % 2) {  // the header length must be even
             g.back() |= 0x80;
             g.push_back(0);
         }
+        if (opts & kGipOptChunk) putVarint(chunkOffset);
         if (len) PutBytes(&g, data, len);
 
         std::vector<uint8_t> p;
         const uint8_t slot[8] = {0x00, 0x00, kQueueData, uint8_t(wcid - 1), 0x00, 0x00, 0x00, 0x00};
         PutBytes(&p, slot, sizeof slot);
         PutTxwi(&p, kTxwiFlagsMpduDensity4, kTxwiAckReq, uint8_t(wcid - 1), uint16_t(kQosHeaderLen + g.size()));
-        Put16(&p, kFcQosData | kFcFromDs);
+        // Once the controller has switched encryption on, the chip encrypts
+        // frames marked protected with the key in its WCID table.
+        Put16(&p, kFcQosData | kFcFromDs | (c.encrypted ? kFcProtected : 0));
         Put16(&p, 144);  // duration (µs)
         PutBytes(&p, c.addr.data(), 6);
         PutBytes(&p, addr_.data(), 6);
@@ -1981,6 +2027,91 @@ private:
         PutBytes(&p, g.data(), g.size());
         ++gipSent_;
         return d_.SendCommand(0, p);
+    }
+
+    // gip_send_pkt for a packet longer than kGipMaxPacket: the first chunk
+    // carries the total length as its offset and asks for an acknowledgement;
+    // each acknowledgement says how much arrived (ContinueChunks).
+    bool SendGipChunked(uint8_t wcid, Client& c, uint8_t cmd, uint8_t opts, const uint8_t* data, uint32_t len) {
+        uint8_t seq = c.nextSeq++;
+        if (!c.nextSeq) c.nextSeq = 1;
+        c.outActive = true;
+        c.outCmd = cmd;
+        c.outOpts = uint8_t(opts | c.gipId | kGipOptChunk);  // later chunks: no ACK or CHUNK_START
+        c.outOpts &= uint8_t(~kGipOptAcknowledge);
+        c.outSeq = seq;
+        c.out.assign(data, data + len);
+        return SendGipFrame(wcid, c, cmd, uint8_t(c.outOpts | kGipOptAcknowledge | kGipOptChunkStart), seq, data,
+                            kGipMaxPacket, len);
+    }
+
+    // gip_send_remaining_chunks and the end of gip_handle_pkt_acknowledge:
+    // up to 5 chunks from where the controller got to, the last one asking
+    // for an acknowledgement; once all arrived, an empty chunk ends it.
+    void ContinueChunks(uint8_t wcid, Client& c, uint32_t received) {
+        uint32_t total = uint32_t(c.out.size());
+        if (received < total) {
+            uint32_t left = total - received;
+            for (int i = 0; left && i < 5; ++i) {
+                uint32_t n = std::min(left, kGipMaxPacket);
+                uint8_t opts = uint8_t(c.outOpts | (left <= kGipMaxPacket ? kGipOptAcknowledge : 0));
+                uint32_t offset = total - left;
+                SendGipFrame(wcid, c, c.outCmd, opts, c.outSeq, c.out.data() + offset, n, offset);
+                left -= n;
+            }
+            return;
+        }
+        SendGipFrame(wcid, c, c.outCmd, c.outOpts, c.outSeq, nullptr, 0, total);
+        c.outActive = false;
+        c.out.clear();
+    }
+
+    // gip_handle_pkt_acknowledge: unknown, command, options, length (2),
+    // padding (2), remaining (2).
+    void HandleAcknowledge(uint8_t wcid, Client& c, const uint8_t* d, uint32_t len) {
+        if (len != 9 || !c.outActive || d[1] != c.outCmd) return;
+        ContinueChunks(wcid, c, gip::Rd16(d + 3));
+    }
+
+    // A GIP authenticate packet, chunked when it is long.
+    bool SendAuthenticate(uint8_t wcid, Client& c, const std::vector<uint8_t>& p, bool ack) {
+        uint8_t opts = uint8_t(kGipOptInternal | (ack ? kGipOptAcknowledge : 0));
+        if (p.size() <= kGipMaxPacket) return SendGip(wcid, c, kGipAuthenticate, opts, p.data(), uint32_t(p.size()));
+        return SendGipChunked(wcid, c, kGipAuthenticate, opts, p.data(), uint32_t(p.size()));
+    }
+
+    // xone_dongle_set_encryption_key + xone_mt76_set_client_key: the session
+    // key, a starting IV and the cipher go into the client's WCID tables.
+    void LoadSessionKey(uint8_t wcid, Client& c) {
+        const uint8_t iv[8] = {0x01, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00};
+        const uint32_t attr = kWcidAttrAesPairwise;
+        c.keyLoaded = d_.WriteBurst(kWcidKeyBase + wcid * 32u, c.auth->sessionKey(), gipauth::kSessionKeyLen) &&
+                      d_.WriteBurst(kWcidIvBase + wcid * 8u, iv, sizeof iv) &&
+                      d_.WriteBurst(kWcidAttrBase + wcid * 4u, &attr, sizeof attr);
+        printf("  %s AUTH wcid %u: session key loaded into the chip: %s\n", Now().c_str(), wcid,
+               c.keyLoaded ? "ok" : Err().c_str());
+        if (c.keyLoaded) ++authOk_;
+    }
+
+    // xone_dongle_enable_client_encryption: the controller asks to switch
+    // encryption on; answer with the same client command, then encrypt.
+    void EnableEncryption(uint8_t wcid) {
+        auto it = clients_.find(wcid);
+        if (it == clients_.end()) return;
+        Client& c = it->second;
+        const uint8_t data[2] = {0x00, 0x00};
+        std::vector<uint8_t> p;
+        const uint8_t info[8] = {0x00, 0x00, 0x00, uint8_t(wcid - 1), 0x00, 0x00, 0x00, 0x00};
+        PutBytes(&p, info, sizeof info);
+        PutTxwi(&p, kTxwiFlagsMpduDensity4, kTxwiAckReq, uint8_t(wcid - 1), uint16_t(24 + 2 + sizeof data));
+        PutHeader(&p, kFcReserved, c.addr.data(), addr_.data(), addr_.data());
+        Put8(&p, kWlanReserved);
+        Put8(&p, kClientEnableEncryption);
+        PutBytes(&p, data, sizeof data);
+        bool ok = d_.SendCommand(0, p);
+        if (ok) c.encrypted = true;
+        printf("  %s ENCRYPTION requested by wcid %u (key %s): %s\n", Now().c_str(), wcid,
+               c.keyLoaded ? "loaded" : "NOT loaded", ok ? "answered; frames are encrypted from now on" : Err().c_str());
     }
 
     // gip_acknowledge_pkt. A nonzero `index` acknowledges for that sub-device.
@@ -2008,7 +2139,7 @@ private:
     }
 
     // gip_process_buffer: one frame can carry several GIP packets.
-    void HandleGip(uint8_t wcid, uint16_t fc, const uint8_t* addr2, const uint8_t* p, size_t n) {
+    void HandleGip(uint8_t wcid, uint16_t fc, const uint8_t* addr2, const uint8_t* p, size_t n, uint32_t rxinfo) {
         auto it = clients_.find(wcid);
         if (it == clients_.end() || memcmp(it->second.addr.data(), addr2, 6) != 0) {
             // The chip tagged the frame with a slot that does not match its sender. Find
@@ -2028,10 +2159,18 @@ private:
         }
         if (pairing_) lastWlanRx_ = GetTickCount64();
         if (fc & kFcProtected) {
-            if (++encrypted_ <= 3)
-                printf("  %s encrypted data frame from wcid %u (%zu bytes); cannot read it without the key\n",
-                       Now().c_str(), wcid, n);
-            return;
+            // With the session key in its WCID table the chip decrypts the
+            // frame and strips the CCMP header and MIC before we see it.
+            bool decrypted = it->second.keyLoaded && (rxinfo & kRxinfoDecrypt) &&
+                             !(rxinfo & (kRxinfoIcvErr | kRxinfoMicErr));
+            if (!decrypted) {
+                if (++encrypted_ <= 3)
+                    printf("  %s encrypted data frame from wcid %u (%zu bytes, rxinfo 0x%08X) not decrypted%s\n",
+                           Now().c_str(), wcid, n, rxinfo, it->second.keyLoaded ? "" : ": no key loaded");
+                return;
+            }
+            if (++decrypted_ == 1)
+                printf("  %s first encrypted frame from wcid %u, decrypted by the chip\n", Now().c_str(), wcid);
         }
         while (n > 3) {
             GipHeader h;
@@ -2101,7 +2240,7 @@ private:
         if (h.opts & kGipOptInternal) {
             switch (h.cmd) {
             case kGipAcknowledge:
-                return;  // we send nothing that needs one
+                return HandleAcknowledge(wcid, c, d, len);  // only chunked sends wait for one
             case kGipAnnounce:
                 if (len >= 28) {  // address, unknown, vendor, product, firmware and hardware versions
                     c.vid = gip::Rd16(d + 8);
@@ -2132,6 +2271,15 @@ private:
             case kGipExtended:
                 return HandleExtended(wcid, c, d, len);
             case kGipAuthenticate:
+                if (c.auth) {
+                    c.auth->Process(d, len);
+                    if (c.auth->state() == gipauth::Handshake::State::kDone && !c.keyLoaded) LoadSessionKey(wcid, c);
+                    if (c.auth->state() == gipauth::Handshake::State::kFailed && !c.authFailCounted) {
+                        c.authFailCounted = true;
+                        ++authFailed_;
+                    }
+                    return;
+                }
                 if (++c.authPackets <= 3)
                     printf("  %s GIP AUTHENTICATE from the controller (%u bytes): %s\n", Now().c_str(), len,
                            Hex(d, len > 24 ? 24 : len).c_str());
@@ -2282,10 +2430,23 @@ private:
         const uint8_t caps = kGipExtCapabilities, serial = kGipExtSerialNumber;
         SendGip(wcid, c, kGipExtended, kGipOptInternal, &caps, 1);
         SendGip(wcid, c, kGipExtended, kGipOptInternal, &serial, 1);
+        if (auth_) StartAuth(wcid, c);
         c.test = rumbleTest_;
         c.rumbleStep = rumbleTest_ == RumbleTest::kNone ? -1 : 0;
         c.rumbleAt = GetTickCount64() + 2000;
         if (bridge_) AttachClient(wcid, c);
+    }
+
+    // --auth: xone's gip_auth_start_handshake, after power on and the LED.
+    void StartAuth(uint8_t wcid, Client& c) {
+        auto send = [this, wcid](const std::vector<uint8_t>& p, bool ack) {
+            auto it = clients_.find(wcid);
+            return it != clients_.end() && SendAuthenticate(wcid, it->second, p, ack);
+        };
+        auto log = [wcid](const std::string& s) { printf("  %s AUTH wcid %u: %s\n", Now().c_str(), wcid, s.c_str()); };
+        c.auth = std::make_shared<gipauth::Handshake>(send, log);
+        ++authStarted_;
+        c.auth->Start();
     }
 
     // A reply to an extended command: subcommand, status, data.
@@ -2670,6 +2831,8 @@ private:
     int current_ = 0;
     bool pairing_ = false;
     RumbleTest rumbleTest_ = RumbleTest::kShort;
+    bool auth_ = false;
+    int authStarted_ = 0, authOk_ = 0, authFailed_ = 0, decrypted_ = 0;
     // Stage 4
     bool bridge_ = false, synthLoaded_ = false, autoAssign_ = true, slotsChanged_ = false;
     Synthetic synth_;
