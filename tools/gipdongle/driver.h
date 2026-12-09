@@ -210,18 +210,28 @@ constexpr uint32_t kEvtButton = 0x04, kEvtChannels = 0x0a, kEvtPacketRx = 0x0c, 
 // Sending GIP over the radio (xone_dongle_prep_packet)
 constexpr uint16_t kFcFromDs = 0x0200;
 constexpr size_t kQosHeaderLen = 26;
-constexpr uint8_t kQueueData = 0x00;
+constexpr uint8_t kQueueData = 0x00, kQueueAudio = 0x02;
 
 // GIP (xone's bus/protocol.c)
 constexpr uint32_t kGipMaxPacket = 58;  // longer packets go in acknowledged chunks
 constexpr uint8_t kGipAcknowledge = 0x01, kGipAnnounce = 0x02, kGipStatus = 0x03, kGipIdentify = 0x04,
                   kGipPower = 0x05, kGipAuthenticate = 0x06, kGipVirtualKey = 0x07, kGipRumble = 0x09,
                   kGipLed = 0x0a, kGipExtended = 0x1e, kGipInput = 0x20;
+// Audio (xone's bus/protocol.c, MS-GIPUSB 3.2.5.1): control subcommands and
+// the samples command. Format codes 0x01-0x10 step through 8, 12, 16, 20,
+// 24, 32, 40 and 48 kHz; odd is mono, even stereo; all 16-bit PCM.
+constexpr uint8_t kGipAudioControl = 0x08, kGipAudioSamples = 0x60;
+constexpr uint8_t kGipAudioFormat = 0x02, kGipAudioVolume = 0x03;
+constexpr uint8_t kGipAudioUnmuted = 0x04;
+constexpr uint32_t kGipAudioIntervalMs = 8;
+// The jack's speaker volume in the --jack-test, 0-100. Low on purpose: the
+// first sound is listened to off the ear.
+constexpr uint8_t kJackTestVolume = 30;
 // Extended command subcommands (xone's gip_extended_command). The reply
 // repeats the subcommand, then a status byte (0 = OK), then the data.
 constexpr uint8_t kGipExtCapabilities = 0x00, kGipExtSerialNumber = 0x04;
 constexpr uint8_t kGipOptAcknowledge = 0x10, kGipOptInternal = 0x20, kGipOptChunkStart = 0x40, kGipOptChunk = 0x80;
-constexpr uint8_t kGipPowerOn = 0x00, kGipPowerOff = 0x04;
+constexpr uint8_t kGipPowerOn = 0x00, kGipPowerSleep = 0x01, kGipPowerOff = 0x04;
 constexpr uint8_t kGipLedOn = 0x01;
 
 constexpr int kMaxClients = 16;  // WCIDs 1..16
@@ -761,9 +771,12 @@ const char* GipCommandName(uint8_t cmd) {
     case 0x05: return "POWER";
     case 0x06: return "AUTHENTICATE";
     case 0x07: return "VIRTUAL_KEY";
+    case 0x08: return "AUDIO_CTRL";
+    case 0x09: return "RUMBLE";
     case 0x0a: return "LED";
     case 0x1e: return "EXTENDED";
     case 0x20: return "INPUT";
+    case 0x60: return "AUDIO";
     default: return "?";
     }
 }
@@ -963,6 +976,17 @@ struct SubDevice {
     std::vector<uint8_t> chunk;
     int packets = 0, shown = 0, announces = 0;
     bool identified = false;
+    // --jack-test: starting the jack's audio as xone's driver/headset.c does
+    enum class Audio { kOff, kFormat, kStarting, kStreaming } audio = Audio::kOff;
+    uint8_t formatIn = 0, formatOut = 0;  // capture (mic) and render (headphones)
+    int startTries = 0;
+    ULONGLONG nextStart = 0;
+    bool gotVolume = false;
+    int samplesIn = 0;  // audio packets from the jack (the mic stream)
+    uint8_t audioSeq = 0;
+    LONGLONG streamStart = 0;
+    uint64_t packetsOut = 0, lateSkips = 0;
+    ULONGLONG nextReport = 0;
 };
 
 // A connected controller and its GIP session.
@@ -1123,6 +1147,12 @@ public:
     // Run the security handshake with each controller (xone's auth), so its
     // sub-devices, such as the headset jack, show up. Off by default.
     void SetAuth(bool on) { auth_ = on; }
+    // Also start the headset jack's audio and play a quiet test tone
+    // (StartJackAudio). Needs the handshake, so it turns that on too.
+    void SetJackTest(bool on) {
+        jackTest_ = on;
+        if (on) auth_ = true;
+    }
 
     static void PrintLatency(const char* what, std::vector<double> us) {
         if (us.empty()) {
@@ -1398,6 +1428,9 @@ public:
         return !g_rumble.empty();
     }
 
+    // The jack's audio needs the loop to come round every few milliseconds.
+    bool AudioPending() const { return jackTest_ && AudioActive(); }
+
     // xone_mt76_init_radio
     bool Init() {
         printf("Radio init (xone's sequence):\n");
@@ -1436,6 +1469,7 @@ public:
     void Tick() {
         ULONGLONG now = GetTickCount64();
         for (auto& kv : clients_) RumbleStep(kv.first, kv.second, now);
+        if (jackTest_) JackTick();
         if (!pairing_) return;
         if (now >= pairingEnds_) {
             TogglePairing(false);
@@ -1991,7 +2025,7 @@ private:
     // With kGipOptChunk, `chunkOffset` follows the length in the header
     // (gip_encode_header).
     bool SendGipFrame(uint8_t wcid, Client& c, uint8_t cmd, uint8_t opts, uint8_t seq, const uint8_t* data,
-                      uint32_t len, uint32_t chunkOffset) {
+                      uint32_t len, uint32_t chunkOffset, uint8_t queue = kQueueData) {
         std::vector<uint8_t> g = {cmd, opts, seq};
         auto putVarint = [&g](uint32_t v) {
             do {
@@ -2011,7 +2045,7 @@ private:
         if (len) PutBytes(&g, data, len);
 
         std::vector<uint8_t> p;
-        const uint8_t slot[8] = {0x00, 0x00, kQueueData, uint8_t(wcid - 1), 0x00, 0x00, 0x00, 0x00};
+        const uint8_t slot[8] = {0x00, 0x00, queue, uint8_t(wcid - 1), 0x00, 0x00, 0x00, 0x00};
         PutBytes(&p, slot, sizeof slot);
         PutTxwi(&p, kTxwiFlagsMpduDensity4, kTxwiAckReq, uint8_t(wcid - 1), uint16_t(kQosHeaderLen + g.size()));
         // Once the controller has switched encryption on, the chip encrypts
@@ -2308,7 +2342,8 @@ private:
         if (s.packets == 1)
             printf("  %s SUB-DEVICE %u of wcid %u: first packet (index %u is %s)\n", Now().c_str(), index, wcid, index,
                    index == 1 ? "the 3.5 mm jack" : "unknown");
-        if (++s.shown <= 60)
+        bool show = h.cmd == kGipAudioSamples ? ++s.samplesIn <= 3 : ++s.shown <= 60;
+        if (show)
             printf("  %s SUB %u: GIP 0x%02X %s opts 0x%02X seq %u, %u bytes%s: %s\n", Now().c_str(), index, h.cmd,
                    GipCommandName(h.cmd), h.opts, h.seq, h.length,
                    (h.opts & kGipOptChunk) ? (" @" + std::to_string(h.chunkOffset)).c_str() : "",
@@ -2344,6 +2379,7 @@ private:
 
     void DispatchSub(uint8_t wcid, Client& c, uint8_t index, const GipHeader& h, const uint8_t* d, uint32_t len) {
         SubDevice& s = c.subs[index];
+        if (h.cmd == kGipAudioControl && len >= 1) return HandleJackAudioControl(wcid, c, index, d, len);
         if (!(h.opts & kGipOptInternal)) return;  // logged raw already
         if (h.cmd == kGipAnnounce) {
             if (++s.announces == 1 && len >= 28)
@@ -2361,13 +2397,187 @@ private:
             PrintIdentify(d, len);
             for (uint32_t i = 0; i < len; i += 32)
                 printf("    %04X: %s\n", i, Hex(d + i, len - i > 32 ? 32 : len - i).c_str());
+            IdentifyInfo info = ParseIdentify(d, len);
+            bool headset = false;
+            for (const auto& cls : info.classes) headset = headset || cls == "Windows.Xbox.Input.Headset";
+            if (jackTest_ && headset && !info.formats.empty())
+                StartJackAudio(wcid, c, index, info.formats[0].first, info.formats[0].second);
         }
     }
 
-    // The parts of an identify reply we use: device classes and audio formats.
-    // Offsets count from after a 16-byte header (xone's gip_pkt_identify).
-    static void PrintIdentify(const uint8_t* d, uint32_t len) {
-        if (len < 32) return;
+    // --- The jack's audio (--jack-test), after xone's driver/headset.c ------
+
+    static unsigned FormatRate(uint8_t f) {
+        static const unsigned kRates[] = {8000, 12000, 16000, 20000, 24000, 32000, 40000, 48000};
+        return f >= 1 && f <= 16 ? kRates[(f - 1) / 2] : 0;
+    }
+    static unsigned FormatChannels(uint8_t f) { return 2 - (f & 1); }
+
+    // gip_headset_config: idle the jack, then suggest its preferred format.
+    void StartJackAudio(uint8_t wcid, Client& c, uint8_t index, uint8_t in, uint8_t out) {
+        SubDevice& s = c.subs[index];
+        if (s.audio != SubDevice::Audio::kOff) return;
+        const uint8_t sleep = kGipPowerSleep;
+        const uint8_t format[3] = {kGipAudioFormat, in, out};
+        bool ok = SendGipSub(wcid, c, index, kGipPower, kGipOptInternal, &sleep, 1) &&
+                  SendGipSub(wcid, c, index, kGipAudioControl, kGipOptInternal, format, sizeof format);
+        s.formatIn = in;
+        s.formatOut = out;
+        s.audio = SubDevice::Audio::kFormat;
+        printf("  %s JACK %u: -> idle, then format: mic %02x (%u Hz, %u ch), headphones %02x (%u Hz, %u ch): %s\n",
+               Now().c_str(), index, in, FormatRate(in), FormatChannels(in), out, FormatRate(out),
+               FormatChannels(out), ok ? "sent" : Err().c_str());
+    }
+
+    // gip_handle_pkt_audio_format and gip_handle_pkt_audio_volume.
+    void HandleJackAudioControl(uint8_t wcid, Client& c, uint8_t index, const uint8_t* d, uint32_t len) {
+        SubDevice& s = c.subs[index];
+        if (d[0] == kGipAudioFormat && len >= 3) {
+            if (s.audio != SubDevice::Audio::kFormat) return;
+            if (d[1] != s.formatIn || d[2] != s.formatOut) {  // a counter-offer: take it, as xone does
+                printf("  %s JACK %u: <- format %02x/%02x instead; suggesting that\n", Now().c_str(), index, d[1], d[2]);
+                const uint8_t format[3] = {kGipAudioFormat, d[1], d[2]};
+                s.formatIn = d[1];
+                s.formatOut = d[2];
+                SendGipSub(wcid, c, index, kGipAudioControl, kGipOptInternal, format, sizeof format);
+                return;
+            }
+            printf("  %s JACK %u: <- format accepted; -> start (repeated until the jack answers)\n", Now().c_str(),
+                   index);
+            s.audio = SubDevice::Audio::kStarting;
+            s.startTries = 0;
+            s.nextStart = 0;
+            return;
+        }
+        if (d[0] == kGipAudioVolume && len >= 8) {
+            // xone: mute, out, chat, in, unknown; the spec: flags, speaker,
+            // game/chat, mic, sidetone. Bit 7 of a field: the host may write it.
+            printf("  %s JACK %u: <- volume: flags 0x%02X, speaker %u%s, game/chat %u%s, mic %u%s, sidetone %u%s "
+                   "(raw %s)\n",
+                   Now().c_str(), index, d[1], d[2] & 0x7F, (d[2] & 0x80) ? " (writable)" : "", d[3] & 0x7F,
+                   (d[3] & 0x80) ? " (writable)" : "", d[4] & 0x7F, (d[4] & 0x80) ? " (writable)" : "", d[5] & 0x7F,
+                   (d[5] & 0x80) ? " (writable)" : "", Hex(d, len).c_str());
+            s.gotVolume = true;
+            return;
+        }
+        printf("  %s JACK %u: <- audio control %s\n", Now().c_str(), index, Hex(d, len > 16 ? 16 : len).c_str());
+    }
+
+    // gip_headset_start_audio and gip_headset_register: send start every
+    // 500 ms until the jack reports its volume or sends audio (at most 6
+    // tries), then set the volume and stream.
+    void JackTick() {
+        ULONGLONG now = GetTickCount64();
+        for (auto& kv : clients_) {
+            for (auto& sub : kv.second.subs) {
+                SubDevice& s = sub.second;
+                uint8_t index = sub.first;
+                if (s.audio == SubDevice::Audio::kStarting) {
+                    if (s.gotVolume || s.samplesIn > 0 || s.startTries >= 6) {
+                        const uint8_t volume[8] = {kGipAudioVolume, kGipAudioUnmuted, kJackTestVolume, 50, 100, 0, 0, 0};
+                        bool ok = SendGipSub(kv.first, kv.second, index, kGipAudioControl, kGipOptInternal, volume,
+                                             sizeof volume);
+                        printf("  %s JACK %u: -> volume: speaker %u, game/chat 50, mic 100: %s; streaming from now "
+                               "(%s)\n",
+                               Now().c_str(), index, kJackTestVolume, ok ? "sent" : Err().c_str(),
+                               s.gotVolume ? "the jack sent its volume" : s.samplesIn ? "the jack sent audio"
+                                                                                     : "no answer after 6 starts");
+                        s.audio = SubDevice::Audio::kStreaming;
+                        s.streamStart = QpcNow();
+                        s.nextReport = now + 5000;
+                    } else if (now >= s.nextStart) {
+                        const uint8_t on = kGipPowerOn;
+                        SendGipSub(kv.first, kv.second, index, kGipPower, kGipOptInternal, &on, 1);
+                        ++s.startTries;
+                        s.nextStart = now + 500;
+                    }
+                }
+                if (s.audio == SubDevice::Audio::kStreaming) StreamJack(kv.first, kv.second, index, s, now);
+            }
+        }
+    }
+
+    bool AudioActive() const {
+        for (const auto& kv : clients_)
+            for (const auto& sub : kv.second.subs)
+                if (sub.second.audio == SubDevice::Audio::kStarting || sub.second.audio == SubDevice::Audio::kStreaming)
+                    return true;
+        return false;
+    }
+
+    // One audio packet per 8 ms of sound, on the adapter's audio queue
+    // (gip_send_audio_samples, xone_dongle_prep_packet with queue 2). Paced
+    // by the clock: packets that fall due are sent, and if the loop fell more
+    // than 4 packets behind, the gap is skipped rather than sent in a burst.
+    void StreamJack(uint8_t wcid, Client& c, uint8_t index, SubDevice& s, ULONGLONG now) {
+        const unsigned rate = FormatRate(s.formatOut), channels = FormatChannels(s.formatOut);
+        const unsigned frames = rate * kGipAudioIntervalMs / 1000;
+        uint64_t due = uint64_t(QpcToUs(QpcNow() - s.streamStart) / (kGipAudioIntervalMs * 1000.0)) + 1;
+        if (due > s.packetsOut + 4) {
+            s.lateSkips += due - s.packetsOut - 1;
+            s.packetsOut = due - 1;
+        }
+        std::vector<uint8_t> pcm(size_t(frames) * channels * 2);
+        while (s.packetsOut < due) {
+            JackTestSignal(s.packetsOut * frames, rate, channels, frames, pcm.data());
+            if (!++s.audioSeq) ++s.audioSeq;  // never 0
+            SendGipFrame(wcid, c, kGipAudioSamples, uint8_t(kGipOptInternal | index), s.audioSeq, pcm.data(),
+                         uint32_t(pcm.size()), 0, kQueueAudio);
+            ++s.packetsOut;
+        }
+        if (now >= s.nextReport) {
+            printf("  %s JACK %u: %llu packets sent (%.1f s of sound), %llu skipped as late; %d audio packets from the "
+                   "jack\n",
+                   Now().c_str(), index, static_cast<unsigned long long>(s.packetsOut), s.packetsOut * 0.008,
+                   static_cast<unsigned long long>(s.lateSkips), s.samplesIn);
+            s.nextReport = now + 5000;
+        }
+    }
+
+    // The test signal, by sample position from the start of the stream: a
+    // 10 s cycle of 1 s silence, 3 s of 440 Hz at -30 dBFS, 1 s silence, 3 s
+    // of 440 Hz at -20 dBFS, 2 s silence; three cycles, then silence. Each
+    // tone fades in and out over 20 ms so it starts without a click.
+    static void JackTestSignal(uint64_t first, unsigned rate, unsigned channels, unsigned frames, uint8_t* out) {
+        constexpr double kTwoPi = 6.283185307179586;
+        for (unsigned f = 0; f < frames; ++f) {
+            uint64_t n = first + f;
+            double t = double(n) / rate;
+            double amp = 0;
+            if (t < 30.0) {
+                double c = std::fmod(t, 10.0);
+                double start = 0, len = 3.0;
+                if (c >= 1.0 && c < 4.0) {
+                    amp = 0.0316;  // -30 dBFS
+                    start = 1.0;
+                } else if (c >= 5.0 && c < 8.0) {
+                    amp = 0.1;  // -20 dBFS
+                    start = 5.0;
+                }
+                if (amp > 0) {
+                    double in = c - start, fade = std::min({in, len - in, 0.02}) / 0.02;
+                    amp *= fade;
+                }
+            }
+            int16_t v = int16_t(amp * 32767.0 * std::sin(kTwoPi * 440.0 * double(n % (uint64_t(rate) * 10)) / rate));
+            for (unsigned ch = 0; ch < channels; ++ch) {
+                out[(size_t(f) * channels + ch) * 2] = uint8_t(v);
+                out[(size_t(f) * channels + ch) * 2 + 1] = uint8_t(uint16_t(v) >> 8);
+            }
+        }
+    }
+
+    // The parts of an identify reply we use: device classes and audio formats
+    // (capture, render pairs, preferred first). Offsets count from after a
+    // 16-byte header (xone's gip_pkt_identify).
+    struct IdentifyInfo {
+        std::vector<std::string> classes;
+        std::vector<std::pair<uint8_t, uint8_t>> formats;
+    };
+
+    static IdentifyInfo ParseIdentify(const uint8_t* d, uint32_t len) {
+        IdentifyInfo r;
+        if (len < 32) return r;
         const uint8_t* info = d + 16;
         uint32_t infoLen = len - 16;
         uint16_t off = gip::Rd16(d + 26);  // classes
@@ -2377,17 +2587,28 @@ private:
                 uint16_t sl = gip::Rd16(info + off);
                 off = uint16_t(off + 2);
                 if (!sl || uint32_t(off) + sl > infoLen) break;
-                printf("    class: %.*s\n", int(sl), reinterpret_cast<const char*>(info + off));
+                r.classes.emplace_back(reinterpret_cast<const char*>(info + off), sl);
                 off = uint16_t(off + sl);
             }
         }
-        off = gip::Rd16(d + 20);  // audio formats: count, then (capture, render) pairs
+        off = gip::Rd16(d + 20);  // audio formats: count, then pairs
         if (off && off < infoLen) {
             uint8_t count = info[off++];
+            for (uint8_t i = 0; i < count && off + 2u <= infoLen; ++i, off = uint16_t(off + 2))
+                r.formats.emplace_back(info[off], info[off + 1]);
+        }
+        return r;
+    }
+
+    static void PrintIdentify(const uint8_t* d, uint32_t len) {
+        if (len < 32) return;
+        IdentifyInfo r = ParseIdentify(d, len);
+        for (const auto& cls : r.classes) printf("    class: %s\n", cls.c_str());
+        if (gip::Rd16(d + 20)) {
             std::string pairs;
-            for (uint8_t i = 0; i < count && off + 2u <= infoLen; ++i, off = uint16_t(off + 2)) {
+            for (const auto& f : r.formats) {
                 char b[16];
-                snprintf(b, sizeof b, " %02x/%02x", info[off], info[off + 1]);
+                snprintf(b, sizeof b, " %02x/%02x", f.first, f.second);
                 pairs += b;
             }
             printf("    audio formats (capture/render):%s\n", pairs.empty() ? " none" : pairs.c_str());
@@ -2831,7 +3052,7 @@ private:
     int current_ = 0;
     bool pairing_ = false;
     RumbleTest rumbleTest_ = RumbleTest::kShort;
-    bool auth_ = false;
+    bool auth_ = false, jackTest_ = false;
     int authStarted_ = 0, authOk_ = 0, authFailed_ = 0, decrypted_ = 0;
     // Stage 4
     bool bridge_ = false, synthLoaded_ = false, autoAssign_ = true, slotsChanged_ = false;

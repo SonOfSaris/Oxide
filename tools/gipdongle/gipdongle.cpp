@@ -23,12 +23,17 @@
 //   gipdongle radio [--seconds N] [--trigger-test | --motor-check] [--auth]
 //                                   start firmware and radio, pair, run each
 //                                   controller's GIP session, log input, rumble test
+//   gipdongle radio --jack-test     also start the headset jack's audio and play a quiet tone
 //   gipdongle authtest              check the handshake's crypto (no adapter needed)
 // The security handshake (--auth) is ported from xone's auth/auth.c and
 // auth/crypto.c (Copyright (C) 2023 Severin von Wnuck-Lipinski); see auth.h.
 // See tools/gipdongle/README.md.
 
 #include "driver.h"
+
+#include <timeapi.h>
+
+#pragma comment(lib, "winmm.lib")
 
 namespace {
 
@@ -112,7 +117,7 @@ int CmdDemo(int seconds) {
 
 // Stage 2: firmware, xone's radio init, pairing on for 60 s, then accept
 // controllers and log what they send.
-int CmdRadio(int seconds, RumbleTest test, bool bridge, bool auth) {
+int CmdRadio(int seconds, RumbleTest test, bool bridge, bool auth, bool jackTest) {
     std::vector<uint8_t> fw;
     if (!LoadFirmwareFile(&fw)) return 1;
 
@@ -142,12 +147,18 @@ int CmdRadio(int seconds, RumbleTest test, bool bridge, bool auth) {
     Radio radio(d);
     radio.SetRumbleTest(test);
     radio.SetAuth(auth);
+    radio.SetJackTest(jackTest);
+    if (jackTest) timeBeginPeriod(1);  // audio goes out every 8 ms; the default timer ticks every 15.6 ms
     int rc = 0;
     if ((!bridge || radio.EnableBridge()) && radio.Init() && radio.TogglePairing(true)) {
         printf("Radio up%s. Listening for %d s: turn the controller on; the adapter's pair button\n"
                "starts another 60 s of pairing.\n",
                bridge ? ", bridging controllers to virtual pads" : "", seconds);
-        if (auth) printf("Each controller is authenticated (security handshake) after it identifies.\n");
+        if (auth || jackTest) printf("Each controller is authenticated (security handshake) after it identifies.\n");
+        if (jackTest)
+            printf("Headset jack test: once the jack appears, its audio starts and a quiet 440 Hz tone plays\n"
+                   "(3 s at -30 dB, 3 s at -20 dB, three times; speaker volume %u). Keep the headset off your ears.\n",
+                   unsigned(kJackTestVolume));
         ULONGLONG end = GetTickCount64() + ULONGLONG(seconds) * 1000;
         Message m;
         auto handle = [&radio, &m] {
@@ -156,7 +167,7 @@ int CmdRadio(int seconds, RumbleTest test, bool bridge, bool auth) {
         };
         while (GetTickCount64() < end) {
             // Short waits while game rumble is held back by the 10 ms spacing.
-            if (inbox.Pop(&m, radio.RumblePending() ? 2 : 100)) handle();
+            if (inbox.Pop(&m, radio.AudioPending() ? 1 : radio.RumblePending() ? 2 : 100)) handle();
             radio.PumpRumble();
             radio.Tick();
         }
@@ -178,6 +189,7 @@ int CmdRadio(int seconds, RumbleTest test, bool bridge, bool auth) {
     events.join();
     frames.join();
     g_inbox = nullptr;
+    if (jackTest) timeEndPeriod(1);
     return rc;
 }
 
@@ -206,6 +218,8 @@ void Usage() {
         "                                  back over the radio (needs admin; default 120 s)\n"
         "  --auth (radio, bridge)          authenticate each controller (security handshake, as xone\n"
         "                                  does), then encrypt the link; needed for the headset jack\n"
+        "  --jack-test (radio)             also start the headset jack's audio and play a quiet test tone\n"
+        "                                  (implies --auth; keep the headset off your ears)\n"
         "  gipdongle authtest              check the handshake's crypto (no adapter needed)\n\n"
         "The adapter must be on WinUSB first: 'gipbind winusb' (elevated). 'gipbind microsoft'\n"
         "restores Microsoft's driver.\n");
@@ -226,7 +240,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"demo" || cmd == L"radio" || cmd == L"bridge") {
         int seconds = cmd == L"demo" ? 10 : 120;
         RumbleTest test = cmd == L"bridge" ? RumbleTest::kNone : RumbleTest::kShort;
-        bool auth = false;
+        bool auth = false, jackTest = false;
         for (int i = 2; i < argc; ++i) {
             std::wstring a = argv[i];
             if (a == L"--seconds" && i + 1 < argc) {
@@ -237,13 +251,15 @@ int wmain(int argc, wchar_t** argv) {
                 test = RumbleTest::kCheck;
             } else if (a == L"--auth" && cmd != L"demo") {
                 auth = true;
+            } else if (a == L"--jack-test" && cmd == L"radio") {
+                jackTest = true;
             } else {
                 Usage();
                 return 2;
             }
         }
         if (cmd == L"demo") return CmdDemo(seconds);
-        return CmdRadio(seconds, test, cmd == L"bridge", auth);
+        return CmdRadio(seconds, test, cmd == L"bridge", auth, jackTest);
     }
     Usage();
     return 2;

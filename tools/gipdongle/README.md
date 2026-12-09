@@ -31,6 +31,8 @@ build\gipbind.exe microsoft               rem elevated: back to Microsoft's driv
 
 **`--auth`** (`radio` or `bridge`) authenticates each controller after it identifies, then encrypts the link, as xone does. The controller's headset jack only appears this way. See [Authentication](#authentication---auth). `gipdongle authtest` checks the handshake's crypto without an adapter.
 
+**`radio --jack-test`** also starts the headset jack's audio and plays a quiet test tone ([The headset jack's audio](#the-headset-jacks-audio---jack-test)). It implies `--auth`. Keep the headset off your ears until you know the level.
+
 Two options replace the short rumble test:
 - **`radio --trigger-test`:** the triggers only, at full strength: right trigger, left trigger, right trigger, 1.5 s each.
 - **`radio --motor-check`:** finds dead rumble motors (see [Checking the rumble motors](#checking-the-rumble-motors)).
@@ -130,6 +132,45 @@ The host always starts with v1; a v2 controller answers with v2 command codes, a
   - Audio formats, capture/render: `09/10` (24 kHz mono mic, 48 kHz stereo headphones) and `09/09` (24 kHz mono both ways).
 - **Unknown:** the controller also sent client command `0x0E` nine times, with 16 bytes that vary. It may be radio statistics; xone ignores it.
 - **One run before this failed to connect** for an unrelated reason. The chip delivered two 33,784-byte buffers that parse as nothing, and no association request came through. `gipdongle reset` and a fresh run fixed it.
+
+## The headset jack's audio (`--jack-test`)
+
+After xone's `driver/headset.c`. Once the jack's identify reply names the class `Windows.Xbox.Input.Headset`:
+1. **Idle and format:** gipdongle sends the jack power `0x01` (idle), then Audio Control Format with the first pair it listed.
+2. **Format reply:** the jack echoes the pair, or offers another, which gipdongle accepts.
+3. **Start:** gipdongle sends power `0x00` (start) every 500 ms, at most 6 times, until the jack reports its volume or sends audio.
+4. **Volume:** it sets speaker 30 (`kJackTestVolume`, low on purpose), game/chat 50, mic 100, sidetone 0.
+5. **Stream:** from then on, one GIP `0x60` packet every 8 ms on the adapter's audio queue (2), with 8 ms of sound. Each packet has its own sequence number, separate from the session's.
+
+**The test signal** is 440 Hz in a 10 s cycle, three times, then silence:
+- 1 s silence
+- 3 s at -30 dBFS
+- 1 s silence
+- 3 s at -20 dBFS
+- 2 s silence
+
+Each tone fades in and out over 20 ms.
+
+**Timing:** the main loop wakes every millisecond while audio runs (`timeBeginPeriod(1)`). Packets are paced by the performance counter. If the loop falls more than 4 packets behind, the gap is skipped rather than sent in a burst.
+
+**Results (Windows 10 19045, 2026-12-08), 1697 controller, wired headphones without a mic:**
+- **It plays.** The beeps were heard through an earcup held near the ear.
+- **The start-up took about 30 ms**, from format to streaming:
+  - the jack accepted `09/10` (24 kHz mono mic, 48 kHz stereo headphones) at once
+  - its volume message came straight after the first start
+- **The jack's own volume settings,** all four fields writable (bit 7 set):
+
+  | Field | The jack's value | After ours |
+  |---|---|---|
+  | Flags | `0x84` | `0x84` |
+  | Speaker | 90 | 30 |
+  | Game/chat | 90 | 50 |
+  | Mic | 100 | 100 |
+  | Sidetone | 62 | 0 |
+
+  `0x04` is the spec's headset-detected flag.
+- **The mic stream:** the jack streams its mic back at the same 125 packets a second, even with no mic attached. Each packet starts with a flow rate of `0x0600` (1,536, the bytes per packet it asks for).
+- **Steady:** 16,875 packets over 135 s, exactly one every 8 ms, with none skipped as late. 17,298 encrypted frames came back from the controller, all decrypted.
 
 ## The bridge (Stage 4)
 

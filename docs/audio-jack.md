@@ -2,7 +2,7 @@
 
 What a host can do with the headset jack on our Xbox One controllers, and what stands between us and it. Both controllers have one: the 1697 (045E:02DD) and the One S (045E:02EA).
 
-Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL. Tested on 2026-12-08: Windows' virtual headset ([test 1](#test-1-windows-virtual-headset-2026-12-08)), the jack over our driver ([test 2](#test-2-the-jack-over-our-driver-2026-12-08)), and the jack after our own security handshake ([test 3](#test-3-after-the-handshake-2026-12-08)). **No sound has reached the jack yet.**
+Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL. Tested on 2026-12-08: Windows' virtual headset ([test 1](#test-1-windows-virtual-headset-2026-12-08)), the jack over our driver ([test 2](#test-2-the-jack-over-our-driver-2026-12-08)), the jack after our own security handshake ([test 3](#test-3-after-the-handshake-2026-12-08)), and **the first sound through the jack** ([test 4](#test-4-first-sound-2026-12-08)).
 
 ## Short answer
 
@@ -12,7 +12,7 @@ Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL.
   - The host can set speaker volume, mic volume, game/chat balance, sidetone and mute, but only those the jack marks as writable.
   - The chip itself is out of reach: the spec leaves the link between the controller and its sub-devices undefined.
 - **Windows' own driver already does the basics.** When Microsoft's driver owns the adapter, a headset in the jack becomes a Windows sound device; the spec notes that Windows exposes its mic level in the legacy Sound control panel. xone does the same on Linux.
-- **While our driver owns the adapter, the jack is dead.** gipdongle never sets up audio.
+- **Our driver now drives the jack.** `gipdongle radio --jack-test` authenticates the controller, starts the jack and plays a test tone, which was heard on 2026-12-08. The bridge and gipui do not use it yet.
 - **Authentication was the blocker, and it is solved.** The spec says sub-devices like the jack appear only after the controller finishes the security handshake, which Stage 3 skipped; in test 2 the jack sent nothing without it. gipdongle now runs the handshake (`--auth`), and in test 3 the jack appeared and described itself.
 - **Windows' virtual headset gives us no sound device.** The virtual-controller DLL's `AddAudioHeadset` works, and Windows streams audio to the headset at once. On Windows 10 19045, though, no sound device appears for it, so games have nothing to play to. Getting sound out of Windows needs another route, such as loopback capture.
 
@@ -49,6 +49,7 @@ Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL.
 - **Mic volume:** 0–100, default 100.
 - **Sidetone** (hearing your own mic): 0–100, default 0.
 - **Who may change them:** bit 7 of each byte says whether the host may write it. The jack decides which fields are writable, so we only learn what ours allow from their first volume message.
+- **On the 1697's jack, all four are writable** ([test 4](#test-4-first-sound-2026-12-08)). It started at speaker 90, game/chat 90, mic 100 and sidetone 62, not the spec's defaults, and took our values at once.
 
 **xone agrees byte for byte, under other names:**
 - Its `gip_pkt_audio_volume` reads `mute, out, chat, in, unknown1`. `unknown1` is sidetone, and its "unmuted" value `0x04` is the headset-detected flag.
@@ -71,7 +72,7 @@ Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL.
    - Our controllers send input without it (Stage 3), but the jack stays silent until it is done ([test 2](#test-2-the-jack-over-our-driver-2026-12-08)).
    - gipdongle now runs xone's handshake through Windows CNG (`--auth`), loads the session key into the adapter chip, and encrypts the link ([gipdongle README](../tools/gipdongle/README.md#authentication---auth)).
 2. ~~**Our driver mixes the jack's packets with the controller's.**~~ Fixed on 2026-12-08: each expansion index now has its own session state in [driver.h](../tools/gipdongle/driver.h) (`SubDevice`).
-3. **A steady 8 ms clock in user mode.** Audio has to flow without gaps. A high-resolution waitable timer plus the flow-rate feedback should manage it, but this is untested.
+3. ~~**A steady 8 ms clock in user mode.**~~ It held in test 4: with a 1 ms timer and pacing by the performance counter, every packet went out on time for 135 s. The flow-rate feedback is not used yet.
 4. **No Windows sound device per controller** yet; see the next section.
 
 ## Getting sound in and out of Windows
@@ -131,7 +132,8 @@ Once sound reaches the jack:
 1. ~~**Windows side, no controller needed.**~~ Done; see [Test 1](#test-1-windows-virtual-headset-2026-12-08). Windows streams to a virtual headset but makes no sound device for it.
 2. ~~**Controller side.**~~ Done; see [Test 2](#test-2-the-jack-over-our-driver-2026-12-08). Without the handshake the jack sends nothing.
 3. ~~**Port xone's authentication** and repeat test 2.~~ Done; see [Test 3](#test-3-after-the-handshake-2026-12-08). The jack says hello and lists its formats.
-4. **First sound, off the ear.** Agree a format, start the jack, read its volume message to learn which controls are writable, set the speaker volume low, then stream a quiet tone. Keep the headset off the ear until the level is known.
+4. ~~**First sound, off the ear.**~~ Done; see [Test 4](#test-4-first-sound-2026-12-08). The tone was heard.
+5. **Real sound:** feed the stream from Windows by loopback capture of an output device, in the bridge, with volume and sidetone in gipui.
 
 ### Test 2: the jack over our driver (2026-12-08)
 
@@ -155,6 +157,21 @@ gipdongle now gives each expansion index its own session, logs every packet from
   - `09/10`: 24 kHz mono mic, **48 kHz stereo headphones**
   - `09/09`: 24 kHz mono both ways, the chat format
 - **Then it waited.** It sent nothing more: as the spec says, the host has to pick a format and start it.
+
+### Test 4: first sound (2026-12-08)
+
+`gipdongle radio --jack-test`, with the 1697 controller and wired headphones without a mic, an earcup held near the ear ([gipdongle README](../tools/gipdongle/README.md#the-headset-jacks-audio---jack-test)).
+
+- **The jack appeared 1 s after encryption started**, this time with the headset plugged in from the start.
+- **Set-up took about 30 ms:**
+  1. gipdongle sent idle, then the format `09/10`.
+  2. The jack echoed the format.
+  3. gipdongle sent start, and the jack reported its volume straight away.
+  4. gipdongle set its volume and started streaming.
+- **Volume:** flags `0x84` (headset detected), speaker 90, game/chat 90, mic 100 and sidetone 62, all writable. gipdongle set speaker 30, game/chat 50 and sidetone 0, and the jack confirmed them.
+- **Headphones:** 48 kHz stereo, 1,536 bytes every 8 ms on the adapter's audio queue. The test tone (440 Hz, 3 s at -30 dBFS, then 3 s at -20 dBFS) **was heard** through the earcup.
+- **The mic stream** came back at the same rate even with no mic attached. Each packet started with the flow rate `0x0600`, which is 1,536 bytes per packet, exactly what we sent.
+- **Timing:** 16,875 packets over 135 s, none late.
 
 ## Sources
 
