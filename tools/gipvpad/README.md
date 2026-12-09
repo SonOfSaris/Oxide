@@ -11,6 +11,7 @@ gipvpad creates one virtual controller, connects it, and drives it with a fixed 
 ```bat
 tools\build.bat
 build\gipvpad.exe [--seconds N] [--cycles N] [--callbacks] [--forward-rumble <slot>]
+build\gipvpad.exe --audio [--audio-dump <file>] [--seconds N] [--callbacks]
 ```
 
 - **`--callbacks`** registers a probe for both report-callback kinds. It logs every argument, and the bytes behind any argument that points at readable memory.
@@ -18,6 +19,12 @@ build\gipvpad.exe [--seconds N] [--cycles N] [--callbacks] [--forward-rumble <sl
   - It converts each motor's 0–100 value back to XInput's 0–65535 scale.
   - Trigger motors are logged but not forwarded, because XInput has none.
   - When it finishes, it sends "stop" to the real controller.
+- **`--audio`** adds a virtual headset to the pad instead of driving the pattern.
+  1. It reports every sound device that appears.
+  2. It plays a tone to a new playback device and sends 4 s of tone through `SendAudio`, recording a new recording device meanwhile.
+  3. It holds the headset for `--seconds`, then removes it.
+  - Throughout, it prints what the headset callback receives.
+  - **`--audio-dump <file>`** also saves every buffer the headset receives, each as a 32-bit length and then the bytes.
 
 **Admin is required.** Unelevated, `CreateController` fails with `0x80070005` (access denied). For the real tool, the SYSTEM helper service is the natural host for these controllers.
 
@@ -41,7 +48,9 @@ The DLL is undocumented. The signatures below come from [GipSyntheticEx](https:/
 | `SendReport(void* pad, ULONG type, void* buf, ULONG size)` | Type 0 is the 14-byte GIP gamepad report (buttons, LT, RT 0–1023, LX, LY, RX, RY). Type 1 needs at least 4 bytes (purpose unknown). Size limit 0x800. Fails with `ERROR_NOT_CONNECTED` before `Connect`. |
 | `Disconnect(void* pad)`, `RemoveController(void* pad)` | Tear down |
 | `RegisterReportCallback(pad, kind, callback, context)` | `kind` is 0 or −1, and can be registered before `Connect`. The callback is `callback(pad, kind, const BYTE* buf, ULONG size)`; the context does not appear among those four arguments. |
-| `AddAudioHeadset`, `RemoveAudioHeadset`, `SendAudio` | Not used yet. What the disassembly shows: [audio-jack.md](../../docs/audio-jack.md#getting-sound-in-and-out-of-windows) |
+| `AddAudioHeadset(pad, callback, context)` | Adds a headset; call it after `Connect`. The callback is `callback(pad, 1, const BYTE* buf, ULONG size)`, the report callbacks' shape with kind 1. |
+| `SendAudio(pad, buf, size)` | Size limit 0x800. Accepted 1,536-byte packets; where they go is unknown. |
+| `RemoveAudioHeadset(pad)` | Removes the headset. More on all three: [audio-jack.md](../../docs/audio-jack.md#getting-sound-in-and-out-of-windows) |
 | `SetTargetProcess`, `UnregisterReportCallback` | Not used yet |
 
 **Two rules the DLL imposes:**
@@ -92,7 +101,20 @@ This matches xone's GIP rumble payload with its leading byte dropped. The real c
 
 **Other callbacks.**
 - Kind 0 also fired three times around connect, all motors at zero.
-- Kind −1 fired with 8 bytes at connect (`00…`) and at disconnect (`00 00 00 00 01 00 00 00`). It looks like a state notification; its meaning is unknown.
+- Kind −1 fired with 8 bytes at connect (`00…`) and at disconnect (`00 00 00 00 01 00 00 00`). It looks like a state notification. The headset test suggests two 32-bit values, sub-device then event (0 arrived, 1 gone).
+
+## Headset results (Windows 10 19045, 2026-12-08)
+
+`--audio --callbacks`, run with `--seconds 10` and again with `--seconds 60`; both runs agreed:
+- **`AddAudioHeadset` and `RemoveAudioHeadset` succeed.**
+- **Windows streams to the headset straight away:** from about 55 ms after it is added, the callback gets a 1,538-byte buffer every 8 ms. Each holds a 2-byte length (1,536), then 8 ms of 48 kHz stereo 16-bit PCM. Every sample was zero.
+- **`SendAudio` accepted** 376 packets of 1,536 bytes, with no failures.
+- **No sound device appeared,** playback or recording, and no device node besides the virtual controller. So the tone and recording steps never ran, and that code is untried.
+- **Kind −1 notices:**
+  - `(1, 0)` when the headset was added, `(1, 1)` when it was removed
+  - `(0, 2)` twice in between, meaning unknown
+
+What this means for the controller's jack: [audio-jack.md](../../docs/audio-jack.md#test-1-windows-virtual-headset-2026-12-08).
 
 ## Still open
 

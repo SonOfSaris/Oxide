@@ -2,7 +2,7 @@
 
 What a host can do with the headset jack on our Xbox One controllers, and what stands between us and it. Both controllers have one: the 1697 (045E:02DD) and the One S (045E:02EA).
 
-Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL. **Nothing here has been tried on the hardware yet.**
+Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL. Windows' virtual headset was tested on 2026-12-08 ([results](#test-1-windows-virtual-headset-2026-12-08)). **Nothing has been tried on a controller's jack yet.**
 
 ## Short answer
 
@@ -14,7 +14,7 @@ Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL.
 - **Windows' own driver already does the basics.** When Microsoft's driver owns the adapter, a headset in the jack becomes a Windows sound device; the spec notes that Windows exposes its mic level in the legacy Sound control panel. xone does the same on Linux.
 - **While our driver owns the adapter, the jack is dead.** gipdongle never sets up audio, and it would mix the jack's packets up with the controller's.
 - **The likely blocker is authentication.** The spec says sub-devices like the jack appear only after the controller finishes the security handshake, which Stage 3 skipped.
-- **Windows' virtual-controller DLL has a headset API** (`AddAudioHeadset`, `SendAudio`). If it does what its shape suggests, each virtual pad gets its own Windows headset device without a driver of ours, and we carry the sound across.
+- **Windows' virtual headset gives us no sound device.** The virtual-controller DLL's `AddAudioHeadset` works, and Windows streams audio to the headset at once. On Windows 10 19045, though, no sound device appears for it, so games have nothing to play to. Getting sound out of Windows needs another route, such as loopback capture.
 
 ## How the jack shows up in GIP
 
@@ -76,7 +76,7 @@ Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL.
    - A hello from the jack would overwrite the controller's VID, PID and versions, and the jack's metadata would be read as the controller's.
    - Each index needs its own session state.
 3. **A steady 8 ms clock in user mode.** Audio has to flow without gaps. A high-resolution waitable timer plus the flow-rate feedback should manage it, but this is untested.
-4. **Nothing yet on the Windows side**; see the next section.
+4. **No Windows sound device per controller** yet; see the next section.
 
 ## Getting sound in and out of Windows
 
@@ -84,40 +84,55 @@ Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL.
 
 | Export | What the code does |
 |---|---|
-| `SyntheticController_AddAudioHeadset(pad, callback, context)` | Sets up a headset on the virtual pad. It stores `callback` and `context` in the second of the pad's three callback slots, with a 2,050-byte buffer. The other slots hold 12 bytes (rumble reports are 12 bytes) and 8 bytes (the state notices gipvpad logged are 8 bytes). This slot is very likely where Windows hands over what it plays to the headset. |
-| `SyntheticController_SendAudio(pad, buffer, size)` | Passes the buffer down with index 1. `SendReport` passes index 0 for report type 0 and index 2 for type 1. That matches the spec's numbering (controller 0, jack 1, other 2), so `SendAudio` most likely speaks as the jack: mic audio into Windows. |
+| `SyntheticController_AddAudioHeadset(pad, callback, context)` | Sets up a headset on the virtual pad, as sub-device 1 with the class `Windows.Xbox.Input.Headset`. It stores `callback` and `context` in the second of the pad's three callback slots, with a 2,050-byte buffer. The other slots hold 12 bytes (rumble reports are 12 bytes) and 8 bytes (the state notices gipvpad logged are 8 bytes). |
+| `SyntheticController_SendAudio(pad, buffer, size)` | Passes the buffer down with index 1, at most 2,048 bytes. `SendReport` passes index 0 for report type 0 and index 2 for type 1. That matches the spec's numbering (controller 0, jack 1, other 2), so `SendAudio` most likely speaks as the jack: mic audio into Windows. |
 | `SyntheticController_RemoveAudioHeadset(pad)` | Removes it. |
 
-**If it works:**
-- Each virtual pad gets its own headset sound device.
-- Games and Windows' Sound settings can play to that device, and we pass the PCM across to the real controller.
-- No driver of ours is needed.
+### Test 1: Windows' virtual headset (2026-12-08)
 
-**Unknown until tried:**
-- Whether Windows creates the sound device for a virtual pad.
-- The callback's exact arguments.
-- The audio format.
-- Whether we have to answer the format and volume handshake ourselves through `SendAudio`.
+`gipvpad --audio` created a virtual pad, connected it, added a headset and watched for 60 s.
 
-**Fallbacks without the DLL:**
-- Capture what Windows plays on an output device with WASAPI loopback (no admin needed) and send it to a controller.
-- Play gipui's own sounds.
+**What works:**
+- **`AddAudioHeadset` succeeds** after `Connect`, and so does `RemoveAudioHeadset`.
+- **Windows streams to the headset at once.** About 55 ms after the headset is added, the callback starts receiving a buffer every 8 ms (125 a second), and keeps going until it is removed.
+- **The callback** is `callback(pad, 1, buffer, size)`, the report callbacks' shape with kind 1.
+- **Each buffer is 1,538 bytes:** a 2-byte little-endian length (always 1,536), then 8 ms of 48 kHz stereo 16-bit PCM. That is the same packet xone sends the real jack.
+- **All of it was silence:** in 3,131 buffers every sample was zero. This is the spec's continuous stream, silence included, which `xboxgip.sys` sends on its own; Windows' kernel driver has GIP audio code (`GipConn_AudioInit`, `OutOfAudioSlots`).
+- **`SendAudio` accepted** 376 packets of 1,536 bytes (8 ms of a tone) without an error. Where they went could not be checked.
+- **State notices** (the 8-byte kind −1 callback) read as two 32-bit values, sub-device then event:
+  - `(0, 0)` when the pad connects, `(1, 0)` when the headset is added
+  - `(1, 1)` when the headset is removed, `(0, 1)` when the pad disconnects
+  - `(0, 2)` twice in between, meaning unknown
+
+**What doesn't:**
+- **No sound device appears.** Over 60 s, Windows added no playback or recording device, and no device node besides the virtual controller itself. The default playback device did not change.
+- **This Windows has no driver to make one.** The Xbox drivers in the driver store (`xboxgip`, `dc1-controller`, `xboxgipsynthetic`, and `mt7612us` for the adapter) contain no audio component. This PC has never shown a controller headset as a sound device either.
+
+**What it means:**
+- **The headset API won't give each player a Windows sound device**, at least on Windows 10 19045. Windows 11 may differ; gipvpad `--audio` is ready to check it.
+- **It does confirm the format** our driver should send the real jack: 1,536 bytes of 48 kHz stereo every 8 ms.
+- Since there is no device, the tone and recording parts of the test had nothing to run on.
+
+**Routes for getting sound out of Windows:**
+- **Loopback capture** (WASAPI, no admin): record what Windows plays on an existing output device and send it to a controller.
+  - This PC already has spare virtual outputs: the Voicemeeter VAIO inputs and Steam Streaming Speakers.
+  - A game set to output on one of them could feed one player's headphones.
+- **gipui's own sounds,** generated in the app.
+- **Our own virtual sound device** would need a signed kernel driver, which is out of scope.
 
 ## What we could build
 
 Once sound reaches the jack:
 - **Headphones per player with the bridge on,** as with Microsoft's driver.
-- **Different sound per controller:** each player's own device, or music to one and the game to another.
+- **Different sound per controller,** picked in gipui from Windows' output devices by loopback, or music to one and the game to another.
 - **gipui sliders** for whatever the jack marks writable: sidetone, mic level, game/chat balance, mute.
 - **A headset indicator** on each controller cell, from the detected flag.
 - **Cues in one player's ears** from gipui, for example "you're player 2" or "battery low".
-- **Each controller's mic as its own Windows microphone,** through `SendAudio`.
+- **The mic,** received by our driver. Getting it into Windows as a microphone has the same problem as playback, since `SendAudio` creates no recording device.
 
 ## Next tests, cheapest first
 
-1. **Windows side, no controller needed.**
-   - Add `--audio` to gipvpad: create a pad, call `AddAudioHeadset` with a logging callback, and see whether a sound device appears.
-   - Play a tone to it and log what arrives. One UAC prompt.
+1. ~~**Windows side, no controller needed.**~~ Done; see [Test 1](#test-1-windows-virtual-headset-2026-12-08). Windows streams to a virtual headset but makes no sound device for it.
 2. **Controller side.** Run the bridge with a log of every packet by expansion index, and plug headphones into a controller. If the jack says hello, no handshake is needed, and its first messages tell us its formats and which controls are writable.
 3. **If test 2 shows nothing,** port xone's authentication and repeat test 2.
 
@@ -133,3 +148,4 @@ Once sound reaches the jack:
   - product note 8
 - [xone](https://github.com/dlundqvist/xone): `bus/protocol.c`, `bus/protocol.h`, `driver/headset.c`, `transport/dongle.c`.
 - `xboxgipsynthetic.dll` from Windows 10 19045, disassembled with `dumpbin /disasm`.
+- `gipvpad --audio` runs on Windows 10 19045, 2026-12-08 ([gipvpad README](../tools/gipvpad/README.md)).
