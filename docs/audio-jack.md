@@ -2,7 +2,7 @@
 
 What a host can do with the headset jack on our Xbox One controllers, and what stands between us and it. Both controllers have one: the 1697 (045E:02DD) and the One S (045E:02EA).
 
-Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL. Windows' virtual headset was tested on 2026-12-08 ([results](#test-1-windows-virtual-headset-2026-12-08)). **Nothing has been tried on a controller's jack yet.**
+Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL. Tested on 2026-12-08: Windows' virtual headset ([test 1](#test-1-windows-virtual-headset-2026-12-08)) and the jack over our driver ([test 2](#test-2-the-jack-over-our-driver-2026-12-08)). **No sound has reached the jack yet.**
 
 ## Short answer
 
@@ -12,8 +12,8 @@ Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL.
   - The host can set speaker volume, mic volume, game/chat balance, sidetone and mute, but only those the jack marks as writable.
   - The chip itself is out of reach: the spec leaves the link between the controller and its sub-devices undefined.
 - **Windows' own driver already does the basics.** When Microsoft's driver owns the adapter, a headset in the jack becomes a Windows sound device; the spec notes that Windows exposes its mic level in the legacy Sound control panel. xone does the same on Linux.
-- **While our driver owns the adapter, the jack is dead.** gipdongle never sets up audio, and it would mix the jack's packets up with the controller's.
-- **The likely blocker is authentication.** The spec says sub-devices like the jack appear only after the controller finishes the security handshake, which Stage 3 skipped.
+- **While our driver owns the adapter, the jack is dead.** gipdongle never sets up audio.
+- **The blocker is authentication.** The spec says sub-devices like the jack appear only after the controller finishes the security handshake, which Stage 3 skipped. In test 2 the jack sent nothing at all without it.
 - **Windows' virtual headset gives us no sound device.** The virtual-controller DLL's `AddAudioHeadset` works, and Windows streams audio to the headset at once. On Windows 10 19045, though, no sound device appears for it, so games have nothing to play to. Getting sound out of Windows needs another route, such as loopback capture.
 
 ## How the jack shows up in GIP
@@ -68,13 +68,10 @@ Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL.
 
 1. **Authentication.**
    - MS-GIPUSB 2.2.1.4: sub-devices are enumerated "after the primary device has completed the Security Handshake successfully."
-   - Our controllers send input without it (Stage 3), but the jack may never say hello until it is done.
+   - Our controllers send input without it (Stage 3), but the jack stays silent until it is done ([test 2](#test-2-the-jack-over-our-driver-2026-12-08)).
    - xone runs the handshake (RSA and ECDH), loads the session key into the adapter chip, and from then on the link is encrypted.
-   - Porting that with Windows' CNG was the plan's Stage 3 fallback. It would be the largest piece of the audio work.
-2. **Our driver mixes the jack's packets with the controller's.**
-   - `HandleGip` in [driver.h](../tools/gipdongle/driver.h) copies each packet's index into the controller's single `Client::gipId`.
-   - A hello from the jack would overwrite the controller's VID, PID and versions, and the jack's metadata would be read as the controller's.
-   - Each index needs its own session state.
+   - Porting that with Windows' CNG was the plan's Stage 3 fallback. It is the largest piece of the audio work.
+2. ~~**Our driver mixes the jack's packets with the controller's.**~~ Fixed on 2026-12-08: each expansion index now has its own session state in [driver.h](../tools/gipdongle/driver.h) (`SubDevice`).
 3. **A steady 8 ms clock in user mode.** Audio has to flow without gaps. A high-resolution waitable timer plus the flow-rate feedback should manage it, but this is untested.
 4. **No Windows sound device per controller** yet; see the next section.
 
@@ -133,8 +130,18 @@ Once sound reaches the jack:
 ## Next tests, cheapest first
 
 1. ~~**Windows side, no controller needed.**~~ Done; see [Test 1](#test-1-windows-virtual-headset-2026-12-08). Windows streams to a virtual headset but makes no sound device for it.
-2. **Controller side.** Run the bridge with a log of every packet by expansion index, and plug headphones into a controller. If the jack says hello, no handshake is needed, and its first messages tell us its formats and which controls are writable.
-3. **If test 2 shows nothing,** port xone's authentication and repeat test 2.
+2. ~~**Controller side.**~~ Done; see [Test 2](#test-2-the-jack-over-our-driver-2026-12-08). Without the handshake the jack sends nothing.
+3. **Port xone's authentication** and repeat test 2. Once the jack says hello, its identify reply gives its formats, and its first volume message says which controls are writable.
+4. **First sound, off the ear.** Set the speaker volume low before streaming, start with a quiet tone, and keep the headset off the ear until the level is known.
+
+### Test 2: the jack over our driver (2026-12-08)
+
+gipdongle now gives each expansion index its own session, logs every packet from a sub-device, and asks an announcing one to identify ([gipdongle README](../tools/gipdongle/README.md#sub-devices-the-headset-jack)).
+
+- **Setup:** `gipdongle radio --seconds 150` with the 1697 controller (045E:02DD, firmware 2.3.2385.0). A headset with no mic was plugged in, unplugged and plugged in again while the controller was connected.
+- **The controller's session was normal:** announce, identify, input, rumble test and power off. Its identify lists the class `Windows.Xbox.Input.Gamepad` and no audio formats.
+- **Nothing came from the jack.** In 2 minutes not one packet arrived with a nonzero expansion index: no hello, no metadata, no volume message.
+- **So the handshake comes first.** The jack is hidden until the controller is authenticated, as the spec says. There is no way around it through the format or volume messages, since the host has no sub-device to send them to.
 
 ## Sources
 

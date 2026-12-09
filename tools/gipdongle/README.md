@@ -77,12 +77,20 @@ GIP packets travel inside 802.11 QoS data frames. Toward a controller, gipdongle
 1. **Announce:** the controller announces itself, and gipdongle asks it to identify.
 2. **Identify:** the reply is long, so it arrives in chunks. gipdongle acknowledges them as xone does, reassembles them and prints the device classes.
 3. **Start:** gipdongle then sends what xone's gamepad driver sends: power on, guide LED on, and a rumble stop (which some controllers need before they send input).
-4. **No authentication:** xone also starts its authentication handshake at this point. gipdongle skips it, and both controllers tested sent input without it.
+4. **No authentication:** xone also starts its authentication handshake at this point. gipdongle skips it, and both controllers tested sent input without it. The controller's headset jack does need it: see [Sub-devices](#sub-devices-the-headset-jack).
 5. **While connected:**
    - It acknowledges any packet that asks for it.
    - It prints input whenever a button changes, a trigger moves by 100 or more (of 1023), or a stick by 6000 or more.
    - It prints Xbox button presses, battery status, and any other packet types.
 6. **Rumble test:** 2 s after the start, it runs the left motor, the right motor, the left trigger and the right trigger, 0.6 s each at 40%.
+
+### Sub-devices (the headset jack)
+
+The low bits of a GIP header's options byte are the expansion index: 0 is the controller, and others are devices behind it. Index 1 is the 3.5 mm headset jack ([audio-jack.md](../../docs/audio-jack.md)).
+
+- **Kept apart from the controller.** A packet with a nonzero index gets its own session state: sequence numbers, chunk reassembly and acknowledgements. Before this, such a packet would have changed the index gipdongle sends to the controller with.
+- **Listen only, for now.** gipdongle logs a sub-device's packets raw, as `SUB n` lines. It asks an announcing sub-device to identify, and prints the device classes and audio formats it reports. The summary counts packets per sub-device.
+- **Result (2026-12-08):** the jack sent nothing. A 1697 controller was on the radio for 2 minutes while a headset was plugged in, unplugged and plugged in again, and no packet came from any sub-device. That matches the spec: sub-devices appear only after the security handshake.
 
 ## The bridge (Stage 4)
 

@@ -946,10 +946,23 @@ struct Window {
     bool pinned[2] = {};  // the trigger touched 0 or 1023, where it cannot wobble
 };
 
+// A sub-device behind a controller: GIP packets whose header carries a
+// nonzero expansion index. Index 1 is the 3.5 mm jack (MS-GIPUSB 2.2.1.4).
+// Each one is its own GIP session, with its own sequence numbers and chunks.
+struct SubDevice {
+    uint8_t nextSeq = 1;
+    bool chunkActive = false;
+    uint8_t chunkCmd = 0, chunkOpts = 0;
+    std::vector<uint8_t> chunk;
+    int packets = 0, shown = 0, announces = 0;
+    bool identified = false;
+};
+
 // A connected controller and its GIP session.
 struct Client {
     Mac addr = {};
-    uint8_t gipId = 0;    // client ID in the GIP header's option bits
+    uint8_t gipId = 0;    // the controller's expansion index in the GIP header: always 0
+    std::map<uint8_t, SubDevice> subs;  // by expansion index
     uint8_t nextSeq = 1;  // our sequence numbers, never 0
     bool identified = false;
     // a chunked packet being received
@@ -1491,6 +1504,9 @@ public:
                associations_, reassociations_);
         for (const auto& kv : gipCounts_)
             printf("  GIP %-12s (0x%02X) from controllers: %d\n", GipCommandName(kv.first), kv.first, kv.second);
+        for (const auto& kv : subCounts_)
+            printf("  GIP %-12s (0x%02X) from sub-device %u: %d\n", GipCommandName(kv.first.second), kv.first.second,
+                   kv.first.first, kv.second);
         printf("  GIP packets sent to controllers: %d\n", gipSent_);
         if (bridge_) {
             printf("  virtual pads created: %d; game rumble commands forwarded: %d\n", padsCreated_, rumblesForwarded_);
@@ -1921,11 +1937,24 @@ private:
     // the AP, 2 bytes of padding, then the GIP header and payload.
     bool SendGip(uint8_t wcid, Client& c, uint8_t cmd, uint8_t opts, const uint8_t* data, uint32_t len,
                  uint8_t seq = 0) {
+        return SendGipAs(wcid, c, c.gipId, c.nextSeq, cmd, opts, data, len, seq);
+    }
+
+    // The same, to one of the controller's sub-devices.
+    bool SendGipSub(uint8_t wcid, Client& c, uint8_t index, uint8_t cmd, uint8_t opts, const uint8_t* data,
+                    uint32_t len, uint8_t seq = 0) {
+        return SendGipAs(wcid, c, index, c.subs[index].nextSeq, cmd, opts, data, len, seq);
+    }
+
+    // `index` is the expansion index in the header; `nextSeq` is that
+    // session's counter, used when `seq` is 0.
+    bool SendGipAs(uint8_t wcid, Client& c, uint8_t index, uint8_t& nextSeq, uint8_t cmd, uint8_t opts,
+                   const uint8_t* data, uint32_t len, uint8_t seq) {
         if (!seq) {
-            seq = c.nextSeq++;
-            if (!c.nextSeq) c.nextSeq = 1;  // sequence numbers are never 0
+            seq = nextSeq++;
+            if (!nextSeq) nextSeq = 1;  // sequence numbers are never 0
         }
-        std::vector<uint8_t> g = {cmd, uint8_t(opts | c.gipId), seq};
+        std::vector<uint8_t> g = {cmd, uint8_t(opts | index), seq};
         uint32_t v = len;
         do {  // varint length
             g.push_back(uint8_t((v & 0x7F) | (v > 0x7F ? 0x80 : 0)));
@@ -1954,16 +1983,17 @@ private:
         return d_.SendCommand(0, p);
     }
 
-    // gip_acknowledge_pkt
-    bool Acknowledge(uint8_t wcid, Client& c, const GipHeader& h, uint32_t remaining) {
+    // gip_acknowledge_pkt. A nonzero `index` acknowledges for that sub-device.
+    bool Acknowledge(uint8_t wcid, Client& c, const GipHeader& h, uint32_t remaining, uint8_t index = 0) {
         uint8_t ack[9] = {};
         uint32_t done = h.chunkOffset + h.length;
         ack[1] = h.cmd;
-        ack[2] = uint8_t(kGipOptInternal | c.gipId);
+        ack[2] = uint8_t(kGipOptInternal | (index ? index : c.gipId));
         ack[3] = uint8_t(done);
         ack[4] = uint8_t(done >> 8);
         ack[7] = uint8_t(remaining);
         ack[8] = uint8_t(remaining >> 8);
+        if (index) return SendGipSub(wcid, c, index, kGipAcknowledge, kGipOptInternal, ack, sizeof ack, h.seq);
         return SendGip(wcid, c, kGipAcknowledge, kGipOptInternal, ack, sizeof ack, h.seq);
     }
 
@@ -2014,8 +2044,10 @@ private:
                 printf("  %s GIP packet longer than its frame: %s\n", Now().c_str(), Hex(p, n > 24 ? 24 : n).c_str());
                 return;
             }
-            it->second.gipId = h.opts & 0x0F;
-            ProcessGip(wcid, it->second, h, p + hl);
+            // The expansion index (xone's client ID) says which device sent it:
+            // 0 is the controller, others are its sub-devices, such as the jack.
+            if (uint8_t index = h.opts & 0x0F) ProcessSub(wcid, it->second, index, h, p + hl);
+            else ProcessGip(wcid, it->second, h, p + hl);
             if (!clients_.count(wcid)) return;  // removed while handling
             p += hl + h.length;
             n -= hl + h.length;
@@ -2117,6 +2149,103 @@ private:
                    Hex(d, len > 24 ? 24 : len).c_str());
     }
 
+    // A packet from a sub-device, such as the jack. For now this only
+    // listens: it acknowledges what asks for it, reassembles chunks, asks an
+    // announcing sub-device to identify, and logs everything else raw. The
+    // controller's own session is never touched.
+    void ProcessSub(uint8_t wcid, Client& c, uint8_t index, GipHeader h, const uint8_t* data) {
+        SubDevice& s = c.subs[index];
+        ++s.packets;
+        ++subCounts_[{index, h.cmd}];
+        if (s.packets == 1)
+            printf("  %s SUB-DEVICE %u of wcid %u: first packet (index %u is %s)\n", Now().c_str(), index, wcid, index,
+                   index == 1 ? "the 3.5 mm jack" : "unknown");
+        if (++s.shown <= 60)
+            printf("  %s SUB %u: GIP 0x%02X %s opts 0x%02X seq %u, %u bytes%s: %s\n", Now().c_str(), index, h.cmd,
+                   GipCommandName(h.cmd), h.opts, h.seq, h.length,
+                   (h.opts & kGipOptChunk) ? (" @" + std::to_string(h.chunkOffset)).c_str() : "",
+                   Hex(data, h.length > 32 ? 32 : h.length).c_str());
+        if (h.opts & kGipOptChunkStart) {
+            if (h.chunkOffset > 0xFFFF) return;
+            s.chunkActive = true;
+            s.chunkCmd = h.cmd;
+            s.chunkOpts = uint8_t(h.opts & ~(kGipOptAcknowledge | kGipOptChunkStart));
+            s.chunk.assign(h.chunkOffset, 0);
+            h.chunkOffset = 0;
+        }
+        if (h.opts & kGipOptChunk) {
+            if (!s.chunkActive || h.cmd != s.chunkCmd) return;
+            uint32_t end = h.chunkOffset + h.length, total = uint32_t(s.chunk.size());
+            if (total < end) return;
+            if (h.length) {
+                if ((h.opts & kGipOptAcknowledge) || end == total) Acknowledge(wcid, c, h, total - end, index);
+                memcpy(s.chunk.data() + h.chunkOffset, data, h.length);
+                return;
+            }
+            std::vector<uint8_t> whole;
+            whole.swap(s.chunk);
+            s.chunkActive = false;
+            GipHeader full = h;
+            full.opts = s.chunkOpts;
+            DispatchSub(wcid, c, index, full, whole.data(), uint32_t(whole.size()));
+            return;
+        }
+        if (h.opts & kGipOptAcknowledge) Acknowledge(wcid, c, h, 0, index);
+        DispatchSub(wcid, c, index, h, data, h.length);
+    }
+
+    void DispatchSub(uint8_t wcid, Client& c, uint8_t index, const GipHeader& h, const uint8_t* d, uint32_t len) {
+        SubDevice& s = c.subs[index];
+        if (!(h.opts & kGipOptInternal)) return;  // logged raw already
+        if (h.cmd == kGipAnnounce) {
+            if (++s.announces == 1 && len >= 28)
+                printf("  %s SUB %u ANNOUNCE: %04X:%04X, firmware %u.%u.%u.%u, hardware %u.%u.%u.%u\n", Now().c_str(),
+                       index, gip::Rd16(d + 8), gip::Rd16(d + 10), gip::Rd16(d + 12), gip::Rd16(d + 14),
+                       gip::Rd16(d + 16), gip::Rd16(d + 18), gip::Rd16(d + 20), gip::Rd16(d + 22), gip::Rd16(d + 24),
+                       gip::Rd16(d + 26));
+            if (s.announces <= 3) {
+                bool ok = SendGipSub(wcid, c, index, kGipIdentify, kGipOptInternal, nullptr, 0);
+                printf("  %s -> SUB %u identify request: %s\n", Now().c_str(), index, ok ? "sent" : Err().c_str());
+            }
+        } else if (h.cmd == kGipIdentify && !s.identified) {
+            s.identified = true;
+            printf("  %s SUB %u IDENTIFY: %u bytes\n", Now().c_str(), index, len);
+            PrintIdentify(d, len);
+            for (uint32_t i = 0; i < len; i += 32)
+                printf("    %04X: %s\n", i, Hex(d + i, len - i > 32 ? 32 : len - i).c_str());
+        }
+    }
+
+    // The parts of an identify reply we use: device classes and audio formats.
+    // Offsets count from after a 16-byte header (xone's gip_pkt_identify).
+    static void PrintIdentify(const uint8_t* d, uint32_t len) {
+        if (len < 32) return;
+        const uint8_t* info = d + 16;
+        uint32_t infoLen = len - 16;
+        uint16_t off = gip::Rd16(d + 26);  // classes
+        if (off && off < infoLen) {
+            uint8_t count = info[off++];
+            for (uint8_t i = 0; i < count && off + 2u <= infoLen; ++i) {
+                uint16_t sl = gip::Rd16(info + off);
+                off = uint16_t(off + 2);
+                if (!sl || uint32_t(off) + sl > infoLen) break;
+                printf("    class: %.*s\n", int(sl), reinterpret_cast<const char*>(info + off));
+                off = uint16_t(off + sl);
+            }
+        }
+        off = gip::Rd16(d + 20);  // audio formats: count, then (capture, render) pairs
+        if (off && off < infoLen) {
+            uint8_t count = info[off++];
+            std::string pairs;
+            for (uint8_t i = 0; i < count && off + 2u <= infoLen; ++i, off = uint16_t(off + 2)) {
+                char b[16];
+                snprintf(b, sizeof b, " %02x/%02x", info[off], info[off + 1]);
+                pairs += b;
+            }
+            printf("    audio formats (capture/render):%s\n", pairs.empty() ? " none" : pairs.c_str());
+        }
+    }
+
     void HandleStatus(uint8_t wcid, Client& c, const uint8_t* d, uint32_t len) {
         if (len < 1) return;
         if (c.test == RumbleTest::kCheck) {  // every byte, in case the unknown ones carry battery data
@@ -2143,21 +2272,7 @@ private:
         if (c.identified) return;
         c.identified = true;
         printf("  %s GIP IDENTIFY from wcid %u: %u bytes\n", Now().c_str(), wcid, len);
-        if (len >= 32) {
-            const uint8_t* info = d + 16;  // offsets count from after a 16-byte header
-            uint32_t infoLen = len - 16;
-            uint16_t off = gip::Rd16(d + 26);  // classes
-            if (off && off < infoLen) {
-                uint8_t count = info[off++];
-                for (uint8_t i = 0; i < count && off + 2u <= infoLen; ++i) {
-                    uint16_t sl = gip::Rd16(info + off);
-                    off = uint16_t(off + 2);
-                    if (!sl || uint32_t(off) + sl > infoLen) break;
-                    printf("    class: %.*s\n", int(sl), reinterpret_cast<const char*>(info + off));
-                    off = uint16_t(off + sl);
-                }
-            }
-        }
+        PrintIdentify(d, len);
         const uint8_t on = kGipPowerOn;
         bool ok = SendGip(wcid, c, kGipPower, kGipOptInternal, &on, 1) &&
                   SendLed(wcid, c, SettingsFor(c.addr).ledBrightness) && SendRumble(wcid, c, 0, 0, 0, 0);
@@ -2567,6 +2682,7 @@ private:
     ULONGLONG lastWlanRx_ = 0, pairingEnds_ = 0, nextScan_ = 0;
     std::map<uint8_t, Client> clients_;  // by wcid
     std::map<uint8_t, int> gipCounts_;
+    std::map<std::pair<uint8_t, uint8_t>, int> subCounts_;  // (expansion index, command) -> packets
     std::map<uint32_t, int> otherEvents_;
     int associations_ = 0, channelHops_ = 0, encrypted_ = 0, otherFrames_ = 0, truncated_ = 0, lostEmpty_ = 0;
     int gipSent_ = 0, slotMismatches_ = 0, reassociations_ = 0;
