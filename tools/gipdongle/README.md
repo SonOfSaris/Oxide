@@ -178,7 +178,7 @@ Each tone fades in and out over 20 ms.
 
 ## Headphones (`--headphones`)
 
-What Windows plays goes to every controller with headphones in its jack. gipui has the same switch in its top bar. Each jack starts as in [`--jack-test`](#the-headset-jacks-audio---jack-test), with the volume from the controller's settings (30 unless gipui changed it). Then it gets Windows' sound instead of the test tone.
+What Windows plays goes to every controller with headphones in its jack. gipui has the same switch in its top bar. Each jack starts as in [`--jack-test`](#the-headset-jacks-audio---jack-test), with the volume from the controller's settings: 100, the most, unless gipui changed it. Then it gets Windows' sound instead of the test tone.
 
 **Where the sound comes from: the controllers' own output device.**
 - **Recording:** gipdongle records the device by WASAPI loopback ([`loopback.h`](loopback.h)). This needs no administrator rights. Loopback copies a device's sound; it does not take it away from the device.
@@ -192,6 +192,7 @@ What Windows plays goes to every controller with headphones in its jack. gipui h
 - The recording is taken before the device's volume and mute. This was checked on the FiiO USB DAC and on Voicemeeter's inputs, which all report hardware volume: the recorded level stayed at -37.8 dBFS whether the device's volume was 48% or 100%.
 - So gipdongle applies the device's volume and mute itself. It reads them every 50 ms and eases a change in over about 5 ms, so there is no click.
 - While the switch holds, Windows' volume keys set the headsets' volume. The jack's own speaker volume is the ceiling.
+- The jack's scale is steep. At 30 the headset was very quiet even with VAIO3 at -7.7 dB; at 100, VAIO3 at 20% to 30% (-24.4 to -18.2 dB) matched the speakers. Windows' volume at 100% is about 20 dB above that, so keep VAIO3 low.
 
 **`--copy`** records Windows' default output and follows it when it changes. Nothing switches, so the speakers keep playing too, and the headsets get the default device's volume.
 
@@ -210,7 +211,7 @@ One 8 ms clock feeds every streaming jack the same block, converted to that jack
 
 **Tested** on 2026-12-09 with the 1697 controller and VAIO3 ([test 5](../../docs/audio-jack.md#test-5-windows-sound-2026-12-08-and-2026-12-09)):
 - The speakers stayed silent while the headset played.
-- The volume keys set the headset's level.
+- The volume keys set the headset's level. With the jack at 100, VAIO3 at 20% to 30% was just right.
 - Unplugging the headset gave the speakers Windows' output back within 20 ms of the jack being taken as unplugged. Plugging it in again took it back.
 - 26,271 blocks went out over 210 s, none late, with no underflows or overflows.
 

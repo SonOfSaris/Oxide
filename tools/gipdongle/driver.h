@@ -1055,9 +1055,10 @@ struct ControllerSettings {
     uint8_t triggerInner[2] = {0, 0}, triggerOuter[2] = {0, 0};  // 0-50 each
     // Headphones in the controller's jack, when the radio's headphones are on:
     // whether it gets sound, the jack's speaker volume and sidetone (hearing
-    // your own mic), each 0-100. The volume starts low on purpose.
+    // your own mic), each 0-100. The volume is the ceiling: Windows' volume,
+    // applied to the recording, turns it down from there. 100, as xone sets it.
     bool headphones = true;
-    uint8_t headphoneVolume = 30, sidetone = 0;
+    uint8_t headphoneVolume = 100, sidetone = 0;
 };
 
 // A radial stick deadzone: nothing within `inner` percent of the centre, full

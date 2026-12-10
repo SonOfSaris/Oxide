@@ -196,6 +196,8 @@ gipdongle now gives each expansion index its own session, logs every packet from
 - **Plugging in again,** 3 s later: the jack announced itself, was streaming 89 ms after that, and the output switched back to VAIO3.
 - **Timing:** 26,271 blocks over 210 s after the replug, none late, no underflows and no overflows.
 - **The end:** the controller powered off at the end of the run, and the FiiO was the default again 0.6 s later. The crash marker was gone.
+- **Level:** with the jack's speaker volume at 30, the headset was very quiet next to the speakers, even with VAIO3 at -7.7 dB. In a second run with the jack at 100, VAIO3 at 20% to 30% (-24.4 to -18.2 dB) was just right. So the jack's scale is steep: 30 to 100 adds well over 10 dB. gipdongle now sets 100, as xone does, and Windows' volume turns it down from there.
+- **The jack remembers its volume,** even through power-off and overnight. Every run since test 4 found it at speaker 30, the value the run before had set, not the 90 that test 4 found.
 
 ## Sources
 
