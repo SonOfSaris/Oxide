@@ -33,9 +33,9 @@ build\gipbind.exe microsoft               rem elevated: back to Microsoft's driv
 
 **`radio --jack-test`** also starts the headset jack's audio and plays a quiet test tone ([The headset jack's audio](#the-headset-jacks-audio---jack-test)). It implies `--auth`. Keep the headset off your ears until you know the level.
 
-**`--headphones --device NAME`** (`radio` or `bridge`) sends what Windows plays to every controller's headset jack ([Headphones](#headphones---headphones)). It implies `--auth`.
-- **`--device NAME`:** the controllers' own output, a device that plays nowhere. `NAME` is part of the device's name, for example `VAIO3`. While a controller plays, Windows' output switches to that device, and back afterwards.
-- **`--copy`** instead of `--device`: record Windows' default output as it is. It keeps playing there too.
+**`--headphones`** (`radio` or `bridge`) sends what Windows plays to every controller's headset jack ([Headphones](#headphones---headphones)). It implies `--auth`. While a controller plays, Windows' output switches to the controllers' own output, a device that plays nowhere, and back afterwards. That device is picked automatically: *Voicemeeter VAIO3 Input*. If none fits, gipdongle lists the devices and stops.
+- **`--device NAME`:** pick the device yourself. `NAME` is part of the device's name, for example `VAIO3`.
+- **`--copy`** instead: record Windows' default output as it is. It keeps playing there too.
 
 Two options replace the short rumble test:
 - **`radio --trigger-test`:** the triggers only, at full strength: right trigger, left trigger, right trigger, 1.5 s each.
@@ -182,7 +182,8 @@ What Windows plays goes to every controller with headphones in its jack. gipui h
 
 **Where the sound comes from: the controllers' own output device.**
 - **Recording:** gipdongle records the device by WASAPI loopback ([`loopback.h`](loopback.h)). This needs no administrator rights. Loopback copies a device's sound; it does not take it away from the device.
-- **Pick a device that plays nowhere.** With Voicemeeter Banana, *Voicemeeter VAIO3 Input* is one: Banana has no strip for it. A quiet tone played to it showed on none of Banana's meters, inputs or buses. *Voicemeeter Input* and *AUX Input* are Banana strips 4 and 5 and go to A1 and B1, and B1 can carry a microphone too.
+- **A device that plays nowhere.** With Voicemeeter Banana, *Voicemeeter VAIO3 Input* is one: Banana has no strip for it. A quiet tone played to it showed on none of Banana's meters, inputs or buses. *Voicemeeter Input* and *AUX Input* are Banana strips 4 and 5 and go to A1 and B1, and B1 can carry a microphone too.
+- **Picked automatically** unless the user picks one (`loopback::AutomaticOutput`): *Voicemeeter VAIO3 Input*, which standard Voicemeeter and Banana have no strip for. With Voicemeeter closed, nothing plays it either. Voicemeeter Potato does give it a strip, so while Potato runs (`voicemeeter8.exe` or `voicemeeter8x64.exe`) nothing is picked. Then gipui copies Windows' output and asks for a device; gipdongle lists the devices and stops.
 - **The switch:** while any controller plays, that device is Windows' default output for the console and multimedia roles. The communications role is left alone. Apps that follow the default move their sound there, so only the headsets have it. When the last headset stops, the previous default comes back, unless the user picked another device meanwhile.
 - **How it switches:** through `IPolicyConfig`, Windows' own undocumented interface for the default device. Sound settings uses it, and so do EarTrumpet and SoundSwitch. It is the same from Windows 7 to 11.
 - **After a crash:** a marker file, `%ProgramData%\XboxControllerCustom\headphones-output.txt`, holds the switch while it lasts. The next radio start puts the old default back.

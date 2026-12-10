@@ -35,7 +35,9 @@ Settings are kept in `%ProgramData%\XboxControllerCustom\gipui.ini`.
   - **Auto-assign:** give each new controller the first free slot.
   - **Radio statistics.**
 - **Headphones:** sends what Windows plays to every controller's headset jack ([gipdongle's headphones](../gipdongle/README.md#headphones---headphones)).
-  - **through:** the controllers' own output device. Pick one that plays nowhere, such as *Voicemeeter VAIO3 Input* with Voicemeeter Banana. While a headset plays, Windows' output switches to it, so only the headsets have the sound. Windows' volume keys then set the headsets' volume. When the last headset stops, the output goes back.
+  - **through:** the controllers' own output device, one that plays nowhere. While a headset plays, Windows' output switches to it, so only the headsets have the sound. Windows' volume keys then set the headsets' volume. When the last headset stops, the output goes back.
+    - **Automatic,** the default, picks *Voicemeeter VAIO3 Input*, which standard Voicemeeter and Banana have no strip for. The list shows what it picked.
+    - If nothing fits (no Voicemeeter, or Potato running, which plays VAIO3), it says so in red, and the headsets get a copy of Windows' output until a device is picked.
   - **Copy: speakers keep playing:** records Windows' default output instead, so the speakers keep playing too.
   - Next to them: what is being recorded, and whether Windows' output is switched.
 - **Theme:** picks a colour scheme (see [Themes](#themes)).

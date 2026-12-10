@@ -6,8 +6,8 @@
 //
 // Loopback copies the sound; it does not move it. To give the controllers the
 // sound alone, record a device that plays nowhere (a Voicemeeter input that
-// no strip takes, say) and make it Windows' default output while they play:
-// SetTakeOutput. The default it replaced comes back afterwards, and a marker
+// no strip takes, say; AutomaticOutput finds one) and make it Windows' default
+// output while they play: SetTakeOutput. The default it replaced comes back afterwards, and a marker
 // file under %ProgramData% records the switch, so a crash cannot leave
 // Windows playing into nothing: RestoreLeftoverOutput undoes it.
 //
@@ -25,11 +25,13 @@
 #include <audioclient.h>
 #include <endpointvolume.h>
 #include <mmdeviceapi.h>
+#include <tlhelp32.h>
 #include <wrl/client.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <initializer_list>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -131,6 +133,49 @@ inline std::vector<OutputDevice> ListOutputDevices() {
         out.push_back(o);
     }
     return out;
+}
+
+// Whether a program of one of these file names is running (case ignored).
+inline bool ProgramRunning(std::initializer_list<const wchar_t*> names) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe = {};
+    pe.dwSize = sizeof pe;
+    bool found = false;
+    for (BOOL ok = Process32FirstW(snap, &pe); ok && !found; ok = Process32NextW(snap, &pe))
+        for (const wchar_t* n : names)
+            if (_wcsicmp(pe.szExeFile, n) == 0) found = true;
+    CloseHandle(snap);
+    return found;
+}
+
+// The controllers' own output when none was picked: one that plays nowhere,
+// so the user never has to work out which. That is Voicemeeter VAIO3 Input:
+// standard Voicemeeter and Banana have no strip for it (Banana's two virtual
+// strips take Voicemeeter Input and AUX Input; a tone played to VAIO3 showed
+// on none of its meters), and with Voicemeeter closed nothing plays it.
+// Potato gives it a strip of its own, so with Potato running nothing fits.
+// The id is empty when nothing fits; `why` says what was found either way.
+inline OutputDevice AutomaticOutput(const std::vector<OutputDevice>& outs, std::string* why = nullptr) {
+    static const char kVaio3[] = "Voicemeeter VAIO3 Input";
+    const OutputDevice* vaio3 = nullptr;
+    for (const auto& o : outs)
+        if (_strnicmp(o.name.c_str(), kVaio3, sizeof kVaio3 - 1) == 0) vaio3 = &o;
+    std::string reason;
+    OutputDevice pick;
+    if (!vaio3) {
+        reason = "no Voicemeeter VAIO3 Input (it comes with Voicemeeter)";
+    } else if (ProgramRunning({L"voicemeeter8.exe", L"voicemeeter8x64.exe"})) {
+        // Potato's file names, as scripts that start it use them; the
+        // Banana package installed here holds voicemeeter(_x64).exe and
+        // voicemeeterpro(_x64).exe.
+        reason = "Voicemeeter Potato is running, and it plays Voicemeeter VAIO3 Input";
+    } else {
+        pick = *vaio3;
+        reason = "no Voicemeeter strip takes it";
+    }
+    if (why) *why = reason;
+    return pick;
 }
 
 namespace detail {

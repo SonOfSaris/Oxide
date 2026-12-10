@@ -216,7 +216,7 @@ public:
         std::array<Slot, kSlots> slots = {};
         std::map<Mac, ControllerSettings> settings;
         bool headphones = false, headphonesCopy = false;
-        std::wstring headphonesDevice;  // the controllers' own output; empty: none picked
+        std::wstring headphonesDevice;  // the controllers' own output; empty: picked automatically
     };
 
     ~DriverHost() {
@@ -671,7 +671,7 @@ struct Config {
     std::map<Mac, std::string> models;  // the last model seen per address, for display
     std::map<Mac, uint32_t> colors;     // body colour (0xRRGGBB) chosen in Customize
     bool headphones = false;            // sound to the controllers' headset jacks
-    std::wstring headphonesDevice;      // the controllers' own output, Windows' while they play
+    std::wstring headphonesDevice;      // the controllers' own output, Windows' while they play; empty: automatic
     bool headphonesCopy = false;        // copy Windows' default output instead; it keeps playing
 };
 
@@ -1370,8 +1370,10 @@ struct Ui {
     // yet), and the controller the slot had when that was worked out.
     int slotPlayer[kSlots] = {-1, -1, -1, -1};
     Mac slotPlayerFor[kSlots] = {};
-    std::vector<loopback::OutputDevice> outputs;  // for "Sound from", listed when the menu opens
+    std::vector<loopback::OutputDevice> outputs;  // for the headphones' device list, listed when it opens
     bool outputsListed = false;
+    loopback::OutputDevice automatic;  // what "Automatic" picks from them (no id: nothing fits)
+    std::string automaticWhy;
 };
 
 Ui g_ui;
@@ -2343,9 +2345,20 @@ void DrawThemeMenu(ImVec2 below) {
     g_themePreview = pointed;
 }
 
+// Lists the output devices and what "Automatic" would pick from them.
+void ListOutputs() {
+    g_ui.outputs = loopback::ListOutputDevices();
+    g_ui.automatic = loopback::AutomaticOutput(g_ui.outputs, &g_ui.automaticWhy);
+    g_ui.outputsListed = true;
+}
+
+std::string AutomaticLabel() {
+    return g_ui.automatic.id.empty() ? "Automatic: none found" : "Automatic: " + g_ui.automatic.name;
+}
+
 // The name of the controllers' output device, for its button.
 std::string OutputLabel() {
-    if (g_config.headphonesDevice.empty()) return "pick a device that plays nowhere";
+    if (g_config.headphonesDevice.empty()) return AutomaticLabel();
     for (const auto& o : g_ui.outputs)
         if (o.id == g_config.headphonesDevice) return o.name;
     return "the picked device (not available)";
@@ -2365,10 +2378,7 @@ void PostHeadphones() {
 // needs the security handshake, which starts for each controller when this
 // is on.
 void DrawHeadphonesBar(const RadioView& rv, bool running) {
-    if (!g_ui.outputsListed) {  // once, for the label
-        g_ui.outputs = loopback::ListOutputDevices();
-        g_ui.outputsListed = true;
-    }
+    if (!g_ui.outputsListed) ListOutputs();  // once, for the label
     if (ImGui::Checkbox("Headphones: sound to the controllers' headset jacks", &g_config.headphones)) {
         SaveConfig();
         PostHeadphones();
@@ -2384,7 +2394,20 @@ void DrawHeadphonesBar(const RadioView& rv, bool running) {
     ImGui::SetNextItemWidth(440 * U());  // fits "Voicemeeter VAIO3 Input (VB-Audio Voicemeeter VAIO)"
     ImGui::BeginDisabled(g_config.headphonesCopy);
     if (ImGui::BeginCombo("##hpdevice", g_config.headphonesCopy ? "Windows' default output" : OutputLabel().c_str())) {
-        if (ImGui::IsWindowAppearing()) g_ui.outputs = loopback::ListOutputDevices();
+        if (ImGui::IsWindowAppearing()) ListOutputs();
+        if (ImGui::Selectable(AutomaticLabel().c_str(), g_config.headphonesDevice.empty()) &&
+            !g_config.headphonesDevice.empty()) {
+            g_config.headphonesDevice.clear();
+            SaveConfig();
+            if (g_config.headphones) PostHeadphones();
+        }
+        if (ImGui::IsItemHovered()) {
+            const std::string tip = (g_ui.automatic.id.empty() ? "Nothing found that plays nowhere: "
+                                                               : "It plays nowhere: ") +
+                                    g_ui.automaticWhy + ".";
+            ImGui::SetTooltip("%s", tip.c_str());
+        }
+        ImGui::Separator();
         for (const auto& o : g_ui.outputs) {
             ImGui::PushID(o.name.c_str());
             std::string label = o.isDefault ? o.name + "  (Windows' output now)" : o.name;
@@ -2400,9 +2423,9 @@ void DrawHeadphonesBar(const RadioView& rv, bool running) {
     }
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("The controllers' own output: pick one that plays nowhere, such as a Voicemeeter input\n"
-                          "that no strip takes (with Voicemeeter Banana, \"Voicemeeter VAIO3 Input\").\n"
-                          "Windows switches to it while a headset plays, so the sound is in the headsets only.");
+        ImGui::SetTooltip("The controllers' own output, one that plays nowhere. Windows switches to it while a\n"
+                          "headset plays, so the sound is in the headsets only. Automatic picks Voicemeeter VAIO3\n"
+                          "Input, which standard Voicemeeter and Banana have no strip for.");
     ImGui::SameLine();
     if (ImGui::Checkbox("Copy: speakers keep playing", &g_config.headphonesCopy)) {
         SaveConfig();
@@ -2411,10 +2434,11 @@ void DrawHeadphonesBar(const RadioView& rv, bool running) {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("On: Windows' output stays where it is and keeps playing; the headsets get a copy of it.\n"
                           "Off: Windows' output switches to the device picked, so only the headsets play.");
-    if (g_config.headphones && !g_config.headphonesCopy && g_config.headphonesDevice.empty()) {
+    if (g_config.headphones && !g_config.headphonesCopy && g_config.headphonesDevice.empty() &&
+        g_ui.automatic.id.empty()) {
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(Vec(T().warn), "no device picked: copying Windows' output for now");
+        ImGui::TextColored(Vec(T().warn), "nothing found that plays nowhere: copying Windows' output; pick a device");
     } else if (running && rv.headphones && !rv.headphonesSource.empty()) {
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();

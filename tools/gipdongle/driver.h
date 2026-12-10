@@ -1176,13 +1176,25 @@ public:
     // `device` is the controllers' own output, one that plays nowhere (such as
     // a Voicemeeter input no strip takes): while any controller plays, it is
     // made Windows' default output and recorded, so the sound is in the
-    // headsets only; the default goes back after. With `copy`, or no device,
-    // Windows' default output is recorded as it is and keeps playing too.
-    // The recorded device's volume and mute apply to the headsets.
-    // The jack needs the security handshake, so controllers connected
-    // without it start one now.
+    // headsets only; the default goes back after. An empty `device` means
+    // automatic (loopback::AutomaticOutput). With `copy`, or when automatic
+    // finds nothing, Windows' default output is recorded as it is and keeps
+    // playing too. The recorded device's volume and mute apply to the
+    // headsets. The jack needs the security handshake, so controllers
+    // connected without it start one now.
     void SetHeadphones(bool on, const std::wstring& device, bool copy) {
-        const std::wstring record = copy ? std::wstring() : device;
+        std::wstring record = copy ? std::wstring() : device;
+        if (on && !copy && device.empty()) {
+            std::string why;
+            const loopback::OutputDevice o = loopback::AutomaticOutput(loopback::ListOutputDevices(), &why);
+            record = o.id;
+            if (o.id.empty())
+                printf("  %s HEADPHONES: no device picked, and none found that plays nowhere (%s): copying "
+                       "Windows' output\n", Now().c_str(), why.c_str());
+            else
+                printf("  %s HEADPHONES: no device picked: using %s (%s)\n", Now().c_str(), o.name.c_str(),
+                       why.c_str());
+        }
         bool restart = on && headphones_ && record != headphonesRecord_;
         headphones_ = on;
         headphonesRecord_ = record;
