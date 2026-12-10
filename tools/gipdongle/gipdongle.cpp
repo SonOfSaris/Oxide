@@ -24,6 +24,11 @@
 //                                   start firmware and radio, pair, run each
 //                                   controller's GIP session, log input, rumble test
 //   gipdongle radio --jack-test     also start the headset jack's audio and play a quiet tone
+//   gipdongle radio --headphones --device NAME
+//                                   what Windows plays goes to every controller's headset
+//                                   jack (bridge too): Windows' output switches to device
+//                                   NAME, one that plays nowhere, while a controller plays;
+//                                   --copy instead of --device copies the default output
 //   gipdongle authtest              check the handshake's crypto (no adapter needed)
 // The security handshake (--auth) is ported from xone's auth/auth.c and
 // auth/crypto.c (Copyright (C) 2023 Severin von Wnuck-Lipinski); see auth.h.
@@ -117,7 +122,43 @@ int CmdDemo(int seconds) {
 
 // Stage 2: firmware, xone's radio init, pairing on for 60 s, then accept
 // controllers and log what they send.
-int CmdRadio(int seconds, RumbleTest test, bool bridge, bool auth, bool jackTest) {
+// The output device whose name contains `part` (any case), or empty with a
+// message and the list of devices.
+std::wstring FindOutputDevice(const std::wstring& part, std::string* name) {
+    auto lower = [](std::string v) {
+        for (auto& ch : v) ch = char(tolower(static_cast<unsigned char>(ch)));
+        return v;
+    };
+    const std::string want = lower(loopback::Utf8(part.c_str()));
+    std::vector<loopback::OutputDevice> all = loopback::ListOutputDevices(), hits;
+    for (const auto& o : all) {
+        const std::string n = lower(o.name);
+        if (n == want) {  // an exact name wins
+            hits = {o};
+            break;
+        }
+        if (!want.empty() && n.find(want) != std::string::npos) hits.push_back(o);
+    }
+    if (hits.size() == 1) {
+        *name = hits[0].name;
+        return hits[0].id;
+    }
+    if (part.empty())
+        printf("--headphones needs --device NAME, the controllers' own output (one that plays nowhere, such\n"
+               "as a Voicemeeter input no strip takes), or --copy. ");
+    else
+        printf("%s output device has \"%s\" in its name. ", hits.empty() ? "No" : "More than one", want.c_str());
+    printf("The output devices:\n");
+    for (const auto& o : all) printf("  %s%s\n", o.name.c_str(), o.isDefault ? "  (Windows' default)" : "");
+    return {};
+}
+
+int CmdRadio(int seconds, RumbleTest test, bool bridge, bool auth, bool jackTest, bool headphones, bool copy,
+             const std::wstring& devicePart) {
+    std::wstring device;
+    std::string deviceName;
+    if (headphones && !copy && (device = FindOutputDevice(devicePart, &deviceName)).empty()) return 2;
+
     std::vector<uint8_t> fw;
     if (!LoadFirmwareFile(&fw)) return 1;
 
@@ -148,13 +189,25 @@ int CmdRadio(int seconds, RumbleTest test, bool bridge, bool auth, bool jackTest
     radio.SetRumbleTest(test);
     radio.SetAuth(auth);
     radio.SetJackTest(jackTest);
+    if (headphones) radio.SetHeadphones(true, device, copy);
     if (jackTest) timeBeginPeriod(1);  // audio goes out every 8 ms; the default timer ticks every 15.6 ms
     int rc = 0;
     if ((!bridge || radio.EnableBridge()) && radio.Init() && radio.TogglePairing(true)) {
         printf("Radio up%s. Listening for %d s: turn the controller on; the adapter's pair button\n"
                "starts another 60 s of pairing.\n",
                bridge ? ", bridging controllers to virtual pads" : "", seconds);
-        if (auth || jackTest) printf("Each controller is authenticated (security handshake) after it identifies.\n");
+        if (auth || jackTest || headphones)
+            printf("Each controller is authenticated (security handshake) after it identifies.\n");
+        if (headphones) {
+            printf("Headphones: what Windows plays goes to each controller's headset jack, at the recorded\n"
+                   "device's Windows volume (the jack's own volume is %u).\n",
+                   unsigned(ControllerSettings().headphoneVolume));
+            if (copy)
+                printf("Copying Windows' default output; it keeps playing there too.\n");
+            else
+                printf("While a controller plays, Windows' output is %s; it switches back after.\n",
+                       deviceName.c_str());
+        }
         if (jackTest)
             printf("Headset jack test: once the jack appears, its audio starts and a quiet 440 Hz tone plays\n"
                    "(3 s at -30 dB, 3 s at -20 dB, three times; speaker volume %u). Keep the headset off your ears.\n",
@@ -219,7 +272,12 @@ void Usage() {
         "  --auth (radio, bridge)          authenticate each controller (security handshake, as xone\n"
         "                                  does), then encrypt the link; needed for the headset jack\n"
         "  --jack-test (radio)             also start the headset jack's audio and play a quiet test tone\n"
-        "                                  (implies --auth; keep the headset off your ears)\n"
+        "  --headphones (radio, bridge)    what Windows plays goes to every controller's headset jack\n"
+        "                                  (implies --auth), at the recorded device's Windows volume. With:\n"
+        "    --device NAME                 the controllers' own output, one that plays nowhere (such as a\n"
+        "                                  Voicemeeter input no strip takes): Windows' output switches to\n"
+        "                                  it while a controller plays, and back after. NAME: part of its name\n"
+        "    --copy                        instead, record Windows' default output; it keeps playing too\n"
         "  gipdongle authtest              check the handshake's crypto (no adapter needed)\n\n"
         "The adapter must be on WinUSB first: 'gipbind winusb' (elevated). 'gipbind microsoft'\n"
         "restores Microsoft's driver.\n");
@@ -240,7 +298,8 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"demo" || cmd == L"radio" || cmd == L"bridge") {
         int seconds = cmd == L"demo" ? 10 : 120;
         RumbleTest test = cmd == L"bridge" ? RumbleTest::kNone : RumbleTest::kShort;
-        bool auth = false, jackTest = false;
+        bool auth = false, jackTest = false, headphones = false, copy = false;
+        std::wstring device;
         for (int i = 2; i < argc; ++i) {
             std::wstring a = argv[i];
             if (a == L"--seconds" && i + 1 < argc) {
@@ -253,13 +312,19 @@ int wmain(int argc, wchar_t** argv) {
                 auth = true;
             } else if (a == L"--jack-test" && cmd == L"radio") {
                 jackTest = true;
+            } else if (a == L"--headphones" && cmd != L"demo") {
+                headphones = true;
+            } else if (a == L"--copy" && cmd != L"demo") {
+                copy = true;
+            } else if (a == L"--device" && cmd != L"demo" && i + 1 < argc) {
+                device = argv[++i];
             } else {
                 Usage();
                 return 2;
             }
         }
         if (cmd == L"demo") return CmdDemo(seconds);
-        return CmdRadio(seconds, test, cmd == L"bridge", auth, jackTest);
+        return CmdRadio(seconds, test, cmd == L"bridge", auth, jackTest, headphones, copy, device);
     }
     Usage();
     return 2;

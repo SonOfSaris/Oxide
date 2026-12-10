@@ -2,7 +2,7 @@
 
 What a host can do with the headset jack on our Xbox One controllers, and what stands between us and it. Both controllers have one: the 1697 (045E:02DD) and the One S (045E:02EA).
 
-Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL. Tested on 2026-12-08: Windows' virtual headset ([test 1](#test-1-windows-virtual-headset-2026-12-08)), the jack over our driver ([test 2](#test-2-the-jack-over-our-driver-2026-12-08)), the jack after our own security handshake ([test 3](#test-3-after-the-handshake-2026-12-08)), and **the first sound through the jack** ([test 4](#test-4-first-sound-2026-12-08)).
+Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL. Tested on 2026-12-08: Windows' virtual headset ([test 1](#test-1-windows-virtual-headset-2026-12-08)), the jack over our driver ([test 2](#test-2-the-jack-over-our-driver-2026-12-08)), the jack after our own security handshake ([test 3](#test-3-after-the-handshake-2026-12-08)), and **the first sound through the jack** ([test 4](#test-4-first-sound-2026-12-08)). On 2026-12-08 and 2026-12-09, **Windows' own sound** through the jack ([test 5](#test-5-windows-sound-2026-12-08-and-2026-12-09)).
 
 ## Short answer
 
@@ -12,7 +12,8 @@ Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL.
   - The host can set speaker volume, mic volume, game/chat balance, sidetone and mute, but only those the jack marks as writable.
   - The chip itself is out of reach: the spec leaves the link between the controller and its sub-devices undefined.
 - **Windows' own driver already does the basics.** When Microsoft's driver owns the adapter, a headset in the jack becomes a Windows sound device; the spec notes that Windows exposes its mic level in the legacy Sound control panel. xone does the same on Linux.
-- **Our driver now drives the jack.** `gipdongle radio --jack-test` authenticates the controller, starts the jack and plays a test tone, which was heard on 2026-12-08. The bridge and gipui do not use it yet.
+- **Our driver now drives the jack.** `gipdongle radio --jack-test` authenticates the controller, starts the jack and plays a test tone, which was heard on 2026-12-08.
+- **Windows' sound plays through it.** `gipdongle radio --headphones` and gipui's Headphones switch record a Windows output device by loopback and send it to every controller's jack. While a headset plays, Windows' default output moves to a device that plays nowhere, such as Voicemeeter VAIO3 Input, so only the headsets have the sound ([test 5](#test-5-windows-sound-2026-12-08-and-2026-12-09)). Every headset gets the same sound.
 - **Authentication was the blocker, and it is solved.** The spec says sub-devices like the jack appear only after the controller finishes the security handshake, which Stage 3 skipped; in test 2 the jack sent nothing without it. gipdongle now runs the handshake (`--auth`), and in test 3 the jack appeared and described itself.
 - **Windows' virtual headset gives us no sound device.** The virtual-controller DLL's `AddAudioHeadset` works, and Windows streams audio to the headset at once. On Windows 10 19045, though, no sound device appears for it, so games have nothing to play to. Getting sound out of Windows needs another route, such as loopback capture.
 
@@ -73,7 +74,7 @@ Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL.
    - gipdongle now runs xone's handshake through Windows CNG (`--auth`), loads the session key into the adapter chip, and encrypts the link ([gipdongle README](../tools/gipdongle/README.md#authentication---auth)).
 2. ~~**Our driver mixes the jack's packets with the controller's.**~~ Fixed on 2026-12-08: each expansion index now has its own session state in [driver.h](../tools/gipdongle/driver.h) (`SubDevice`).
 3. ~~**A steady 8 ms clock in user mode.**~~ It held in test 4: with a 1 ms timer and pacing by the performance counter, every packet went out on time for 135 s. The flow-rate feedback is not used yet.
-4. **No Windows sound device per controller** yet; see the next section.
+4. **No Windows sound device per controller.** Windows makes none for a virtual headset ([test 1](#test-1-windows-virtual-headset-2026-12-08)), and a virtual sound device of our own needs a kernel driver Microsoft has signed. Scream, the open-source one, would not install: its signature expired in 2023. So all headsets share one existing device ([test 5](#test-5-windows-sound-2026-12-08-and-2026-12-09)).
 
 ## Getting sound in and out of Windows
 
@@ -133,7 +134,7 @@ Once sound reaches the jack:
 2. ~~**Controller side.**~~ Done; see [Test 2](#test-2-the-jack-over-our-driver-2026-12-08). Without the handshake the jack sends nothing.
 3. ~~**Port xone's authentication** and repeat test 2.~~ Done; see [Test 3](#test-3-after-the-handshake-2026-12-08). The jack says hello and lists its formats.
 4. ~~**First sound, off the ear.**~~ Done; see [Test 4](#test-4-first-sound-2026-12-08). The tone was heard.
-5. **Real sound:** feed the stream from Windows by loopback capture of an output device, in the bridge, with volume and sidetone in gipui.
+5. ~~**Real sound:** feed the stream from Windows by loopback capture of an output device, in the bridge, with volume and sidetone in gipui.~~ Done; see [Test 5](#test-5-windows-sound-2026-12-08-and-2026-12-09). One device for all headsets, not one per player.
 
 ### Test 2: the jack over our driver (2026-12-08)
 
@@ -172,6 +173,29 @@ gipdongle now gives each expansion index its own session, logs every packet from
 - **Headphones:** 48 kHz stereo, 1,536 bytes every 8 ms on the adapter's audio queue. The test tone (440 Hz, 3 s at -30 dBFS, then 3 s at -20 dBFS) **was heard** through the earcup.
 - **The mic stream** came back at the same rate even with no mic attached. Each packet started with the flow rate `0x0600`, which is 1,536 bytes per packet, exactly what we sent.
 - **Timing:** 16,875 packets over 135 s, none late.
+
+### Test 5: Windows' sound (2026-12-08 and 2026-12-09)
+
+`gipdongle radio --headphones`, with the 1697 controller and wired headphones without a mic ([gipdongle README](../tools/gipdongle/README.md#headphones---headphones)). Every run recorded a Windows output device by loopback and sent it to the jack. They differ in how they kept the sound off the speakers.
+
+**Copying the speakers** (2026-12-08). gipdongle recorded the default output, the FiiO USB DAC, and left it playing.
+- The sound was clean in the headset, and the speakers played it too. This is `--copy` now.
+- 28,749 blocks over 230 s, none late, no underflows.
+
+**Muting the speakers** (2026-12-08). The same, with the FiiO muted while the headset played. Loopback still records a muted device.
+- In the first run the speakers came back on soon after: something had unmuted them.
+- The next run re-muted them whenever they came unmuted, 50 times in two minutes. Every volume key press unmutes the device as it changes the volume. Even re-muted within 50 ms, a little sound escaped through the speakers each time.
+- So muting was dropped.
+
+**A sound device of our own** (2026-12-09). Scream 4.0, the open-source virtual sound card, would not install. Its driver is signed with a certificate that expired on 2023-07-06, without a timestamp, and Windows 10 treated it as unsigned.
+
+**Switching Windows' output** (2026-12-09). `--device VAIO3`: while the headset played, Windows' default output was *Voicemeeter VAIO3 Input*, which Voicemeeter Banana routes nowhere.
+- **Start:** the jack was streaming 6 s after the run started, and Windows' output switched 64 ms later. The speakers stayed silent.
+- **Volume keys** set the headset's level: the reports followed VAIO3's volume from -11.0 dB to -10.5 and then -7.7 dB.
+- **Unplugging:** the jack was taken as unplugged 1.5 s after it went quiet, and the FiiO was Windows' output again 20 ms later.
+- **Plugging in again,** 3 s later: the jack announced itself, was streaming 89 ms after that, and the output switched back to VAIO3.
+- **Timing:** 26,271 blocks over 210 s after the replug, none late, no underflows and no overflows.
+- **The end:** the controller powered off at the end of the run, and the FiiO was the default again 0.6 s later. The crash marker was gone.
 
 ## Sources
 

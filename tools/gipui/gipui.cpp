@@ -215,6 +215,8 @@ public:
         bool bridge = true, autoAssign = true;
         std::array<Slot, kSlots> slots = {};
         std::map<Mac, ControllerSettings> settings;
+        bool headphones = false, headphonesCopy = false;
+        std::wstring headphonesDevice;  // the controllers' own output; empty: none picked
     };
 
     ~DriverHost() {
@@ -320,6 +322,7 @@ private:
         radio.LoadSettings(o.settings);
         radio.SetAutoAssign(o.autoAssign);
         if (o.bridge) radio.SetBridge(true);
+        if (o.headphones) radio.SetHeadphones(true, o.headphonesDevice, o.headphonesCopy);
         if (radio.Init() && radio.TogglePairing(true)) {
             {
                 std::lock_guard<std::mutex> lock(mu_);
@@ -329,7 +332,7 @@ private:
             printf("Driver running. Turn a controller on.\n");
             Message m;
             while (!stop_) {
-                bool got = inbox_.Pop(&m, radio.RumblePending() ? 2 : 20);
+                bool got = inbox_.Pop(&m, radio.AudioPending() ? 1 : radio.RumblePending() ? 2 : 20);
                 std::deque<std::function<void(Radio&)>> cmds;
                 {
                     std::lock_guard<std::mutex> lock(cmdMu_);
@@ -667,6 +670,9 @@ struct Config {
     std::map<Mac, ControllerSettings> settings;
     std::map<Mac, std::string> models;  // the last model seen per address, for display
     std::map<Mac, uint32_t> colors;     // body colour (0xRRGGBB) chosen in Customize
+    bool headphones = false;            // sound to the controllers' headset jacks
+    std::wstring headphonesDevice;      // the controllers' own output, Windows' while they play
+    bool headphonesCopy = false;        // copy Windows' default output instead; it keeps playing
 };
 
 Config g_config;
@@ -718,6 +724,15 @@ void LoadConfig() {
             g_config.bridge = val == "1";
         } else if (key == "autoassign") {
             g_config.autoAssign = val == "1";
+        } else if (key == "headphones") {
+            g_config.headphones = val == "1";
+        } else if (key == "headphones.copy") {
+            g_config.headphonesCopy = val == "1";
+        } else if (key == "headphones.device") {
+            int n = MultiByteToWideChar(CP_UTF8, 0, val.c_str(), -1, nullptr, 0);
+            std::wstring w(n > 0 ? size_t(n - 1) : 0, L'\0');
+            if (n > 1) MultiByteToWideChar(CP_UTF8, 0, val.c_str(), -1, w.data(), n);
+            g_config.headphonesDevice = w;
         } else if (key == "theme") {
             for (int i = 0; i < kThemeCount; ++i)
                 if (val == kThemes[i].id) g_theme = i;
@@ -736,6 +751,9 @@ void LoadConfig() {
             if (field == "name") cs.name = val;
             if (field == "rumble") cs.rumble = val == "1";
             if (field == "led") cs.ledBrightness = uint8_t(std::clamp(atoi(val.c_str()), 0, 50));
+            if (field == "headphones") cs.headphones = val == "1";
+            if (field == "hpvolume") cs.headphoneVolume = uint8_t(std::clamp(atoi(val.c_str()), 0, 100));
+            if (field == "sidetone") cs.sidetone = uint8_t(std::clamp(atoi(val.c_str()), 0, 100));
             if (field == "model") g_config.models[m] = val;
             if (field == "color") g_config.colors[m] = uint32_t(strtoul(val.c_str(), nullptr, 16)) & 0xFFFFFF;
             if (field == "deadzones") {  // left stick, right stick, LT, RT: inner and outer each
@@ -762,6 +780,8 @@ void SaveConfig() {
     if (_wfopen_s(&f, ConfigPath().c_str(), L"w") != 0 || !f) return;
     fprintf(f, "bridge=%d\nautoassign=%d\ntheme=%s\n", g_config.bridge ? 1 : 0, g_config.autoAssign ? 1 : 0,
             kThemes[g_theme].id);
+    fprintf(f, "headphones=%d\nheadphones.copy=%d\nheadphones.device=%s\n", g_config.headphones ? 1 : 0,
+            g_config.headphonesCopy ? 1 : 0, loopback::Utf8(g_config.headphonesDevice.c_str()).c_str());
     for (int i = 0; i < kSlots; ++i) {
         const Slot& s = g_config.slots[size_t(i)];
         if (s.assigned) fprintf(f, "slot%d=%s\n", i + 1, MacText(s.addr.data()).c_str());
@@ -781,6 +801,8 @@ void SaveConfig() {
             fprintf(f, "pad.%s.deadzones=%u,%u,%u,%u,%u,%u,%u,%u\n", m.c_str(), d.stickInner[0], d.stickOuter[0],
                     d.stickInner[1], d.stickOuter[1], d.triggerInner[0], d.triggerOuter[0], d.triggerInner[1],
                     d.triggerOuter[1]);
+            fprintf(f, "pad.%s.headphones=%d\npad.%s.hpvolume=%u\npad.%s.sidetone=%u\n", m.c_str(), d.headphones ? 1 : 0,
+                    m.c_str(), d.headphoneVolume, m.c_str(), d.sidetone);
         }
         auto md = g_config.models.find(kv.first);
         if (md != g_config.models.end()) fprintf(f, "pad.%s.model=%s\n", m.c_str(), md->second.c_str());
@@ -1348,6 +1370,8 @@ struct Ui {
     // yet), and the controller the slot had when that was worked out.
     int slotPlayer[kSlots] = {-1, -1, -1, -1};
     Mac slotPlayerFor[kSlots] = {};
+    std::vector<loopback::OutputDevice> outputs;  // for "Sound from", listed when the menu opens
+    bool outputsListed = false;
 };
 
 Ui g_ui;
@@ -1778,6 +1802,18 @@ void DrawSlots(const std::array<SlotView, kSlots>& sv, bool running) {
 // One cell of the controller grid: the controller as a large drawing in its
 // colour, which you drag onto a slot, with its nickname and a Customize button
 // under it. A remembered controller that is off is dimmed.
+// Headphones, drawn: a headband arc and two ear cups.
+void DrawHeadsetIcon(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
+    const float t = std::max(1.5f, r * 0.18f);
+    dl->PathArcTo(ImVec2(c.x, c.y + r * 0.15f), r * 0.8f, 3.14159265f, 2 * 3.14159265f, 16);
+    dl->PathStroke(col, 0, t);
+    const ImVec2 cup(r * 0.36f, r * 0.62f);
+    dl->AddRectFilled(ImVec2(c.x - r * 0.8f - cup.x / 2, c.y + r * 0.05f), ImVec2(c.x - r * 0.8f + cup.x / 2, c.y + r * 0.05f + cup.y),
+                      col, r * 0.12f);
+    dl->AddRectFilled(ImVec2(c.x + r * 0.8f - cup.x / 2, c.y + r * 0.05f), ImVec2(c.x + r * 0.8f + cup.x / 2, c.y + r * 0.05f + cup.y),
+                      col, r * 0.12f);
+}
+
 void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
     const float u = U();
     const ImGuiStyle& st = ImGui::GetStyle();
@@ -1813,6 +1849,14 @@ void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
             ImGui::SetTooltip("Drag onto a slot to plug it in");
     }
     DrawPadAt(dl, p0, state, w, live, color);
+    if (c && c->headset) {  // a headset in the jack: an icon in the cell's top right corner
+        const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+        const float r = 9 * u;
+        const ImVec2 ctr(wp.x + ws.x - st.WindowPadding.x - r - 2 * u, wp.y + st.WindowPadding.y + r + 2 * u);
+        DrawHeadsetIcon(dl, ctr, r, c->headphonesPlaying ? LiveCol() : MutedCol());
+        if (ImGui::IsMouseHoveringRect(ImVec2(ctr.x - r, ctr.y - r), ImVec2(ctr.x + r, ctr.y + r)))
+            ImGui::SetTooltip(c->headphonesPlaying ? "Headset: playing" : "Headset plugged in, not playing");
+    }
 
     std::string name;
     auto s = g_config.settings.find(m);
@@ -1947,6 +1991,41 @@ void DrawColorChoice(const Mac& m) {
 
 // The General tab: nickname, rumble, LED, colour, then tests (or Forget for a
 // controller that is off).
+// The controller's headset jack: whether it gets sound, its volume and
+// sidetone, and what the jack is doing.
+void DrawHeadphoneSettings(const Mac& m, ControllerSettings& s, const ControllerView* c) {
+    bool on = s.headphones;
+    if (ImGui::Checkbox("Sound in its headset jack", &on)) {
+        s.headphones = on;
+        ApplySettings(m, s);
+    }
+    ImGui::SameLine();
+    if (!g_config.headphones)
+        ImGui::TextDisabled("(turn Headphones on at the top)");
+    else if (!c)
+        ImGui::TextDisabled("(controller off)");
+    else if (c->headphonesPlaying)
+        ImGui::TextColored(Vec(T().live), "playing");
+    else if (c->headset)
+        ImGui::TextDisabled("headset plugged in");
+    else
+        ImGui::TextDisabled("no headset found");
+    int vol = s.headphoneVolume, side = s.sidetone;
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::SliderInt("##hpvol", &vol, 0, 100, "Volume %d")) {
+        s.headphoneVolume = uint8_t(vol);
+        ApplySettings(m, s);
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("The headset's volume with Windows' volume at 100%; Windows' volume keys turn it down from there");
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::SliderInt("##sidetone", &side, 0, 100, "Sidetone %d")) {
+        s.sidetone = uint8_t(side);
+        ApplySettings(m, s);
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("How much of your own mic you hear (headsets with a mic)");
+}
+
 void DrawGeneral(const Mac& m, const ControllerView* c) {
     ControllerSettings s = g_config.settings[m];
     ImGui::TextUnformatted("Nickname");
@@ -1969,6 +2048,8 @@ void DrawGeneral(const Mac& m, const ControllerView* c) {
         s.ledBrightness = uint8_t(led);
         ApplySettings(m, s);
     }
+    ImGui::SeparatorText("Headphones");
+    DrawHeadphoneSettings(m, s, c);
     ImGui::SeparatorText("Colour");
     DrawColorChoice(m);
 
@@ -2262,6 +2343,86 @@ void DrawThemeMenu(ImVec2 below) {
     g_themePreview = pointed;
 }
 
+// The name of the controllers' output device, for its button.
+std::string OutputLabel() {
+    if (g_config.headphonesDevice.empty()) return "pick a device that plays nowhere";
+    for (const auto& o : g_ui.outputs)
+        if (o.id == g_config.headphonesDevice) return o.name;
+    return "the picked device (not available)";
+}
+
+// Sends the headphones settings to the driver.
+void PostHeadphones() {
+    bool on = g_config.headphones, copy = g_config.headphonesCopy;
+    std::wstring dev = g_config.headphonesDevice;
+    g_driver.Post([on, dev, copy](Radio& r) { r.SetHeadphones(on, dev, copy); });
+}
+
+// Headphones: what Windows plays goes to every controller's headset jack.
+// Normally through the controllers' own output device, one that plays
+// nowhere, which Windows switches to while a headset plays; with "Copy",
+// Windows' default output is recorded as it is and keeps playing. The jack
+// needs the security handshake, which starts for each controller when this
+// is on.
+void DrawHeadphonesBar(const RadioView& rv, bool running) {
+    if (!g_ui.outputsListed) {  // once, for the label
+        g_ui.outputs = loopback::ListOutputDevices();
+        g_ui.outputsListed = true;
+    }
+    if (ImGui::Checkbox("Headphones: sound to the controllers' headset jacks", &g_config.headphones)) {
+        SaveConfig();
+        PostHeadphones();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("What Windows plays goes to every controller with headphones in its jack.\n"
+                          "While one plays, Windows' output is the device picked here, and goes back after.\n"
+                          "Windows' volume keys set the headsets' volume; each controller's own is in Customize.");
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("through");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(440 * U());  // fits "Voicemeeter VAIO3 Input (VB-Audio Voicemeeter VAIO)"
+    ImGui::BeginDisabled(g_config.headphonesCopy);
+    if (ImGui::BeginCombo("##hpdevice", g_config.headphonesCopy ? "Windows' default output" : OutputLabel().c_str())) {
+        if (ImGui::IsWindowAppearing()) g_ui.outputs = loopback::ListOutputDevices();
+        for (const auto& o : g_ui.outputs) {
+            ImGui::PushID(o.name.c_str());
+            std::string label = o.isDefault ? o.name + "  (Windows' output now)" : o.name;
+            if (ImGui::Selectable(label.c_str(), o.id == g_config.headphonesDevice) &&
+                o.id != g_config.headphonesDevice) {
+                g_config.headphonesDevice = o.id;
+                SaveConfig();
+                if (g_config.headphones) PostHeadphones();
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("The controllers' own output: pick one that plays nowhere, such as a Voicemeeter input\n"
+                          "that no strip takes (with Voicemeeter Banana, \"Voicemeeter VAIO3 Input\").\n"
+                          "Windows switches to it while a headset plays, so the sound is in the headsets only.");
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Copy: speakers keep playing", &g_config.headphonesCopy)) {
+        SaveConfig();
+        if (g_config.headphones) PostHeadphones();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("On: Windows' output stays where it is and keeps playing; the headsets get a copy of it.\n"
+                          "Off: Windows' output switches to the device picked, so only the headsets play.");
+    if (g_config.headphones && !g_config.headphonesCopy && g_config.headphonesDevice.empty()) {
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(Vec(T().warn), "no device picked: copying Windows' output for now");
+    } else if (running && rv.headphones && !rv.headphonesSource.empty()) {
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%s%s", rv.headphonesSource.c_str(),
+                            rv.headphonesSwitched ? ", Windows' output while the controllers play" : "");
+    }
+}
+
 void DrawTopBar(const RadioView& rv, bool running) {
     AdapterStatus a;
     {
@@ -2330,6 +2491,9 @@ void DrawTopBar(const RadioView& rv, bool running) {
         o.autoAssign = g_config.autoAssign;
         o.slots = g_config.slots;
         o.settings = g_config.settings;
+        o.headphones = g_config.headphones;
+        o.headphonesDevice = g_config.headphonesDevice;
+        o.headphonesCopy = g_config.headphonesCopy;
         g_driver.Start(o);
     }
     ImGui::EndDisabled();
@@ -2379,6 +2543,7 @@ void DrawTopBar(const RadioView& rv, bool running) {
         ImGui::TextDisabled("Radio: channel %u, %s, %d associations, %d GIP sent, %d game rumbles", rv.channel,
                             MacText(rv.addr.data()).c_str(), rv.associations, rv.gipSent, rv.rumblesForwarded);
     }
+    DrawHeadphonesBar(rv, running);
 }
 
 void DrawUi() {

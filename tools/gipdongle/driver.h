@@ -18,6 +18,7 @@
 
 #include "../common/gip.h"
 #include "auth.h"
+#include "loopback.h"
 
 #include <bcrypt.h>
 #include <objbase.h>
@@ -38,7 +39,10 @@
 #include <mutex>
 #include <thread>
 
+#include <timeapi.h>
+
 #pragma comment(lib, "winusb.lib")
+#pragma comment(lib, "winmm.lib")
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "ole32.lib")
@@ -983,10 +987,12 @@ struct SubDevice {
     ULONGLONG nextStart = 0;
     bool gotVolume = false;
     int samplesIn = 0;  // audio packets from the jack (the mic stream)
+    ULONGLONG lastAudioIn = 0;  // when the last one came; they stop when the headset is unplugged
     uint8_t audioSeq = 0;
-    LONGLONG streamStart = 0;
-    uint64_t packetsOut = 0, lateSkips = 0;
-    ULONGLONG nextReport = 0;
+    uint64_t packetsOut = 0;
+    bool headset = false;          // identified as Windows.Xbox.Input.Headset
+    uint8_t prefIn = 0, prefOut = 0;  // its preferred formats
+    int speaker = -1, sidetone = -1;  // as the jack last reported them
 };
 
 // A connected controller and its GIP session.
@@ -1047,6 +1053,11 @@ struct ControllerSettings {
     // passes the input through untouched.
     uint8_t stickInner[2] = {0, 0}, stickOuter[2] = {0, 0};      // 0-50 each
     uint8_t triggerInner[2] = {0, 0}, triggerOuter[2] = {0, 0};  // 0-50 each
+    // Headphones in the controller's jack, when the radio's headphones are on:
+    // whether it gets sound, the jack's speaker volume and sidetone (hearing
+    // your own mic), each 0-100. The volume starts low on purpose.
+    bool headphones = true;
+    uint8_t headphoneVolume = 30, sidetone = 0;
 };
 
 // A radial stick deadzone: nothing within `inner` percent of the centre, full
@@ -1117,6 +1128,9 @@ struct ControllerView {
     bool testRunning = false;
     ULONGLONG connectedAt = 0;
     std::string serial;
+    // the headset jack (sub-device), when headphones are on
+    bool headset = false, headphonesPlaying = false;
+    int jackSpeaker = -1, jackSidetone = -1;
 };
 struct SlotView {
     bool assigned = false, reserve = false, padActive = false;
@@ -1131,6 +1145,9 @@ struct RadioView {
     uint8_t channel = 0;
     int pairingSecondsLeft = 0, associations = 0, gipSent = 0, rumblesForwarded = 0;
     std::map<uint8_t, int> gipCounts;
+    bool headphones = false;
+    std::string headphonesSource;   // what is being recorded, or why nothing is
+    bool headphonesSwitched = false;  // Windows' output is the controllers' device while they play
 };
 
 // Both triggers part-way in (of 0-1023): at either end the reading cannot wobble.
@@ -1152,6 +1169,37 @@ public:
     void SetJackTest(bool on) {
         jackTest_ = on;
         if (on) auth_ = true;
+    }
+
+    // Headphones: what Windows plays goes to every controller's headset jack.
+    // `device` is the controllers' own output, one that plays nowhere (such as
+    // a Voicemeeter input no strip takes): while any controller plays, it is
+    // made Windows' default output and recorded, so the sound is in the
+    // headsets only; the default goes back after. With `copy`, or no device,
+    // Windows' default output is recorded as it is and keeps playing too.
+    // The recorded device's volume and mute apply to the headsets.
+    // The jack needs the security handshake, so controllers connected
+    // without it start one now.
+    void SetHeadphones(bool on, const std::wstring& device, bool copy) {
+        const std::wstring record = copy ? std::wstring() : device;
+        bool restart = on && headphones_ && record != headphonesRecord_;
+        headphones_ = on;
+        headphonesRecord_ = record;
+        if (!on) {
+            capture_.reset();
+            for (auto& kv : clients_)
+                for (auto& sub : kv.second.subs) StopJackAudio(kv.first, kv.second, sub.first);
+            return;
+        }
+        if (!capture_) capture_ = std::make_unique<loopback::Capture>();
+        if (restart || capture_->Describe() == "not started") capture_->Start(record);
+        for (auto& kv : clients_) {
+            Client& c = kv.second;
+            if (c.identified && !c.auth) StartAuth(kv.first, c);
+            if (!SettingsFor(c.addr).headphones) continue;
+            for (auto& sub : c.subs)
+                if (sub.second.headset) StartJackAudio(kv.first, c, sub.first, sub.second.prefIn, sub.second.prefOut);
+        }
     }
 
     static void PrintLatency(const char* what, std::vector<double> us) {
@@ -1252,6 +1300,9 @@ public:
         r->gipSent = gipSent_;
         r->rumblesForwarded = rumblesForwarded_;
         r->gipCounts = gipCounts_;
+        r->headphones = headphones_;
+        r->headphonesSource = capture_ ? capture_->Describe() : "";
+        r->headphonesSwitched = capture_ && capture_->TookOutput();
         cs->clear();
         for (const auto& kv : clients_) {
             const Client& c = kv.second;
@@ -1272,6 +1323,13 @@ public:
             v.testRunning = c.rumbleStep >= 0;
             v.connectedAt = c.connectedAt;
             v.serial = c.serial;
+            for (const auto& sub : c.subs) {
+                if (!sub.second.headset) continue;
+                v.headset = true;
+                v.headphonesPlaying = sub.second.audio == SubDevice::Audio::kStreaming;
+                v.jackSpeaker = sub.second.speaker;
+                v.jackSidetone = sub.second.sidetone;
+            }
             cs->push_back(v);
         }
         for (int i = 0; i < kSlots; ++i) {
@@ -1315,8 +1373,20 @@ public:
     }
 
     void SetSettings(const Mac& addr, const ControllerSettings& s) {
-        uint8_t oldLed = settings_[addr].ledBrightness;
+        const ControllerSettings old = settings_[addr];
+        uint8_t oldLed = old.ledBrightness;
         settings_[addr] = s;
+        if (s.headphones != old.headphones || s.headphoneVolume != old.headphoneVolume || s.sidetone != old.sidetone)
+            for (auto& kv : clients_) {
+                if (kv.second.addr != addr) continue;
+                for (auto& sub : kv.second.subs) {
+                    SubDevice& j = sub.second;
+                    if (!j.headset) continue;
+                    if (!s.headphones || !headphones_) StopJackAudio(kv.first, kv.second, sub.first);
+                    else if (j.audio == SubDevice::Audio::kOff) StartJackAudio(kv.first, kv.second, sub.first, j.prefIn, j.prefOut);
+                    else if (j.audio == SubDevice::Audio::kStreaming) SendJackVolume(kv.first, kv.second, sub.first);
+                }
+            }
         if (s.ledBrightness == oldLed) return;
         for (auto& kv : clients_)  // apply the LED now to a connected controller
             if (kv.second.addr == addr && kv.second.identified) SendLed(kv.first, kv.second, s.ledBrightness);
@@ -1429,10 +1499,11 @@ public:
     }
 
     // The jack's audio needs the loop to come round every few milliseconds.
-    bool AudioPending() const { return jackTest_ && AudioActive(); }
+    bool AudioPending() const { return AudioActive(); }
 
     // xone_mt76_init_radio
     bool Init() {
+        loopback::RestoreLeftoverOutput();  // a headphones switch a crash left behind
         printf("Radio init (xone's sequence):\n");
         return Step("select queue function", d_.SelectFunction(kFunQSelect, 1)) &&
                Step("radio power on", d_.SetPowerMode(kRadioOn)) &&
@@ -1469,7 +1540,7 @@ public:
     void Tick() {
         ULONGLONG now = GetTickCount64();
         for (auto& kv : clients_) RumbleStep(kv.first, kv.second, now);
-        if (jackTest_) JackTick();
+        if (jackTest_ || headphones_ || AudioActive()) JackTick();
         if (!pairing_) return;
         if (now >= pairingEnds_) {
             TogglePairing(false);
@@ -1537,6 +1608,11 @@ public:
     bool HasClients() const { return !clients_.empty(); }
 
     void Shutdown() {
+        capture_.reset();
+        if (timerRaised_) {
+            timeEndPeriod(1);
+            timerRaised_ = false;
+        }
         for (auto it = clients_.begin(); it != clients_.end();) RemoveClient((it++)->first);
         for (int i = 0; i < kSlots; ++i) RemoveSlotPad(i);  // reserved pads too
         TogglePairing(false);
@@ -1566,7 +1642,7 @@ public:
             PrintLatency("  of which SendReport itself", sendReportUs_);
             PrintLatency("rumble: game callback -> sent to the adapter", rumbleLatencyUs_);
         }
-        if (auth_)
+        if (auth_ || headphones_)
             printf("  handshakes: %d started, %d finished with the key loaded, %d failed; frames decrypted: %d\n",
                    authStarted_, authOk_, authFailed_, decrypted_);
         if (encrypted_) printf("  encrypted frames not decrypted: %d\n", encrypted_);
@@ -2342,6 +2418,7 @@ private:
         if (s.packets == 1)
             printf("  %s SUB-DEVICE %u of wcid %u: first packet (index %u is %s)\n", Now().c_str(), index, wcid, index,
                    index == 1 ? "the 3.5 mm jack" : "unknown");
+        if (h.cmd == kGipAudioSamples) s.lastAudioIn = GetTickCount64();
         bool show = h.cmd == kGipAudioSamples ? ++s.samplesIn <= 3 : ++s.shown <= 60;
         if (show)
             printf("  %s SUB %u: GIP 0x%02X %s opts 0x%02X seq %u, %u bytes%s: %s\n", Now().c_str(), index, h.cmd,
@@ -2382,6 +2459,12 @@ private:
         if (h.cmd == kGipAudioControl && len >= 1) return HandleJackAudioControl(wcid, c, index, d, len);
         if (!(h.opts & kGipOptInternal)) return;  // logged raw already
         if (h.cmd == kGipAnnounce) {
+            if (s.identified) {  // announced again, e.g. a headset plugged back in: a fresh session
+                printf("  %s SUB %u announced again: starting over\n", Now().c_str(), index);
+                uint8_t seq = s.nextSeq;
+                s = SubDevice();
+                s.nextSeq = seq;
+            }
             if (++s.announces == 1 && len >= 28)
                 printf("  %s SUB %u ANNOUNCE: %04X:%04X, firmware %u.%u.%u.%u, hardware %u.%u.%u.%u\n", Now().c_str(),
                        index, gip::Rd16(d + 8), gip::Rd16(d + 10), gip::Rd16(d + 12), gip::Rd16(d + 14),
@@ -2400,12 +2483,17 @@ private:
             IdentifyInfo info = ParseIdentify(d, len);
             bool headset = false;
             for (const auto& cls : info.classes) headset = headset || cls == "Windows.Xbox.Input.Headset";
-            if (jackTest_ && headset && !info.formats.empty())
-                StartJackAudio(wcid, c, index, info.formats[0].first, info.formats[0].second);
+            if (headset && !info.formats.empty()) {
+                s.headset = true;
+                s.prefIn = info.formats[0].first;
+                s.prefOut = info.formats[0].second;
+                if (jackTest_ || (headphones_ && SettingsFor(c.addr).headphones))
+                    StartJackAudio(wcid, c, index, s.prefIn, s.prefOut);
+            }
         }
     }
 
-    // --- The jack's audio (--jack-test), after xone's driver/headset.c ------
+    // --- The jack's audio (headphones, --jack-test), after xone's driver/headset.c
 
     static unsigned FormatRate(uint8_t f) {
         static const unsigned kRates[] = {8000, 12000, 16000, 20000, 24000, 32000, 40000, 48000};
@@ -2416,7 +2504,7 @@ private:
     // gip_headset_config: idle the jack, then suggest its preferred format.
     void StartJackAudio(uint8_t wcid, Client& c, uint8_t index, uint8_t in, uint8_t out) {
         SubDevice& s = c.subs[index];
-        if (s.audio != SubDevice::Audio::kOff) return;
+        if (s.audio != SubDevice::Audio::kOff || !FormatRate(out)) return;
         const uint8_t sleep = kGipPowerSleep;
         const uint8_t format[3] = {kGipAudioFormat, in, out};
         bool ok = SendGipSub(wcid, c, index, kGipPower, kGipOptInternal, &sleep, 1) &&
@@ -2424,9 +2512,35 @@ private:
         s.formatIn = in;
         s.formatOut = out;
         s.audio = SubDevice::Audio::kFormat;
+        s.gotVolume = false;
+        s.lastAudioIn = 0;
         printf("  %s JACK %u: -> idle, then format: mic %02x (%u Hz, %u ch), headphones %02x (%u Hz, %u ch): %s\n",
                Now().c_str(), index, in, FormatRate(in), FormatChannels(in), out, FormatRate(out),
                FormatChannels(out), ok ? "sent" : Err().c_str());
+    }
+
+    // Stops the stream and idles the jack (headphones turned off).
+    void StopJackAudio(uint8_t wcid, Client& c, uint8_t index) {
+        SubDevice& s = c.subs[index];
+        if (s.audio == SubDevice::Audio::kOff) return;
+        s.audio = SubDevice::Audio::kOff;
+        const uint8_t sleep = kGipPowerSleep;
+        SendGipSub(wcid, c, index, kGipPower, kGipOptInternal, &sleep, 1);
+        printf("  %s JACK %u: stopped (%llu packets sent)\n", Now().c_str(), index,
+               static_cast<unsigned long long>(s.packetsOut));
+    }
+
+    // Volume Extended: flags (0x04, as xone sends it), speaker, game/chat 50,
+    // mic 100, sidetone. The test uses kJackTestVolume and no sidetone.
+    bool SendJackVolume(uint8_t wcid, Client& c, uint8_t index) {
+        const ControllerSettings& cs = SettingsFor(c.addr);
+        uint8_t speaker = jackTest_ ? kJackTestVolume : std::min<uint8_t>(cs.headphoneVolume, 100);
+        uint8_t sidetone = jackTest_ ? 0 : std::min<uint8_t>(cs.sidetone, 100);
+        const uint8_t volume[8] = {kGipAudioVolume, kGipAudioUnmuted, speaker, 50, 100, sidetone, 0, 0};
+        bool ok = SendGipSub(wcid, c, index, kGipAudioControl, kGipOptInternal, volume, sizeof volume);
+        printf("  %s JACK %u: -> volume: speaker %u, game/chat 50, mic 100, sidetone %u: %s\n", Now().c_str(), index,
+               speaker, sidetone, ok ? "sent" : Err().c_str());
+        return ok;
     }
 
     // gip_handle_pkt_audio_format and gip_handle_pkt_audio_volume.
@@ -2458,6 +2572,8 @@ private:
                    (d[3] & 0x80) ? " (writable)" : "", d[4] & 0x7F, (d[4] & 0x80) ? " (writable)" : "", d[5] & 0x7F,
                    (d[5] & 0x80) ? " (writable)" : "", Hex(d, len).c_str());
             s.gotVolume = true;
+            s.speaker = d[2] & 0x7F;
+            s.sidetone = d[5] & 0x7F;
             return;
         }
         printf("  %s JACK %u: <- audio control %s\n", Now().c_str(), index, Hex(d, len > 16 ? 16 : len).c_str());
@@ -2465,7 +2581,9 @@ private:
 
     // gip_headset_start_audio and gip_headset_register: send start every
     // 500 ms until the jack reports its volume or sends audio (at most 6
-    // tries), then set the volume and stream.
+    // tries), then set the volume and stream. A streaming jack whose mic
+    // stream stops for 1.5 s is taken as unplugged; it announces itself
+    // again when a headset goes back in.
     void JackTick() {
         ULONGLONG now = GetTickCount64();
         for (auto& kv : clients_) {
@@ -2474,17 +2592,12 @@ private:
                 uint8_t index = sub.first;
                 if (s.audio == SubDevice::Audio::kStarting) {
                     if (s.gotVolume || s.samplesIn > 0 || s.startTries >= 6) {
-                        const uint8_t volume[8] = {kGipAudioVolume, kGipAudioUnmuted, kJackTestVolume, 50, 100, 0, 0, 0};
-                        bool ok = SendGipSub(kv.first, kv.second, index, kGipAudioControl, kGipOptInternal, volume,
-                                             sizeof volume);
-                        printf("  %s JACK %u: -> volume: speaker %u, game/chat 50, mic 100: %s; streaming from now "
-                               "(%s)\n",
-                               Now().c_str(), index, kJackTestVolume, ok ? "sent" : Err().c_str(),
+                        SendJackVolume(kv.first, kv.second, index);
+                        printf("  %s JACK %u: streaming from now (%s)\n", Now().c_str(), index,
                                s.gotVolume ? "the jack sent its volume" : s.samplesIn ? "the jack sent audio"
                                                                                      : "no answer after 6 starts");
                         s.audio = SubDevice::Audio::kStreaming;
-                        s.streamStart = QpcNow();
-                        s.nextReport = now + 5000;
+                        s.lastAudioIn = s.lastAudioIn ? s.lastAudioIn : now;
                     } else if (now >= s.nextStart) {
                         const uint8_t on = kGipPowerOn;
                         SendGipSub(kv.first, kv.second, index, kGipPower, kGipOptInternal, &on, 1);
@@ -2492,9 +2605,16 @@ private:
                         s.nextStart = now + 500;
                     }
                 }
-                if (s.audio == SubDevice::Audio::kStreaming) StreamJack(kv.first, kv.second, index, s, now);
+                if (s.audio == SubDevice::Audio::kStreaming && now > s.lastAudioIn + 1500) {
+                    s.audio = SubDevice::Audio::kOff;
+                    s.headset = false;
+                    printf("  %s JACK %u: nothing from the jack for 1.5 s: headset unplugged? Stopped after %llu "
+                           "packets\n",
+                           Now().c_str(), index, static_cast<unsigned long long>(s.packetsOut));
+                }
             }
         }
+        PumpJackAudio();
     }
 
     bool AudioActive() const {
@@ -2505,44 +2625,103 @@ private:
         return false;
     }
 
-    // One audio packet per 8 ms of sound, on the adapter's audio queue
-    // (gip_send_audio_samples, xone_dongle_prep_packet with queue 2). Paced
-    // by the clock: packets that fall due are sent, and if the loop fell more
-    // than 4 packets behind, the gap is skipped rather than sent in a burst.
-    void StreamJack(uint8_t wcid, Client& c, uint8_t index, SubDevice& s, ULONGLONG now) {
-        const unsigned rate = FormatRate(s.formatOut), channels = FormatChannels(s.formatOut);
-        const unsigned frames = rate * kGipAudioIntervalMs / 1000;
-        uint64_t due = uint64_t(QpcToUs(QpcNow() - s.streamStart) / (kGipAudioIntervalMs * 1000.0)) + 1;
-        if (due > s.packetsOut + 4) {
-            s.lateSkips += due - s.packetsOut - 1;
-            s.packetsOut = due - 1;
+    // One clock for every jack: each 8 ms block of 48 kHz stereo (the test
+    // signal, or the recording) goes to every streaming jack, converted to its
+    // format, as one GIP 0x60 packet on the adapter's audio queue
+    // (gip_send_audio_samples, xone_dongle_prep_packet with queue 2). Paced by
+    // the performance counter: blocks that fall due are sent, and if the loop
+    // fell more than 4 behind, the gap is skipped rather than sent in a burst.
+    void PumpJackAudio() {
+        bool any = false;
+        for (const auto& kv : clients_)
+            for (const auto& sub : kv.second.subs) any = any || sub.second.audio == SubDevice::Audio::kStreaming;
+        if (capture_) capture_->SetTakeOutput(any && !headphonesRecord_.empty() && !jackTest_);
+        if (!any) {
+            if (capture_) capture_->Discard();
+            if (timerRaised_) {
+                timeEndPeriod(1);
+                timerRaised_ = false;
+            }
+            audioStart_ = 0;
+            return;
         }
-        std::vector<uint8_t> pcm(size_t(frames) * channels * 2);
-        while (s.packetsOut < due) {
-            JackTestSignal(s.packetsOut * frames, rate, channels, frames, pcm.data());
-            if (!++s.audioSeq) ++s.audioSeq;  // never 0
-            SendGipFrame(wcid, c, kGipAudioSamples, uint8_t(kGipOptInternal | index), s.audioSeq, pcm.data(),
-                         uint32_t(pcm.size()), 0, kQueueAudio);
-            ++s.packetsOut;
+        if (!timerRaised_) {  // the default timer ticks every 15.6 ms, too coarse for 8 ms packets
+            timeBeginPeriod(1);
+            timerRaised_ = true;
         }
-        if (now >= s.nextReport) {
-            printf("  %s JACK %u: %llu packets sent (%.1f s of sound), %llu skipped as late; %d audio packets from the "
-                   "jack\n",
-                   Now().c_str(), index, static_cast<unsigned long long>(s.packetsOut), s.packetsOut * 0.008,
-                   static_cast<unsigned long long>(s.lateSkips), s.samplesIn);
-            s.nextReport = now + 5000;
+        constexpr unsigned kFrames = 48000 * kGipAudioIntervalMs / 1000;  // 384
+        if (!audioStart_) {
+            audioStart_ = QpcNow();
+            audioBlocks_ = 0;
+        }
+        uint64_t due = uint64_t(QpcToUs(QpcNow() - audioStart_) / (kGipAudioIntervalMs * 1000.0)) + 1;
+        if (due > audioBlocks_ + 4) {
+            audioSkips_ += due - audioBlocks_ - 1;
+            audioBlocks_ = due - 1;
+        }
+        int16_t block[kFrames * 2];
+        std::vector<uint8_t> pcm;
+        while (audioBlocks_ < due) {
+            if (jackTest_) JackTestSignal(audioBlocks_ * kFrames, block, kFrames);
+            else if (capture_) capture_->Read(block, kFrames);
+            else std::fill(block, block + kFrames * 2, int16_t(0));
+            for (auto& kv : clients_)
+                for (auto& sub : kv.second.subs) {
+                    SubDevice& s = sub.second;
+                    if (s.audio != SubDevice::Audio::kStreaming) continue;
+                    ConvertBlock(block, kFrames, s.formatOut, &pcm);
+                    if (!++s.audioSeq) ++s.audioSeq;  // never 0
+                    SendGipFrame(kv.first, kv.second, kGipAudioSamples, uint8_t(kGipOptInternal | sub.first),
+                                 s.audioSeq, pcm.data(), uint32_t(pcm.size()), 0, kQueueAudio);
+                    ++s.packetsOut;
+                }
+            ++audioBlocks_;
+        }
+        ULONGLONG now = GetTickCount64();
+        if (now >= audioReport_) {
+            if (audioReport_)
+                printf("  %s HEADPHONES: %llu blocks sent (%.1f s), %llu skipped as late; recording underflows %d, "
+                       "overflows %d; volume %s\n",
+                       Now().c_str(), static_cast<unsigned long long>(audioBlocks_), audioBlocks_ * 0.008,
+                       static_cast<unsigned long long>(audioSkips_), capture_ ? capture_->Underflows() : 0,
+                       capture_ ? capture_->Overflows() : 0, capture_ ? capture_->VolumeText().c_str() : "-");
+            audioReport_ = now + 10000;
         }
     }
 
-    // The test signal, by sample position from the start of the stream: a
-    // 10 s cycle of 1 s silence, 3 s of 440 Hz at -30 dBFS, 1 s silence, 3 s
-    // of 440 Hz at -20 dBFS, 2 s silence; three cycles, then silence. Each
-    // tone fades in and out over 20 ms so it starts without a click.
-    static void JackTestSignal(uint64_t first, unsigned rate, unsigned channels, unsigned frames, uint8_t* out) {
+    // 8 ms of 48 kHz stereo, as the jack's format wants it: little-endian
+    // 16-bit, resampled linearly and averaged to mono where needed.
+    static void ConvertBlock(const int16_t* src, unsigned frames, uint8_t format, std::vector<uint8_t>* out) {
+        const unsigned rate = FormatRate(format), channels = FormatChannels(format);
+        const unsigned n = rate * kGipAudioIntervalMs / 1000;
+        out->resize(size_t(n) * channels * 2);
+        uint8_t* o = out->data();
+        for (unsigned i = 0; i < n; ++i) {
+            double pos = double(i) * 48000.0 / rate;
+            unsigned a = unsigned(pos);
+            unsigned b = std::min(a + 1, frames - 1);
+            double t = pos - a;
+            double l = src[a * 2] + t * (src[b * 2] - src[a * 2]);
+            double r = src[a * 2 + 1] + t * (src[b * 2 + 1] - src[a * 2 + 1]);
+            int16_t v[2] = {int16_t(std::lround(l)), int16_t(std::lround(r))};
+            if (channels == 1) v[0] = int16_t(std::lround((l + r) / 2));
+            for (unsigned ch = 0; ch < channels; ++ch) {
+                *o++ = uint8_t(v[ch]);
+                *o++ = uint8_t(uint16_t(v[ch]) >> 8);
+            }
+        }
+    }
+
+    // The test signal (--jack-test), 48 kHz stereo, by position from the
+    // start of the stream: a 10 s cycle of 1 s silence, 3 s of 440 Hz at
+    // -30 dBFS, 1 s silence, 3 s of 440 Hz at -20 dBFS, 2 s silence; three
+    // cycles, then silence. Each tone fades in and out over 20 ms.
+    static void JackTestSignal(uint64_t first, int16_t* out, unsigned frames) {
         constexpr double kTwoPi = 6.283185307179586;
+        constexpr unsigned kRate = 48000;
         for (unsigned f = 0; f < frames; ++f) {
             uint64_t n = first + f;
-            double t = double(n) / rate;
+            double t = double(n) / kRate;
             double amp = 0;
             if (t < 30.0) {
                 double c = std::fmod(t, 10.0);
@@ -2559,11 +2738,8 @@ private:
                     amp *= fade;
                 }
             }
-            int16_t v = int16_t(amp * 32767.0 * std::sin(kTwoPi * 440.0 * double(n % (uint64_t(rate) * 10)) / rate));
-            for (unsigned ch = 0; ch < channels; ++ch) {
-                out[(size_t(f) * channels + ch) * 2] = uint8_t(v);
-                out[(size_t(f) * channels + ch) * 2 + 1] = uint8_t(uint16_t(v) >> 8);
-            }
+            int16_t v = int16_t(amp * 32767.0 * std::sin(kTwoPi * 440.0 * double(n % (uint64_t(kRate) * 10)) / kRate));
+            out[f * 2] = out[f * 2 + 1] = v;
         }
     }
 
@@ -2651,7 +2827,7 @@ private:
         const uint8_t caps = kGipExtCapabilities, serial = kGipExtSerialNumber;
         SendGip(wcid, c, kGipExtended, kGipOptInternal, &caps, 1);
         SendGip(wcid, c, kGipExtended, kGipOptInternal, &serial, 1);
-        if (auth_) StartAuth(wcid, c);
+        if (auth_ || headphones_) StartAuth(wcid, c);
         c.test = rumbleTest_;
         c.rumbleStep = rumbleTest_ == RumbleTest::kNone ? -1 : 0;
         c.rumbleAt = GetTickCount64() + 2000;
@@ -3053,6 +3229,14 @@ private:
     bool pairing_ = false;
     RumbleTest rumbleTest_ = RumbleTest::kShort;
     bool auth_ = false, jackTest_ = false;
+    // headphones: the recording, and the one 8 ms clock every jack is fed by
+    bool headphones_ = false;
+    std::wstring headphonesRecord_;  // the controllers' own output; empty: copy the default output
+    std::unique_ptr<loopback::Capture> capture_;
+    LONGLONG audioStart_ = 0;
+    uint64_t audioBlocks_ = 0, audioSkips_ = 0;
+    bool timerRaised_ = false;
+    ULONGLONG audioReport_ = 0;
     int authStarted_ = 0, authOk_ = 0, authFailed_ = 0, decrypted_ = 0;
     // Stage 4
     bool bridge_ = false, synthLoaded_ = false, autoAssign_ = true, slotsChanged_ = false;

@@ -34,6 +34,10 @@ Settings are kept in `%ProgramData%\XboxControllerCustom\gipui.ini`.
   - **Virtual pads:** turn the bridge on or off.
   - **Auto-assign:** give each new controller the first free slot.
   - **Radio statistics.**
+- **Headphones:** sends what Windows plays to every controller's headset jack ([gipdongle's headphones](../gipdongle/README.md#headphones---headphones)).
+  - **through:** the controllers' own output device. Pick one that plays nowhere, such as *Voicemeeter VAIO3 Input* with Voicemeeter Banana. While a headset plays, Windows' output switches to it, so only the headsets have the sound. Windows' volume keys then set the headsets' volume. When the last headset stops, the output goes back.
+  - **Copy: speakers keep playing:** records Windows' default output instead, so the speakers keep playing too.
+  - Next to them: what is being recorded, and whether Windows' output is switched.
 - **Theme:** picks a colour scheme (see [Themes](#themes)).
 - **Show log:** opens the log in a window of its own. It can filter the log and copy it, and it shows errors in its warning colour.
 
@@ -50,7 +54,8 @@ Settings are kept in `%ProgramData%\XboxControllerCustom\gipui.ini`.
   - whether game rumble is passed on;
   - the Xbox button's brightness;
   - the body colour;
-  - rumble tests and power off (or **Forget**, for a controller that is off).
+  - rumble tests and power off (or **Forget**, for a controller that is off);
+  - **Headphones:** whether this controller's jack gets sound, its volume (the ceiling that Windows' volume turns down from) and sidetone, and what the jack is doing.
 - **Deadzones:** inner and outer deadzones for each stick and trigger (below).
 - **Details:**
   - model and USB ID;
@@ -59,6 +64,8 @@ Settings are kept in `%ProgramData%\XboxControllerCustom\gipui.ini`.
   - radio address;
   - slot;
   - how long it has been connected.
+
+**Headset icon.** A controller with a headset in its jack shows headphones in its cell's top right corner. The icon is lit while the headset plays.
 
 **The drawing.** It is our own drawing of an Xbox One controller, with no logo and none of Microsoft's artwork. Its outline and the places of its controls were measured from a photograph of one.
 - **Sticks:** each cap sits centred in its dark ring at rest and moves with the stick. It lights when clicked.

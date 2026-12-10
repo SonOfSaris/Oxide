@@ -33,6 +33,10 @@ build\gipbind.exe microsoft               rem elevated: back to Microsoft's driv
 
 **`radio --jack-test`** also starts the headset jack's audio and plays a quiet test tone ([The headset jack's audio](#the-headset-jacks-audio---jack-test)). It implies `--auth`. Keep the headset off your ears until you know the level.
 
+**`--headphones --device NAME`** (`radio` or `bridge`) sends what Windows plays to every controller's headset jack ([Headphones](#headphones---headphones)). It implies `--auth`.
+- **`--device NAME`:** the controllers' own output, a device that plays nowhere. `NAME` is part of the device's name, for example `VAIO3`. While a controller plays, Windows' output switches to that device, and back afterwards.
+- **`--copy`** instead of `--device`: record Windows' default output as it is. It keeps playing there too.
+
 Two options replace the short rumble test:
 - **`radio --trigger-test`:** the triggers only, at full strength: right trigger, left trigger, right trigger, 1.5 s each.
 - **`radio --motor-check`:** finds dead rumble motors (see [Checking the rumble motors](#checking-the-rumble-motors)).
@@ -171,6 +175,44 @@ Each tone fades in and out over 20 ms.
   `0x04` is the spec's headset-detected flag.
 - **The mic stream:** the jack streams its mic back at the same 125 packets a second, even with no mic attached. Each packet starts with a flow rate of `0x0600` (1,536, the bytes per packet it asks for).
 - **Steady:** 16,875 packets over 135 s, exactly one every 8 ms, with none skipped as late. 17,298 encrypted frames came back from the controller, all decrypted.
+
+## Headphones (`--headphones`)
+
+What Windows plays goes to every controller with headphones in its jack. gipui has the same switch in its top bar. Each jack starts as in [`--jack-test`](#the-headset-jacks-audio---jack-test), with the volume from the controller's settings (30 unless gipui changed it). Then it gets Windows' sound instead of the test tone.
+
+**Where the sound comes from: the controllers' own output device.**
+- **Recording:** gipdongle records the device by WASAPI loopback ([`loopback.h`](loopback.h)). This needs no administrator rights. Loopback copies a device's sound; it does not take it away from the device.
+- **Pick a device that plays nowhere.** With Voicemeeter Banana, *Voicemeeter VAIO3 Input* is one: Banana has no strip for it. A quiet tone played to it showed on none of Banana's meters, inputs or buses. *Voicemeeter Input* and *AUX Input* are Banana strips 4 and 5 and go to A1 and B1, and B1 can carry a microphone too.
+- **The switch:** while any controller plays, that device is Windows' default output for the console and multimedia roles. The communications role is left alone. Apps that follow the default move their sound there, so only the headsets have it. When the last headset stops, the previous default comes back, unless the user picked another device meanwhile.
+- **How it switches:** through `IPolicyConfig`, Windows' own undocumented interface for the default device. Sound settings uses it, and so do EarTrumpet and SoundSwitch. It is the same from Windows 7 to 11.
+- **After a crash:** a marker file, `%ProgramData%\XboxControllerCustom\headphones-output.txt`, holds the switch while it lasts. The next radio start puts the old default back.
+- **What doesn't move:** an app that picked a particular output device, as some games do at launch, keeps playing there.
+
+**Volume.**
+- The recording is taken before the device's volume and mute. This was checked on the FiiO USB DAC and on Voicemeeter's inputs, which all report hardware volume: the recorded level stayed at -37.8 dBFS whether the device's volume was 48% or 100%.
+- So gipdongle applies the device's volume and mute itself. It reads them every 50 ms and eases a change in over about 5 ms, so there is no click.
+- While the switch holds, Windows' volume keys set the headsets' volume. The jack's own speaker volume is the ceiling.
+
+**`--copy`** records Windows' default output and follows it when it changes. Nothing switches, so the speakers keep playing too, and the headsets get the default device's volume.
+
+**Timing.** Recording runs on a thread of its own, resampled linearly to 48 kHz stereo if the device runs at another rate. It keeps 40 to 120 ms of sound in a buffer:
+- **More than that** (the device's clock runs faster than ours): it drops back to 40 ms.
+- **Empty:** silence until 40 ms has built up again.
+- **Nothing playing yet:** while no jack is streaming, nothing is kept.
+
+One 8 ms clock feeds every streaming jack the same block, converted to that jack's format.
+
+**Unplugging.** A jack that sends nothing for 1.5 s is taken as unplugged, and its stream stops. When the last one stops, the default output goes back. Plugging the headset in again makes the jack announce itself again, and it starts over.
+
+**Why not mute the speakers instead?** The first version recorded the speakers themselves and muted them while the controllers played. Loopback still hears a muted device. But any volume key unmutes as it changes the volume. Re-muting within 50 ms still let a little sound out each time: one run needed 50 re-mutes.
+
+**Why not a sound device of our own?** A virtual sound device on Windows is a kernel driver, and 64-bit Windows loads only drivers Microsoft has signed. Scream, the open-source one, is cross-signed with a certificate that expired on 2023-07-06 and carries no timestamp. Windows 10 refused to install it ("considered unsigned, and Code Integrity is enforced"). So we use a device that already exists.
+
+**Tested** on 2026-12-09 with the 1697 controller and VAIO3 ([test 5](../../docs/audio-jack.md#test-5-windows-sound-2026-12-08-and-2026-12-09)):
+- The speakers stayed silent while the headset played.
+- The volume keys set the headset's level.
+- Unplugging the headset gave the speakers Windows' output back within 20 ms of the jack being taken as unplugged. Plugging it in again took it back.
+- 26,271 blocks went out over 210 s, none late, with no underflows or overflows.
 
 ## The bridge (Stage 4)
 
