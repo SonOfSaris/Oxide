@@ -17,6 +17,7 @@
 //   - themes after the major consoles (Theme), for both windows.
 // It needs admin rights (virtual pads, driver switching), so it asks for them.
 // Settings live in %ProgramData%\XboxControllerCustom\gipui.ini.
+// Its icon is gipui.ico, linked in through gipui.rc and made from logo.svg.
 // Drawn with Dear ImGui (MIT, third_party/imgui). See tools/gipui/README.md.
 
 #include "../gipdongle/driver.h"
@@ -2905,6 +2906,14 @@ void RenderSurface(Surface& s, void (*draw)(), UINT syncInterval) {
     s.swap->Present(syncInterval, 0);
 }
 
+// The app's icon, from the exe's own resources (gipui.rc), at the size Windows
+// uses for big icons (taskbar, Alt+Tab) or for small ones (title bar).
+HICON AppIcon(HINSTANCE inst, bool titleBar) {
+    return static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                         GetSystemMetrics(titleBar ? SM_CXSMICON : SM_CXICON),
+                                         GetSystemMetrics(titleBar ? SM_CYSMICON : SM_CYICON), LR_SHARED));
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
@@ -2913,8 +2922,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     LoadConfig();
 
     ImGui_ImplWin32_EnableDpiAwareness();
-    WNDCLASSEXW wc = {sizeof wc, CS_CLASSDC, WndProc, 0, 0, inst, nullptr, LoadCursor(nullptr, IDC_ARROW), nullptr,
-                      nullptr, L"gipui", nullptr};
+    WNDCLASSEXW wc = {sizeof wc, CS_CLASSDC, WndProc, 0, 0, inst, AppIcon(inst, false),
+                      LoadCursor(nullptr, IDC_ARROW), nullptr, nullptr, L"gipui", AppIcon(inst, true)};
     RegisterClassExW(&wc);
     WNDCLASSEXW lc = wc;
     lc.lpfnWndProc = LogWndProc;

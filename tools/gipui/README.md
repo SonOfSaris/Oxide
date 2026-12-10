@@ -102,6 +102,27 @@ Settings are kept in `%ProgramData%\XboxControllerCustom\gipui.ini`.
 
 **Readable text.** Text must keep at least 4.5:1 contrast against buttons, fields and tabs. A theme's own pick that falls short is shaded until it reads.
 
+## The icon
+
+The icon is gipui's own controller drawing on a dark tile. The left half is solid, for the real controller. The right half breaks up into dots, for the virtual one games see. Like the drawing, it uses none of Microsoft's artwork.
+
+**Where it shows:** Explorer, the taskbar, Alt+Tab, and the title bars of both windows.
+
+**The files,** all in `tools/gipui`:
+- `logo.svg`: the drawing.
+- `gipui.ico`: the icon, made from `logo.svg` at 16, 20, 24, 32, 40, 48, 64 and 256 pixels.
+- `gipui.rc`: names the icon as a resource. `tools\build.bat` compiles it and links it into `gipui.exe`.
+- `make-icon.ps1`: makes `gipui.ico` again. It needs Microsoft Edge, which draws each size.
+
+**Changing it.** Edit `logo.svg`, run the script, then build:
+
+```bat
+powershell -ExecutionPolicy Bypass -File tools\gipui\make-icon.ps1
+tools\build.bat
+```
+
+**Small sizes.** Each size is drawn from `logo.svg` itself, not shrunk from a bigger picture. Below about 48 pixels the dots blend into a fade.
+
 ## Which XInput player a slot is
 
 Windows decides the XInput player of each virtual pad. gipui works it out by comparing:

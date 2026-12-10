@@ -43,7 +43,10 @@ if not exist "%IMOBJ%\imgui_impl_dx11.obj" (
     cl /nologo /std:c++17 /W3 /O2 /EHsc /DUNICODE /D_UNICODE /c /I"%IMGUI%" /Fo"%IMOBJ%\\" "%IMGUI%\imgui.cpp" "%IMGUI%\imgui_draw.cpp" "%IMGUI%\imgui_tables.cpp" "%IMGUI%\imgui_widgets.cpp" "%IMGUI%\backends\imgui_impl_win32.cpp" "%IMGUI%\backends\imgui_impl_dx11.cpp"
     if errorlevel 1 exit /b 1
 )
-cl %CFLAGS% /I"%IMGUI%" /I"%IMGUI%\backends" /Fo"%OBJ%\\" /Fe"%OUT%\gipui.exe" "%TOOLS%gipui\gipui.cpp" "%IMOBJ%\imgui.obj" "%IMOBJ%\imgui_draw.obj" "%IMOBJ%\imgui_tables.obj" "%IMOBJ%\imgui_widgets.obj" "%IMOBJ%\imgui_impl_win32.obj" "%IMOBJ%\imgui_impl_dx11.obj" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:"level='requireAdministrator' uiAccess='false'"
+rem gipui's icon (tools\gipui\gipui.rc) is compiled into a .res and linked in.
+rc /nologo /fo "%OBJ%\gipui.res" "%TOOLS%gipui\gipui.rc"
+if errorlevel 1 exit /b 1
+cl %CFLAGS% /I"%IMGUI%" /I"%IMGUI%\backends" /Fo"%OBJ%\\" /Fe"%OUT%\gipui.exe" "%TOOLS%gipui\gipui.cpp" "%OBJ%\gipui.res" "%IMOBJ%\imgui.obj" "%IMOBJ%\imgui_draw.obj" "%IMOBJ%\imgui_tables.obj" "%IMOBJ%\imgui_widgets.obj" "%IMOBJ%\imgui_impl_win32.obj" "%IMOBJ%\imgui_impl_dx11.obj" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:"level='requireAdministrator' uiAccess='false'"
 if errorlevel 1 exit /b 1
 
 echo Built gipmon, gippower, gipsvc, gipctl, gipvpad, gipbind, gipdongle, gipcheck and gipui in %OUT%
