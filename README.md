@@ -20,7 +20,7 @@ All tools build with `tools\build.bat` (Visual Studio 2019+ with C++) into `buil
 | [gipvpad](tools/gipvpad/README.md) | Prototype for Windows' built-in virtual Xbox controller, with rumble forwarding |
 | [gipbind](tools/gipbind/README.md) | Switches the adapter between Microsoft's driver and WinUSB, headlessly, and repairs a stuck adapter without a reboot |
 | [gipdongle](tools/gipdongle/README.md) | Runs the adapter from our own code over WinUSB: firmware, radio and pairing, each controller's session with input, rumble and power off, and the bridge to Windows' virtual controllers (Stages 1–4) |
-| [gipui](tools/gipui/README.md) | A window for our adapter driver: live controller drawings, virtual slots you drag controllers into, and per-controller names, colours and deadzones |
+| [gipui](tools/gipui/README.md) | Oxide, the app: a window for our adapter driver, with live controller drawings, virtual slots you drag controllers into, and per-controller names, colours and deadzones |
 | [gipcheck](tools/gipcheck/README.md) | Shows what games see: logs XInput and Windows.Gaming.Input input, and sends rumble the way a game does |
 
 ## License

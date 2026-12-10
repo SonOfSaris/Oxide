@@ -1,11 +1,13 @@
-# gipui
+# Oxide
 
-gipui is a window for [our own adapter driver](../../docs/dongle-driver-plan.md). It runs the driver from [gipdongle](../gipdongle/README.md) (`tools/gipdongle/driver.h`) on a thread of its own. It shows:
+Oxide is a window for [our own adapter driver](../../docs/dongle-driver-plan.md). It runs the driver from [gipdongle](../gipdongle/README.md) (`tools/gipdongle/driver.h`) on a thread of its own. It shows:
 - every controller, live;
 - the virtual slots games see;
 - each controller's settings.
 
 It is drawn with [Dear ImGui](https://github.com/ocornut/imgui) (MIT; vendored in [third_party/imgui](../../third_party/README.md)) on Direct3D 11.
+
+**Two names.** Oxide is the app's name, and what its windows are titled. `gipui` is its working name: the exe, this folder and the settings file keep it, and the other documents here still call it that.
 
 ## Running it
 
@@ -16,13 +18,13 @@ build\gipui.exe
 
 **It asks for administrator rights.** Two things need them:
 - creating Windows' virtual controllers;
-- switching the adapter's driver, which gipui does by running `gipbind` from the same folder.
+- switching the adapter's driver, which Oxide does by running `gipbind` from the same folder.
 
 Settings are kept in `%ProgramData%\XboxControllerCustom\gipui.ini`.
 
-**Why there.** They used to be in `%LOCALAPPDATA%\XboxControllerCustom\gipui.ini`. Windows gives a program started from a packaged (Store-style) app that app's private copy of `AppData`, so gipui found different settings depending on what had started it. `%ProgramData%` is the same folder for every caller.
+**Why there.** They used to be in `%LOCALAPPDATA%\XboxControllerCustom\gipui.ini`. Windows gives a program started from a packaged (Store-style) app that app's private copy of `AppData`, so Oxide found different settings depending on what had started it. `%ProgramData%` is the same folder for every caller.
 
-**Carrying old settings over.** The first time gipui finds no file in the new place, it reads the old one and saves it to the new place. The old file is left where it was and is not read again.
+**Carrying old settings over.** The first time Oxide finds no file in the new place, it reads the old one and saves it to the new place. The old file is left where it was and is not read again.
 
 ## The window
 
@@ -104,7 +106,7 @@ Settings are kept in `%ProgramData%\XboxControllerCustom\gipui.ini`.
 
 ## The icon
 
-The icon is gipui's own controller drawing on a dark tile. The left half is solid, for the real controller. The right half breaks up into dots, for the virtual one games see. Like the drawing, it uses none of Microsoft's artwork.
+The icon is Oxide's own controller drawing on a dark tile. The left half is solid, for the real controller. The right half breaks up into dots, for the virtual one games see. Like the drawing, it uses none of Microsoft's artwork.
 
 **Where it shows:** Explorer, the taskbar, Alt+Tab, and the title bars of both windows.
 
@@ -125,7 +127,7 @@ tools\build.bat
 
 ## Which XInput player a slot is
 
-Windows decides the XInput player of each virtual pad. gipui works it out by comparing:
+Windows decides the XInput player of each virtual pad. Oxide works it out by comparing:
 - **What the driver last sent the slot's pad:** with deadzones applied.
 - **Every XInput player's state:** read on a thread of its own every 5 ms.
 
@@ -163,7 +165,7 @@ The window never waits for the driver:
 
 **In the top bar.** If a call into Windows' virtual controller DLL does not return within a second, the top bar names it, for example: "driver stuck for 12 s: Windows' CreateController has not returned".
 
-**Closing.** gipui waits at most 5 s for the driver to stop, then exits anyway. It doesn't linger in the background holding the adapter open.
+**Closing.** Oxide waits at most 5 s for the driver to stop, then exits anyway. It doesn't linger in the background holding the adapter open.
 
 ## Results (Windows 10 19045, 2026-12-07)
 
@@ -176,5 +178,5 @@ The window never waits for the driver:
 | Serial numbers (extended command `0x04`) | `02990005062538` (02DD), `02VO0138334711` (02EA) |
 
 **Not measured yet:**
-- **Game rumble:** the round trip from a game through gipui.
+- **Game rumble:** the round trip from a game through Oxide.
 - **Latency:** the driver records it and prints it in the log when it stops, but no figures have been written down.

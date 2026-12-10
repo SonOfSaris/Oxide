@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 //
-// gipui: a window for our own Xbox Wireless Adapter driver. It runs the driver
-// (tools/gipdongle/driver.h) on a worker thread and shows:
+// gipui: the app named Oxide on screen, a window for our own Xbox Wireless
+// Adapter driver. (gipui is its working name, kept by the exe, this source and
+// the settings file.) It runs the driver (tools/gipdongle/driver.h) on a
+// worker thread and shows:
 //   - along the top: which driver the adapter is on, switching between WinUSB
 //     and Microsoft's driver (through gipbind), starting and stopping ours,
 //     pairing, and the virtual pad options;
@@ -2863,7 +2865,7 @@ bool ShowLogWindow(HINSTANCE inst) {
         int h = std::min(int(640 * scale), int(wa.bottom - wa.top));
         int x = std::clamp(int(mr.right) - w - int(40 * scale), int(wa.left), int(wa.right) - w);
         int y = std::clamp(int(mr.top) + int(80 * scale), int(wa.top), int(wa.bottom) - h);
-        g_logWin.hwnd = CreateWindowW(L"gipui-log", L"Log - Xbox Controller Custom", WS_OVERLAPPEDWINDOW, x, y, w, h,
+        g_logWin.hwnd = CreateWindowW(L"gipui-log", L"Log - Oxide", WS_OVERLAPPEDWINDOW, x, y, w, h,
                                       nullptr, nullptr, inst, nullptr);
         if (!g_logWin.hwnd) return false;
         ThemeTitleBar(g_logWin.hwnd, T());
@@ -2929,11 +2931,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     lc.lpfnWndProc = LogWndProc;
     lc.lpszClassName = L"gipui-log";
     RegisterClassExW(&lc);
-    HWND hwnd = CreateWindowW(L"gipui", L"Xbox Controller Custom - adapter driver", WS_OVERLAPPEDWINDOW, 80, 60, 1600,
+    HWND hwnd = CreateWindowW(L"gipui", L"Oxide - adapter driver", WS_OVERLAPPEDWINDOW, 80, 60, 1600,
                               1000, nullptr, nullptr, inst, nullptr);
     g_main.hwnd = hwnd;
     if (!CreateDevice(hwnd)) {
-        MessageBoxW(nullptr, L"Direct3D 11 could not start.", L"gipui", MB_ICONERROR);
+        MessageBoxW(nullptr, L"Direct3D 11 could not start.", L"Oxide", MB_ICONERROR);
         return 1;
     }
     {  // 1600 x 1000 at 100%, scaled, but never bigger than the screen's work area

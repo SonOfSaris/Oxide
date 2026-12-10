@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <title>Xbox Controller Custom</title>
+  <title>Oxide</title>
   <!-- The app's logo: gipui's own controller drawing, half solid (the real controller)
        and half dots (the virtual one games see). gipui.ico is made from this file by
        make-icon.ps1. The pad is drawn on gipui's 300 x 212 grid and placed by the transform. -->
