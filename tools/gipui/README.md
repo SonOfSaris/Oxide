@@ -113,7 +113,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 
 ## The icon
 
-The icon is Oxide's own controller drawing on a dark tile. The left half is solid, for the real controller. The right half breaks up into dots, for the virtual one games see. The dots run from rust to the green of weathered copper, after the name. Like the drawing, it uses none of Microsoft's artwork.
+The icon is Oxide's own controller drawing on a white tile, in a glossy style. The left half is solid black, for the real controller. The right half is circuit traces, for the virtual one games see. The traces run from rust to the green of weathered copper, after the name. Like the drawing, it uses none of Microsoft's artwork.
 
 **Where it shows:** Explorer, the taskbar, Alt+Tab, and the title bars of both windows.
 
@@ -130,7 +130,7 @@ powershell -ExecutionPolicy Bypass -File tools\gipui\make-icon.ps1
 tools\build.bat
 ```
 
-**Small sizes.** Each size is drawn from `logo.svg` itself, not shrunk from a bigger picture. Below about 48 pixels the dots blend into a fade.
+**Small sizes.** Each size is drawn from `logo.svg` itself, not shrunk from a bigger picture. Below about 32 pixels the traces blend into a tint of their colours.
 
 ## Which XInput player a slot is
 
