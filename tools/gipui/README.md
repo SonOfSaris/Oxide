@@ -28,6 +28,13 @@ Settings are kept in `%ProgramData%\XboxControllerCustom\gipui.ini`.
 
 ## The window
 
+**Title:** the name, a controller symbol, then what is going on:
+- `Oxide 🎮 2 Connected`: how many controllers are connected now.
+- `Oxide 🎮 Ready`: none connected, and our driver is running.
+- `Oxide 🎮 Stopped`: none connected, and our driver is not running. It says this while the driver is starting or stopping too.
+
+The title keeps up while the window is minimized, so the taskbar shows it. The log window is titled `Log - Oxide`.
+
 **Top bar:**
 - **Adapter:** which driver the adapter is on, with buttons to switch between WinUSB and Microsoft's driver.
 - **Our driver:**

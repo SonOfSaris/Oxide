@@ -1361,6 +1361,7 @@ struct Ui {
     std::vector<std::string> log;  // everything printed, newest last
     size_t logSeen = 0;
     bool logOpen = false, logFollow = true;
+    size_t connected = 0;  // controllers connected, as last counted (for the title)
     char logFilter[96] = {};
     std::map<Mac, std::array<char, 64>> nameEdits;
     Mac customize = {};          // the controller in the Customize dialog
@@ -2573,11 +2574,20 @@ void DrawTopBar(const RadioView& rv, bool running) {
     DrawHeadphonesBar(rv, running);
 }
 
+// The main window's title: the app's name, a controller symbol, then how many
+// controllers are connected. With none connected, whether our driver is running.
+std::wstring MainTitle(DriverHost::State st, size_t connected) {
+    const std::wstring name = L"Oxide \U0001F3AE ";
+    if (connected) return name + std::to_wstring(connected) + L" Connected";
+    return name + (st == DriverHost::State::kRunning ? L"Ready" : L"Stopped");
+}
+
 void DrawUi() {
     RadioView rv;
     std::vector<ControllerView> cs;
     std::array<SlotView, kSlots> sv = {};
     bool running = g_driver.Snapshot(&rv, &cs, &sv);
+    g_ui.connected = cs.size();
     if (running) {
         // Remember models and the slots auto-assign filled in.
         bool changed = false;
@@ -2908,6 +2918,25 @@ void RenderSurface(Surface& s, void (*draw)(), UINT syncInterval) {
     s.swap->Present(syncInterval, 0);
 }
 
+// Puts the current title on the main window, when it has changed. `drawn` says
+// DrawUi ran this frame and counted the controllers. It does not run while the
+// window is minimized, which is when the taskbar shows the title, so they are
+// counted here then.
+void ShowMainTitle(bool drawn) {
+    if (!drawn) {
+        RadioView rv;
+        std::vector<ControllerView> cs;
+        std::array<SlotView, kSlots> sv = {};
+        g_driver.Snapshot(&rv, &cs, &sv);
+        g_ui.connected = cs.size();
+    }
+    static std::wstring shown;
+    const std::wstring title = MainTitle(g_driver.state(), g_ui.connected);
+    if (title == shown) return;
+    shown = title;
+    SetWindowTextW(g_main.hwnd, title.c_str());
+}
+
 // The app's icon, from the exe's own resources (gipui.rc), at the size Windows
 // uses for big icons (taskbar, Alt+Tab) or for small ones (title bar).
 HICON AppIcon(HINSTANCE inst, bool titleBar) {
@@ -2931,8 +2960,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     lc.lpfnWndProc = LogWndProc;
     lc.lpszClassName = L"gipui-log";
     RegisterClassExW(&lc);
-    HWND hwnd = CreateWindowW(L"gipui", L"Oxide - adapter driver", WS_OVERLAPPEDWINDOW, 80, 60, 1600,
-                              1000, nullptr, nullptr, inst, nullptr);
+    HWND hwnd = CreateWindowW(L"gipui", MainTitle(DriverHost::State::kStopped, 0).c_str(), WS_OVERLAPPEDWINDOW, 80, 60,
+                              1600, 1000, nullptr, nullptr, inst, nullptr);
     g_main.hwnd = hwnd;
     if (!CreateDevice(hwnd)) {
         MessageBoxW(nullptr, L"Direct3D 11 could not start.", L"Oxide", MB_ICONERROR);
@@ -2985,6 +3014,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         if (drawMain) RenderSurface(g_main, DrawUi, 1);  // vsync paces the loop
         if (drawLog) RenderSurface(g_logWin, DrawLogWindow, drawMain ? 0 : 1);
         if (!drawMain && !drawLog) Sleep(50);  // both minimized: nothing to draw
+        ShowMainTitle(drawMain);
     }
 
     g_driver.RequestStop(false);
