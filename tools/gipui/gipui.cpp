@@ -323,13 +323,13 @@ private:
         radio.SetAutoAssign(o.autoAssign);
         if (o.bridge) radio.SetBridge(true);
         if (o.headphones) radio.SetHeadphones(true, o.headphonesDevice, o.headphonesCopy);
-        if (radio.Init() && radio.TogglePairing(true)) {
+        if (radio.Init()) {  // pairing waits for Pair or the adapter's button
             {
                 std::lock_guard<std::mutex> lock(mu_);
                 radio_ = &radio;
             }
             state_ = State::kRunning;
-            printf("Driver running. Turn a controller on.\n");
+            printf("Driver running. Turn a controller on; to pair a new one, press Pair (or the adapter's button).\n");
             Message m;
             while (!stop_) {
                 bool got = inbox_.Pop(&m, radio.AudioPending() ? 1 : radio.RumblePending() ? 2 : 20);

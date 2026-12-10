@@ -30,7 +30,7 @@ Settings are kept in `%ProgramData%\XboxControllerCustom\gipui.ini`.
 - **Adapter:** which driver the adapter is on, with buttons to switch between WinUSB and Microsoft's driver.
 - **Our driver:**
   - **Start**, **Stop**, and **Stop and turn controllers off**.
-  - **Pair (60 s)**.
+  - **Pair (60 s)**: lets a new controller pair, as the adapter's own button does. Starting the driver does not pair.
   - **Virtual pads:** turn the bridge on or off.
   - **Auto-assign:** give each new controller the first free slot.
   - **Radio statistics.**
