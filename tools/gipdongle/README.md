@@ -66,9 +66,9 @@ The other gipdongle commands need no administrator rights of their own; only the
    - calibrate the crystal from EFUSE;
    - set the MAC address and BSSID, and the idle time that keeps quiet controllers connected;
    - calibrate the radio;
-   - try 12 channels (2.4 GHz 1/6/11, 5 GHz 36–48 and 149–165), and pick the first one with the highest transmit power from EFUSE;
+   - try 12 channels (2.4 GHz 1/6/11, 5 GHz 36–48 and 149–165), and pick the first one with the highest transmit power from EFUSE, unless a controller last connected on another channel: then start on that one (see [Channels](#channels));
    - restore normal traffic routing, and start the beacon.
-2. **Pairing on for 60 s.** The beacon's pairing flag is set and the LED blinks. While no controller is connected, the radio moves to the next channel every 2 s, as xone does.
+2. **Pairing on for 60 s.** The beacon's pairing flag is set and the LED blinks. The radio stays on its channel; xone also hops channels while pairing, and this driver doesn't (see [Channels](#channels)). gipui does not pair at start; Pair or the adapter's button does.
 3. **Two reader threads.** One reads chip events on bulk IN `0x85`, and one reads received 802.11 frames on bulk IN `0x84`. The main thread handles both and does all the sending:
    - **Pair button** (event `0x04`): turn pairing on.
    - **Association request** addressed to this adapter: give the controller a client slot (WCID), register it with Microsoft's firmware, and answer. xone ignores a repeat request from a controller that already has a slot. gipdongle answers it again, logs it, and starts a fresh session. It also logs a data frame whose slot does not match its sender, then handles it by sender address. Both were added after one run in which a controller connected but never sent a GIP packet; neither has happened since.
@@ -76,6 +76,20 @@ The other gipdongle commands need no administrator rights of their own; only the
    - **Client lost** (event `0x0e`) or **disassociation:** free the slot.
    - **QoS data from a client:** one or more GIP packets, handled as the next section describes.
 4. **At the end** it sends every controller GIP power off and waits up to 5 s for them to leave. It then releases the clients, ends pairing, turns the LED off and prints a summary.
+
+### Channels
+
+**One channel, remembered.** The radio picks its channel at start and never changes it. The channel where a controller last connects is saved in `%ProgramData%\XboxControllerCustom\radio-channel.txt`, shared by gipui and gipdongle. The next start uses it instead of the chip's own pick.
+
+**Why not xone's hopping.** While pairing with no controller connected, xone moves to the next channel every 2 s, so that controllers waiting on another channel are found. But a controller comes back to the adapter on the channel where it last connected, so the hopping leaves controllers on different channels from one start to the next. On 2026-12-10:
+- **The cause:** an earlier pairing scan had left the controller on channel 40. The radio's own pick is channel 36 at every start (36 and 40 tie on EFUSE power, and the first wins).
+- **Oxide** started on 36 without pairing, and no controller connected for 2 minutes. It may have been switched on late.
+- **A gipdongle run** with pairing on hopped to 40, and the controller connected 1 s later. With pairing then off, it reconnected on 40 in 4 s.
+- **Remembered channel set to 44,** where the controller had never been: the radio started on 44, and the controller connected there 18 s after it was switched on, without its pair button, while pairing was on. So controllers do search other channels.
+- **Oxide** then started on 44, with pairing off, and the controller connected and stayed through a play session.
+- **Not tested:** whether a controller finds an adapter on a new channel with pairing off. A remembered channel means it never has to.
+
+**Other adapters.** The radio answers an association request only if it is addressed to this adapter's address, so a controller paired to another adapter or a console is never taken. While pairing is off, the beacon's pairing flag is off too, and controllers in their own pairing mode pass it by. Other adapters in range are not looked for: the channel choice is EFUSE power only, as in xone. Microsoft's driver, by our [feasibility notes](../../docs/feasibility.md), also moves channel under interference.
 
 ## The GIP session (Stage 3)
 

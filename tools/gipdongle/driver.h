@@ -240,7 +240,6 @@ constexpr uint8_t kGipLedOn = 0x01;
 
 constexpr int kMaxClients = 16;  // WCIDs 1..16
 constexpr ULONGLONG kPairingMs = 60000;
-constexpr ULONGLONG kPairScanMs = 2000;
 
 // LED-related registers, read back after LED commands as evidence.
 constexpr uint32_t kLedRegs[] = {0x0770, 0x0774, 0x077c, 0x0780, 0x0784, 0x0788, 0x078c, 0x0790, 0x102c};
@@ -1140,6 +1139,34 @@ struct SlotView {
     int reportsSent = 0, reportsFailed = 0;
     uint8_t sent[14] = {};  // the report the pad was last sent
 };
+// The channel where a controller last connected, kept for the next start in
+// %ProgramData%\XboxControllerCustom\radio-channel.txt (gipui and gipdongle
+// share it). A controller comes back on the channel it last used, so the
+// radio starts there; 0 when none is saved.
+inline std::wstring ChannelFile() {
+    wchar_t base[MAX_PATH] = {};
+    GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH);
+    std::wstring dir = std::wstring(base) + L"\\XboxControllerCustom";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\radio-channel.txt";
+}
+
+inline int LoadSavedChannel() {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, ChannelFile().c_str(), L"r") != 0 || !f) return 0;
+    int ch = 0;
+    if (fscanf_s(f, "%d", &ch) != 1) ch = 0;
+    fclose(f);
+    return ch;
+}
+
+inline bool SaveChannel(int ch) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, ChannelFile().c_str(), L"w") != 0 || !f) return false;
+    bool ok = fprintf(f, "%d\n", ch) > 0;
+    return fclose(f) == 0 && ok;
+}
+
 struct RadioView {
     bool up = false, pairing = false, bridge = false, autoAssign = true;
     Mac addr = {};
@@ -1529,7 +1556,7 @@ public:
                Step("beacon", SetPairing(false));
     }
 
-    // xone_dongle_pairing_handler: beacon flag, LED, 60 s window, channel scan.
+    // xone_dongle_pairing_handler: beacon flag, LED and a 60 s window (without its channel scan; see Tick).
     bool TogglePairing(bool enable) {
         if (pairing_ == enable) return true;
         if (!SetPairing(enable)) return false;
@@ -1537,38 +1564,23 @@ public:
         if (!d_.SetLed(led)) return false;
         pairing_ = enable;
         ULONGLONG now = GetTickCount64();
-        if (enable) {
-            lastWlanRx_ = now;
-            scanIdx_ = current_;
-            pairingEnds_ = now + kPairingMs;
-            nextScan_ = now + kPairScanMs;
-        }
+        if (enable) pairingEnds_ = now + kPairingMs;
         printf("  %s pairing %s (LED %s)\n", Now().c_str(), enable ? "ON for 60 s" : "off",
                led == kLedBlink ? "blinking" : led == kLedOn ? "on" : "off");
         return true;
     }
 
-    // Pairing timeout and xone's pairing scan: while pairing with no client, hop to
-    // the next channel every 2 s unless a frame arrived recently.
+    // Pairing timeout. Unlike xone, the radio never changes channel while
+    // pairing: xone hops every 2 s while no controller is connected, so that
+    // controllers waiting on another channel are found, but the hopping is
+    // what scatters them, since each one comes back on the channel it last
+    // used. Here the radio starts on the channel a controller last connected
+    // on (InitChannels) and stays there.
     void Tick() {
         ULONGLONG now = GetTickCount64();
         for (auto& kv : clients_) RumbleStep(kv.first, kv.second, now);
         if (jackTest_ || headphones_ || AudioActive()) JackTick();
-        if (!pairing_) return;
-        if (now >= pairingEnds_) {
-            TogglePairing(false);
-            return;
-        }
-        if (now < nextScan_) return;
-        nextScan_ = now + kPairScanMs;
-        if (!clients_.empty() || now < lastWlanRx_ + kPairScanMs) return;
-        int next = (scanIdx_ + 1) % kNumChannels;
-        if (SwitchChannel(channels_[next])) {
-            current_ = next;
-            ++channelHops_;
-        }
-        scanIdx_ = next;
-        lastWlanRx_ = now;
+        if (pairing_ && now >= pairingEnds_) TogglePairing(false);
     }
 
     // xone_dongle_process_message
@@ -1584,7 +1596,6 @@ public:
         switch (evt) {
         case kEvtButton:
             printf("  %s EVENT: pair button pressed%s\n", Now().c_str(), pairing_ ? " (pairing is already on)" : "");
-            if (pairing_) lastWlanRx_ = GetTickCount64();
             TogglePairing(true);
             return;
         case kEvtPacketRx:
@@ -1640,7 +1651,7 @@ public:
     }
 
     void PrintSummary() const {
-        printf("Summary:\n  channel %u, %d channel hops while pairing\n", channels_[current_].index, channelHops_);
+        printf("Summary:\n  channel %u\n", channels_[current_].index);
         printf("  clients connected now: %zu; associations accepted: %d, repeated: %d\n", clients_.size(),
                associations_, reassociations_);
         for (const auto& kv : gipCounts_)
@@ -1873,7 +1884,15 @@ private:
         }
         printf("\n");
         if (current_ < 0) current_ = kNumChannels - 1;
-        printf("  %-32s %u\n", "chosen channel", channels_[current_].index);
+        const int pick = current_;
+        savedChannel_ = LoadSavedChannel();
+        for (int i = 0; i < kNumChannels; ++i)
+            if (savedChannel_ && channels_[i].index == savedChannel_) current_ = i;
+        if (current_ != pick)
+            printf("  %-32s %u (where a controller last connected; the chip's own pick is %u)\n", "chosen channel",
+                   channels_[current_].index, channels_[pick].index);
+        else
+            printf("  %-32s %u\n", "chosen channel", channels_[current_].index);
         Channel& c = channels_[current_];
         if (!d_.Write(kRxFiltrCfg, kRxFilterNormal)) return false;
         c.scan = true;
@@ -1964,9 +1983,14 @@ private:
         const uint8_t add[8] = {uint8_t(wcid - 1), 0x00, 0x00, 0x00, 0x40, 0x1f, 0x00, 0x00};
         bool ok = d_.WriteBurst(kWcidAddrBase + uint32_t(wcid) * 8, addr, 6) && SendMs(kMsAddClient, add, sizeof add) &&
                   SendWlan(resp) && (pairing_ || d_.SetLed(kLedOn));
-        printf("  %s ASSOCIATION from %s -> wcid %d: %s\n", Now().c_str(), MacText(addr).c_str(), wcid,
-               ok ? "accepted" : ("FAILED: " + Err()).c_str());
+        printf("  %s ASSOCIATION from %s -> wcid %d, channel %u: %s\n", Now().c_str(), MacText(addr).c_str(), wcid,
+               channels_[current_].index, ok ? "accepted" : ("FAILED: " + Err()).c_str());
         if (!ok) return;
+        if (channels_[current_].index != savedChannel_) {  // where it comes back next time
+            savedChannel_ = channels_[current_].index;
+            printf("  %s channel %u %s\n", Now().c_str(), savedChannel_,
+                   SaveChannel(savedChannel_) ? "remembered for the next start" : "could not be saved for the next start");
+        }
         if (again) {
             DetachClient(uint8_t(wcid), clients_[uint8_t(wcid)]);  // the fresh session attaches again
             // The fresh session starts unencrypted: a session key left in the
@@ -2058,7 +2082,6 @@ private:
                 ++otherFrames_;
                 return;
             }
-            if (pairing_) lastWlanRx_ = GetTickCount64();
             return AddClient(addr2);
         }
         case kFcDisassoc:
@@ -2067,7 +2090,6 @@ private:
         case kFcReserved:
             if (bodyLen < 2 || body[0] != kWlanReserved) return;
             if (body[1] == kClientPairReq) {
-                if (pairing_) lastWlanRx_ = GetTickCount64();
                 return PairClient(addr2);
             }
             if (body[1] == kClientEnableEncryption && wcid) return EnableEncryption(wcid);
@@ -2280,7 +2302,6 @@ private:
             wcid = byAddr->first;
             it = byAddr;
         }
-        if (pairing_) lastWlanRx_ = GetTickCount64();
         if (fc & kFcProtected) {
             // With the session key in its WCID table the chip decrypts the
             // frame and strips the CCMP header and MIC before we see it.
@@ -3259,13 +3280,13 @@ private:
     LONGLONG rxQpc_ = 0;
     std::vector<double> inputLatencyUs_, sendReportUs_, rumbleLatencyUs_;
     int rumblesForwarded_ = 0, padsCreated_ = 0;
-    int scanIdx_ = 0;
-    ULONGLONG lastWlanRx_ = 0, pairingEnds_ = 0, nextScan_ = 0;
+    ULONGLONG pairingEnds_ = 0;
+    int savedChannel_ = 0;  // radio-channel.txt as read at start or last written
     std::map<uint8_t, Client> clients_;  // by wcid
     std::map<uint8_t, int> gipCounts_;
     std::map<std::pair<uint8_t, uint8_t>, int> subCounts_;  // (expansion index, command) -> packets
     std::map<uint32_t, int> otherEvents_;
-    int associations_ = 0, channelHops_ = 0, encrypted_ = 0, otherFrames_ = 0, truncated_ = 0, lostEmpty_ = 0;
+    int associations_ = 0, encrypted_ = 0, otherFrames_ = 0, truncated_ = 0, lostEmpty_ = 0;
     int gipSent_ = 0, slotMismatches_ = 0, reassociations_ = 0;
 };
 
