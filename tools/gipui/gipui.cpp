@@ -6,7 +6,8 @@
 // worker thread and shows:
 //   - along the top: which driver the adapter is on, switching between WinUSB
 //     and Microsoft's driver (through gipbind), starting and stopping ours,
-//     pairing, and the virtual pad options;
+//     pairing, and the virtual pad options, with the logo and the name at the
+//     right;
 //   - a row of virtual slots, each one of Windows' built-in virtual Xbox
 //     controllers, showing what games see from it (its live XInput state) and
 //     the controller plugged into it. Drag between slots to swap;
@@ -2451,7 +2452,40 @@ void DrawHeadphonesBar(const RadioView& rv, bool running) {
     }
 }
 
+// The app's logo as a texture `height` pixels tall, and its width (defined with
+// the Direct3D code below). 0 if there is none.
+ImTextureID LogoTexture(int height, int* width);
+
+// The font for the name beside the logo: Segoe UI Semibold when Windows has it
+// (CreateUiContext loads it second), otherwise the window's own font.
+ImFont* MarkFont() {
+    const ImVector<ImFont*>& fonts = ImGui::GetIO().Fonts->Fonts;
+    return fonts.Size > 1 ? fonts[1] : ImGui::GetFont();
+}
+
+// Draws the logo and the name in the window's top right corner, as tall as the
+// top bar's first two rows, and returns the width they take. Call it with the
+// cursor at the top bar's first row.
+float DrawBrand() {
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float h = std::floor(ImGui::GetFrameHeight() * 2 + style.ItemSpacing.y);
+    const float top = std::floor(ImGui::GetCursorScreenPos().y);
+    const float right = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - style.WindowPadding.x;
+    ImFont* font = MarkFont();
+    const float size = std::floor(ImGui::GetFontSize() * 1.9f);
+    const ImVec2 text = font->CalcTextSizeA(size, FLT_MAX, 0, "Oxide");
+    int logoW = 0;
+    const ImTextureID logo = LogoTexture(int(h), &logoW);
+    const float gap = logo ? std::floor(style.ItemSpacing.x * 1.25f) : 0;
+    const float textX = std::floor(right - text.x), x = textX - gap - float(logoW);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (logo) dl->AddImage(logo, ImVec2(x, top), ImVec2(x + float(logoW), top + h));  // pixel for pixel
+    dl->AddText(font, size, ImVec2(textX, std::floor(top + (h - text.y) / 2)), ImGui::GetColorU32(ImGuiCol_Text), "Oxide");
+    return right - x;
+}
+
 void DrawTopBar(const RadioView& rv, bool running) {
+    const float brandW = DrawBrand();
     AdapterStatus a;
     {
         std::lock_guard<std::mutex> lock(g_adapterMu);
@@ -2492,7 +2526,7 @@ void DrawTopBar(const RadioView& rv, bool running) {
     const float tw = ImGui::CalcTextSize(themeLabel.c_str(), nullptr, true).x + style.FramePadding.x * 2;
     ImGui::SameLine();
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
-                         std::max(0.0f, ImGui::GetContentRegionAvail().x - bw - tw - style.ItemSpacing.x));
+                         std::max(0.0f, ImGui::GetContentRegionAvail().x - bw - tw - style.ItemSpacing.x * 3 - brandW));
     if (ImGui::Button(themeLabel.c_str())) ImGui::OpenPopup("themes");
     DrawThemeMenu(ImGui::GetItemRectMax());
     ImGui::SameLine();
@@ -2714,6 +2748,128 @@ struct Surface {
 
 Surface g_main, g_logWin;
 
+// The logo for the window: the icon's 256-pixel picture (gipui.rc), cropped to
+// the drawing and scaled to the height asked for. One texture, remade when the
+// height changes (a move to a screen with another scale).
+struct Logo {
+    std::vector<uint32_t> art;  // BGRA, opacity not multiplied in; empty: no icon
+    int w = 0, h = 0;
+    bool tried = false;
+    ID3D11ShaderResourceView* srv = nullptr;
+    int texW = 0, texH = 0;
+};
+Logo g_logo;
+
+void LoadLogoArt() {
+    g_logo.tried = true;
+    HICON icon = static_cast<HICON>(
+        LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, 256, 256, LR_DEFAULTCOLOR));
+    ICONINFO info = {};
+    if (!icon || !GetIconInfo(icon, &info)) {
+        if (icon) DestroyIcon(icon);
+        return;
+    }
+    BITMAP bm = {};
+    GetObjectW(info.hbmColor, sizeof bm, &bm);
+    const int w = bm.bmWidth, h = bm.bmHeight;
+    std::vector<uint32_t> px(size_t(w) * size_t(h));
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;  // top row first
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    HDC dc = GetDC(nullptr);
+    const int got = w > 0 && h > 0 ? GetDIBits(dc, info.hbmColor, 0, UINT(h), px.data(), &bi, DIB_RGB_COLORS) : 0;
+    ReleaseDC(nullptr, dc);
+    if (info.hbmColor) DeleteObject(info.hbmColor);
+    if (info.hbmMask) DeleteObject(info.hbmMask);
+    DestroyIcon(icon);
+    if (got != h) return;
+    // Keep only the box around what shows; the icon is square, the drawing is not.
+    int x0 = w, y0 = h, x1 = -1, y1 = -1;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            if ((px[size_t(y) * size_t(w) + size_t(x)] >> 24) >= 6) {
+                x0 = std::min(x0, x);
+                x1 = std::max(x1, x);
+                y0 = std::min(y0, y);
+                y1 = std::max(y1, y);
+            }
+    if (x1 < x0) return;
+    g_logo.w = x1 - x0 + 1;
+    g_logo.h = y1 - y0 + 1;
+    g_logo.art.resize(size_t(g_logo.w) * size_t(g_logo.h));
+    for (int y = 0; y < g_logo.h; ++y)
+        memcpy(&g_logo.art[size_t(y) * size_t(g_logo.w)], &px[size_t(y + y0) * size_t(w) + size_t(x0)],
+               size_t(g_logo.w) * 4);
+}
+
+// Scales BGRA pixels by averaging every source pixel that a target pixel covers.
+// ImGui's own sampler blends only the four nearest, which looks rough when a
+// picture shrinks this far. Colour is weighted by opacity, so clear pixels
+// don't darken the edges.
+std::vector<uint32_t> ScalePixels(const std::vector<uint32_t>& src, int sw, int sh, int dw, int dh) {
+    std::vector<uint32_t> out(size_t(dw) * size_t(dh));
+    const double fx = double(sw) / dw, fy = double(sh) / dh;
+    for (int y = 0; y < dh; ++y) {
+        const double ya = y * fy, yb = (y + 1) * fy;
+        for (int x = 0; x < dw; ++x) {
+            const double xa = x * fx, xb = (x + 1) * fx;
+            double sum[4] = {}, area = 0;  // blue, green and red times opacity; opacity
+            for (int sy = int(ya); sy < sh && sy < yb; ++sy) {
+                const double wy = std::min(yb, sy + 1.0) - std::max(ya, double(sy));
+                for (int sx = int(xa); sx < sw && sx < xb; ++sx) {
+                    const double wgt = wy * (std::min(xb, sx + 1.0) - std::max(xa, double(sx)));
+                    const uint32_t p = src[size_t(sy) * size_t(sw) + size_t(sx)];
+                    const double a = (p >> 24) * wgt;
+                    sum[0] += (p & 0xFF) * a;
+                    sum[1] += ((p >> 8) & 0xFF) * a;
+                    sum[2] += ((p >> 16) & 0xFF) * a;
+                    sum[3] += a;
+                    area += wgt;
+                }
+            }
+            if (sum[3] <= 0 || area <= 0) continue;
+            const auto channel = [&](int i) { return uint32_t(std::lround(sum[i] / sum[3])); };
+            out[size_t(y) * size_t(dw) + size_t(x)] =
+                channel(0) | channel(1) << 8 | channel(2) << 16 | uint32_t(std::lround(sum[3] / area)) << 24;
+        }
+    }
+    return out;
+}
+
+ImTextureID LogoTexture(int height, int* width) {
+    Logo& l = g_logo;
+    if (!l.tried) LoadLogoArt();
+    if (l.art.empty() || height <= 0 || !g_device) return 0;
+    if (l.texH != height) {
+        if (l.srv) l.srv->Release();
+        l.srv = nullptr;
+        l.texH = height;  // also when it fails, so a failure is not tried again every frame
+        l.texW = std::max(1, int(std::lround(double(l.w) * height / l.h)));
+        const std::vector<uint32_t> px = ScalePixels(l.art, l.w, l.h, l.texW, height);
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = UINT(l.texW);
+        td.Height = UINT(height);
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA init = {px.data(), UINT(l.texW) * 4, 0};
+        ID3D11Texture2D* tex = nullptr;
+        if (SUCCEEDED(g_device->CreateTexture2D(&td, &init, &tex))) {
+            g_device->CreateShaderResourceView(tex, nullptr, &l.srv);
+            tex->Release();
+        }
+    }
+    if (!l.srv) return 0;
+    *width = l.texW;
+    return ImTextureID(reinterpret_cast<uintptr_t>(l.srv));
+}
+
 DXGI_SWAP_CHAIN_DESC SwapDesc(HWND hwnd) {
     DXGI_SWAP_CHAIN_DESC sd = {};
     sd.BufferCount = 2;
@@ -2796,8 +2952,12 @@ ImGuiContext* CreateUiContext(HWND hwnd) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    if (GetFileAttributesW(L"C:\\Windows\\Fonts\\segoeui.ttf") != INVALID_FILE_ATTRIBUTES)
+    if (GetFileAttributesW(L"C:\\Windows\\Fonts\\segoeui.ttf") != INVALID_FILE_ATTRIBUTES) {
         io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 17.0f);
+        // second: the name beside the logo (MarkFont)
+        if (GetFileAttributesW(L"C:\\Windows\\Fonts\\seguisb.ttf") != INVALID_FILE_ATTRIBUTES)
+            io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\seguisb.ttf", 17.0f);
+    }
     SetupStyle(ImGui_ImplWin32_GetDpiScaleForHwnd(hwnd));
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_device, g_context);
@@ -3027,6 +3187,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     DestroyUiContext(g_main);
     ReleaseSurface(g_logWin);
     ReleaseSurface(g_main);
+    if (g_logo.srv) g_logo.srv->Release();
     if (g_context) g_context->Release();
     if (g_device) g_device->Release();
     if (g_logWin.hwnd) DestroyWindow(g_logWin.hwnd);

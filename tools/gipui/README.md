@@ -35,6 +35,8 @@ Settings are kept in `%ProgramData%\XboxControllerCustom\gipui.ini`.
 
 The title keeps up while the window is minimized, so the taskbar shows it. The log window is titled `Log - Oxide`.
 
+**Top right corner:** the logo and the name, as tall as the top bar's first two rows. The logo is the icon's largest picture, scaled down by gipui itself so that it stays sharp; the name is in Segoe UI Semibold.
+
 **Top bar:**
 - **Adapter:** which driver the adapter is on, with buttons to switch between WinUSB and Microsoft's driver.
 - **Our driver:**
