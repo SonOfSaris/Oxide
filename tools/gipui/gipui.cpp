@@ -2463,25 +2463,30 @@ ImFont* MarkFont() {
     return fonts.Size > 1 ? fonts[1] : ImGui::GetFont();
 }
 
-// Draws the logo and the name in the window's top right corner, as tall as the
-// top bar's first two rows, and returns the width they take. Call it with the
-// cursor at the top bar's first row.
+// Draws the logo, with the name centred under it, in the window's top right
+// corner. Together they are as tall as the top bar's first three rows. Returns
+// the width they take. Call it with the cursor at the top bar's first row.
 float DrawBrand() {
     const ImGuiStyle& style = ImGui::GetStyle();
-    const float h = std::floor(ImGui::GetFrameHeight() * 2 + style.ItemSpacing.y);
+    const float logoH = std::floor(ImGui::GetFrameHeight() * 2 + style.ItemSpacing.y);
     const float top = std::floor(ImGui::GetCursorScreenPos().y);
     const float right = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - style.WindowPadding.x;
     ImFont* font = MarkFont();
-    const float size = std::floor(ImGui::GetFontSize() * 1.9f);
+    const float size = std::floor(ImGui::GetFontSize() * 1.45f);
     const ImVec2 text = font->CalcTextSizeA(size, FLT_MAX, 0, "Oxide");
     int logoW = 0;
-    const ImTextureID logo = LogoTexture(int(h), &logoW);
-    const float gap = logo ? std::floor(style.ItemSpacing.x * 1.25f) : 0;
-    const float textX = std::floor(right - text.x), x = textX - gap - float(logoW);
+    const ImTextureID logo = LogoTexture(int(logoH), &logoW);
+    const float w = std::max(float(logoW), text.x), left = std::floor(right - w);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    if (logo) dl->AddImage(logo, ImVec2(x, top), ImVec2(x + float(logoW), top + h));  // pixel for pixel
-    dl->AddText(font, size, ImVec2(textX, std::floor(top + (h - text.y) / 2)), ImGui::GetColorU32(ImGuiCol_Text), "Oxide");
-    return right - x;
+    float textY = top;
+    if (logo) {
+        const float x = std::floor(left + (w - float(logoW)) / 2);
+        dl->AddImage(logo, ImVec2(x, top), ImVec2(x + float(logoW), top + logoH));  // pixel for pixel
+        // The picture's last rows hold only its shadow, so the name tucks up into them.
+        textY = top + logoH - std::floor(size * 0.15f);
+    }
+    dl->AddText(font, size, ImVec2(std::floor(left + (w - text.x) / 2), textY), ImGui::GetColorU32(ImGuiCol_Text), "Oxide");
+    return w;
 }
 
 void DrawTopBar(const RadioView& rv, bool running) {
