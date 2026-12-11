@@ -228,6 +228,7 @@ int CmdRadio(int seconds, RumbleTest test, bool bridge, bool auth, bool jackTest
                    "(3 s at -30 dB, 3 s at -20 dB, three times; speaker volume %u). Keep the headset off your ears.\n",
                    unsigned(kJackTestVolume));
         ULONGLONG end = GetTickCount64() + ULONGLONG(seconds) * 1000;
+        RaisedThread raised;  // inputs and sound ahead of a busy game
         Message m;
         auto handle = [&radio, &m] {
             radio.SetRxTime(m.rxQpc);
@@ -291,7 +292,8 @@ void Usage() {
         "                                  (implies --auth), at the recorded device's Windows volume.\n"
         "                                  Windows' output switches to the controllers' own output, one\n"
         "                                  that plays nowhere, while a controller plays, and back after.\n"
-        "                                  It is picked automatically (Voicemeeter VAIO3 Input), or:\n"
+        "                                  It is picked automatically (Steam's virtual output or\n"
+        "                                  Voicemeeter VAIO3 Input), or:\n"
         "    --device NAME                 the controllers' own output; NAME: part of its name\n"
         "    --copy                        instead, record Windows' default output; it keeps playing too\n"
         "  gipdongle authtest              check the handshake's crypto (no adapter needed)\n\n"
@@ -302,6 +304,7 @@ void Usage() {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    KeepProcessResponsive();
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 2) {
         Usage();

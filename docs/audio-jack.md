@@ -13,7 +13,7 @@ Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL.
   - The chip itself is out of reach: the spec leaves the link between the controller and its sub-devices undefined.
 - **Windows' own driver already does the basics.** When Microsoft's driver owns the adapter, a headset in the jack becomes a Windows sound device; the spec notes that Windows exposes its mic level in the legacy Sound control panel. xone does the same on Linux.
 - **Our driver now drives the jack.** `gipdongle radio --jack-test` authenticates the controller, starts the jack and plays a test tone, which was heard on 2026-12-08.
-- **Windows' sound plays through it.** `gipdongle radio --headphones` and gipui's Headphones switch record a Windows output device by loopback and send it to every controller's jack. While a headset plays, Windows' default output moves to a device that plays nowhere, such as Voicemeeter VAIO3 Input, so only the headsets have the sound ([test 5](#test-5-windows-sound-2026-12-08-and-2026-12-09)). Every headset gets the same sound.
+- **Windows' sound plays through it.** `gipdongle radio --headphones` and gipui's Headphones switch record a Windows output device by loopback and send it to every controller's jack. While a headset plays, Windows' default output moves to a device that plays nowhere, such as Steam's virtual output or Voicemeeter VAIO3 Input, so only the headsets have the sound ([test 5](#test-5-windows-sound-2026-12-08-and-2026-12-09)). Every headset gets the same sound. How far it lags, and what was done about it, is in [gipdongle's README](../tools/gipdongle/README.md#delay).
 - **Authentication was the blocker, and it is solved.** The spec says sub-devices like the jack appear only after the controller finishes the security handshake, which Stage 3 skipped; in test 2 the jack sent nothing without it. gipdongle now runs the handshake (`--auth`), and in test 3 the jack appeared and described itself.
 - **Windows' virtual headset gives us no sound device.** The virtual-controller DLL's `AddAudioHeadset` works, and Windows streams audio to the headset at once. On Windows 10 19045, though, no sound device appears for it, so games have nothing to play to. Getting sound out of Windows needs another route, such as loopback capture.
 
@@ -41,7 +41,7 @@ Researched 2026-12-07 from Microsoft's spec, xone's source and Windows' own DLL.
 | Audio Control: Format (`0x08`) | `02`, capture format, render format | both | Codes `0x01`–`0x10` step through 8, 12, 16, 20, 24, 32, 40 and 48 kHz; odd is mono, even is stereo; `0x00` is none. All 16-bit little-endian PCM. |
 | Audio Control: Volume Extended (`0x08`) | `03`, flags, speaker, game/chat, mic, sidetone, `00`, `00` | both | Fields below |
 | Audio data (`0x60`) to the jack | PCM | host → jack | The headphones |
-| Audio data (`0x60`) from the jack | 2-byte flow rate, then PCM | jack → host | The mic. The flow rate says how many render bytes to send per packet, which absorbs clock drift (3.2.5.1.5). |
+| Audio data (`0x60`) from the jack | 2-byte flow rate, then PCM | jack → host | The mic. The flow rate says how many render bytes to send per packet, which absorbs clock drift (3.2.5.1.5). gipdongle follows it since 2026-12-11. |
 
 **Volume Extended fields** (3.2.5.1.1):
 - **Flags:** `0x01` mic muted, `0x02` headphones muted, `0x04` headset detected.

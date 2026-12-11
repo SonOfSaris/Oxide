@@ -11,12 +11,16 @@
 // file under %ProgramData% records the switch, so a crash cannot leave
 // Windows playing into nothing: RestoreLeftoverOutput undoes it.
 //
-// The recording is taken before the device's volume and mute (checked on a
-// USB DAC and on Voicemeeter's inputs, which report hardware volume), so the
-// device's volume and mute are applied here, to what Read gives.
+// Where the device has its own volume control (a USB DAC, Voicemeeter's
+// inputs), the recording is taken before it, so the volume and mute are
+// applied here. Where Windows does the volume in software (Steam's virtual
+// device), the recording already has it. Both were checked by measuring.
+//
+// What waits between the recording and the jacks is in soundbuffer.h.
 #pragma once
 
 #include "../common/gip.h"
+#include "soundbuffer.h"
 
 #include <objbase.h>
 // The order matters: mmreg.h needs mmsystem.h, which WIN32_LEAN_AND_MEAN leaves out.
@@ -42,8 +46,6 @@
 namespace loopback {
 
 using Microsoft::WRL::ComPtr;
-
-constexpr unsigned kRate = 48000;  // what Read delivers: 48 kHz stereo 16-bit
 
 struct OutputDevice {
     std::wstring id;
@@ -149,21 +151,60 @@ inline bool ProgramRunning(std::initializer_list<const wchar_t*> names) {
     return found;
 }
 
+// Whether a recording device whose name contains `part` is enabled and present.
+inline bool RecordingDeviceActive(const char* part) {
+    ComScope com;
+    ComPtr<IMMDeviceEnumerator> en;
+    ComPtr<IMMDeviceCollection> all;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) ||
+        FAILED(en->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &all)))
+        return false;
+    UINT n = 0;
+    all->GetCount(&n);
+    for (UINT i = 0; i < n; ++i) {
+        ComPtr<IMMDevice> dev;
+        if (SUCCEEDED(all->Item(i, &dev)) && NameOf(dev.Get()).find(part) != std::string::npos) return true;
+    }
+    return false;
+}
+
 // The controllers' own output when none was picked: one that plays nowhere,
-// so the user never has to work out which. That is Voicemeeter VAIO3 Input:
-// standard Voicemeeter and Banana have no strip for it (Banana's two virtual
-// strips take Voicemeeter Input and AUX Input; a tone played to VAIO3 showed
-// on none of its meters), and with Voicemeeter closed nothing plays it.
-// Potato gives it a strip of its own, so with Potato running nothing fits.
+// so the user never has to work out which. The first of these that fits; the
+// time is from an app handing Windows its sound to us getting it, with a
+// 22 ms buffer in the app (measured on 2026-12-11).
+// 1. Steam's virtual outputs, 30 ms. "Steam Streaming Speakers" feeds only
+//    Remote Play. "Steam Streaming Microphone" feeds the virtual microphone
+//    of that name, so it counts only while that microphone is disabled.
+// 2. Voicemeeter VAIO3 Input, about 140 ms: its driver buffers much more.
+//    (With a 128-sample stream open on it, some runs gave 90 ms and others
+//    still 147, so that is not done.) Standard Voicemeeter and Banana have no
+//    strip for it (Banana's two virtual strips take Voicemeeter Input and AUX
+//    Input; a tone played to VAIO3 showed on none of its meters), and with
+//    Voicemeeter closed nothing plays it. Potato gives it a strip, so not
+//    while Potato runs.
 // The id is empty when nothing fits; `why` says what was found either way.
 inline OutputDevice AutomaticOutput(const std::vector<OutputDevice>& outs, std::string* why = nullptr) {
-    static const char kVaio3[] = "Voicemeeter VAIO3 Input";
-    const OutputDevice* vaio3 = nullptr;
-    for (const auto& o : outs)
-        if (_strnicmp(o.name.c_str(), kVaio3, sizeof kVaio3 - 1) == 0) vaio3 = &o;
+    auto find = [&outs](const char* part) -> const OutputDevice* {
+        for (const auto& o : outs) {
+            std::string name = o.name, want = part;
+            for (auto* t : {&name, &want})
+                for (auto& ch : *t) ch = char(tolower(static_cast<unsigned char>(ch)));
+            if (name.find(want) != std::string::npos) return &o;
+        }
+        return nullptr;
+    };
     std::string reason;
     OutputDevice pick;
-    if (!vaio3) {
+    const OutputDevice* speakers = find("(Steam Streaming Speakers)");
+    const OutputDevice* mic = find("(Steam Streaming Microphone)");
+    const OutputDevice* vaio3 = find("Voicemeeter VAIO3 Input");
+    if (speakers) {
+        pick = *speakers;
+        reason = "only Steam Remote Play listens to it, and it is quick";
+    } else if (mic && !RecordingDeviceActive("(Steam Streaming Microphone)")) {
+        pick = *mic;
+        reason = "Steam's virtual microphone is off, so nothing listens to it, and it is quick";
+    } else if (!vaio3) {
         reason = "no Voicemeeter VAIO3 Input (it comes with Voicemeeter)";
     } else if (ProgramRunning({L"voicemeeter8.exe", L"voicemeeter8x64.exe"})) {
         // Potato's file names, as scripts that start it use them; the
@@ -247,6 +288,34 @@ inline void GiveBack(IMMDeviceEnumerator* en, const std::wstring& ours, const st
                NameOfId(en, ours).c_str());
 }
 
+// The headsets' level, in the recorded device's Windows volume, and which
+// device it was on: so another device, with another volume, starts where the
+// last one left off rather than louder.
+inline std::wstring LevelPath() {
+    std::wstring p = MarkerPath();
+    return p.substr(0, p.rfind(L'\\')) + L"\\headphones-level.txt";
+}
+
+inline bool LoadLevel(std::wstring* id, float* db) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, LevelPath().c_str(), L"r, ccs=UTF-8") != 0 || !f) return false;
+    wchar_t line[512] = {}, level[64] = {};
+    bool ok = fgetws(line, 512, f) && fgetws(level, 64, f);
+    fclose(f);
+    if (!ok) return false;
+    *id = line;
+    while (!id->empty() && (id->back() == L'\n' || id->back() == L'\r')) id->pop_back();
+    *db = float(_wtof(level));
+    return *db > -97.0f && *db <= 0.0f && !id->empty();
+}
+
+inline void SaveLevel(const std::wstring& id, float db) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, LevelPath().c_str(), L"w, ccs=UTF-8") != 0 || !f) return;
+    fwprintf(f, L"%ls\n%.2f\n", id.c_str(), db);
+    fclose(f);
+}
+
 }  // namespace detail
 
 // A switch of the default output left behind by a run that did not end
@@ -292,15 +361,11 @@ inline Samples SamplesOf(const WAVEFORMATEX* wf) {
     return Samples::kUnsupported;
 }
 
-// Records one output device on its own thread. Read() takes 48 kHz stereo
-// from a buffer kept between kTargetMs and kMaxMs: more (the device's clock
-// runs faster than ours) and the oldest sound is dropped; empty (nothing
-// plays, or the device's clock runs slower) and Read() gives silence until
-// kTargetMs has built up again.
+// Records an output device while any jack plays, on a thread of its own, at
+// the device's rate. Each jack reads it at its own pace, as 48 kHz stereo
+// (soundbuffer.h). It can also make that device Windows' default meanwhile.
 class Capture {
 public:
-    static constexpr unsigned kTargetMs = 40, kMaxMs = 120;
-
     ~Capture() { Stop(); }
 
     // `deviceId` empty: Windows' default output device, followed when it changes.
@@ -315,31 +380,22 @@ public:
         stop_ = true;
         if (thread_.joinable()) thread_.join();
         std::lock_guard<std::mutex> lock(mu_);
-        ring_.clear();
-        filling_ = true;
+        buffer_.Reset(buffer_.Rate());
     }
 
-    // `frames` frames of 48 kHz stereo, interleaved.
-    void Read(int16_t* out, size_t frames) {
+    // `frames` frames of 48 kHz stereo, interleaved, for the jack `r` reads
+    // for; each jack reads at its own pace.
+    void Read(SoundBuffer::Reader& r, int16_t* out, size_t frames) {
         std::lock_guard<std::mutex> lock(mu_);
-        size_t want = frames * 2;
-        if (filling_ && ring_.size() >= size_t(kRate) * 2 * kTargetMs / 1000) filling_ = false;
-        if (filling_ || ring_.size() < want) {
-            if (!filling_) ++underflows_;
-            filling_ = true;
-            std::fill(out, out + want, int16_t(0));
-            return;
+        float tmp[1024];
+        while (frames) {
+            size_t n = std::min<size_t>(frames, 512);
+            buffer_.Read(r, tmp, n);
+            for (size_t i = 0; i < n * 2; ++i)
+                out[i] = int16_t(std::lround(std::clamp(tmp[i], -1.0f, 1.0f) * 32767.0f));
+            out += n * 2;
+            frames -= n;
         }
-        std::copy(ring_.begin(), ring_.begin() + ptrdiff_t(want), out);
-        ring_.erase(ring_.begin(), ring_.begin() + ptrdiff_t(want));
-    }
-
-    // Drops what was recorded while nobody listened, so the next Read starts
-    // fresh rather than with old sound.
-    void Discard() {
-        std::lock_guard<std::mutex> lock(mu_);
-        ring_.clear();
-        filling_ = true;
     }
 
     // What is being recorded, or why nothing is.
@@ -348,10 +404,7 @@ public:
         return describe_;
     }
 
-    int Underflows() const { return underflows_.load(); }
-    int Overflows() const { return overflows_.load(); }
-
-    // The recorded device's volume as applied to Read's sound: "-11.0 dB",
+    // The recorded device's volume, as the headsets get it: "-11.0 dB",
     // "muted", or "unknown".
     std::string VolumeText() const {
         float db = volumeDb_.load();
@@ -366,6 +419,10 @@ public:
     // Windows' default output, for the console and multimedia roles; the
     // communications role is left alone. Applied on the recording thread.
     void SetTakeOutput(bool on) { wantOutput_ = on; }
+
+    // Whether any jack plays or is about to. Only then does it record: an open
+    // sound stream keeps the PC from going to sleep.
+    void SetPlaying(bool on) { playing_ = on; }
     bool TookOutput() const { return tookOutput_.load(); }
 
 private:
@@ -375,16 +432,19 @@ private:
     // changes only: the user may pick another device while the controllers
     // play, and that choice stands. The default it replaced comes back
     // afterwards, unless the user picked another one meanwhile.
-    void ApplyOutput(IMMDeviceEnumerator* en, const std::wstring& ours, const std::string& name, bool want) {
+    void ApplyOutput(IMMDeviceEnumerator* en, const std::wstring& ours, const std::string& name,
+                     IAudioEndpointVolume* vol, bool want) {
         if (want == appliedOutput_ || deviceId_.empty()) return;
         appliedOutput_ = want;
         if (!want) {
             if (!tookOutput_) return;
             tookOutput_ = false;
+            KeepLevel(ours, true);
             detail::GiveBack(en, ours, prevConsole_, prevMedia_, "");
             DeleteFileW(detail::MarkerPath().c_str());
             return;
         }
+        CarryLevel(en, ours, name, vol);
         std::wstring console = DefaultOutputId(en, eConsole), media = DefaultOutputId(en, eMultimedia);
         if (console == ours && media == ours) return;  // already the default: nothing to give back
         detail::WriteMarker(ours, console, media);
@@ -405,6 +465,52 @@ private:
                name.c_str(), NameOfId(en, console).c_str());
     }
 
+    // Before the headsets play through `ours`: if they last played through
+    // another device, its level comes along. The first time, VAIO3's level
+    // does, as it was their device before Steam's, or else -18 dB (30 %),
+    // which is quiet but clear.
+    void CarryLevel(IMMDeviceEnumerator* en, const std::wstring& ours, const std::string& name,
+                    IAudioEndpointVolume* vol) {
+        if (!vol) return;
+        std::wstring lastId;
+        float db = -18.0f, lo = -96.0f, hi = 0, inc = 0;
+        const char* from = "a quiet start";
+        if (detail::LoadLevel(&lastId, &db)) {
+            if (lastId == ours) return;  // the same device: its volume is the level
+            from = "the headsets' last level";
+        } else {
+            for (const auto& o : ListOutputDevices())
+                if (o.name.find("Voicemeeter VAIO3 Input") == 0) {
+                    if (o.id == ours) return;  // it is this device: leave it as the user had it
+                    ComPtr<IMMDevice> dev;
+                    ComPtr<IAudioEndpointVolume> v;
+                    if (SUCCEEDED(en->GetDevice(o.id.c_str(), &dev)) &&
+                        SUCCEEDED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, &v)) &&
+                        SUCCEEDED(v->GetMasterVolumeLevel(&db)))
+                        from = "Voicemeeter VAIO3 Input's level";
+                }
+        }
+        vol->GetVolumeRange(&lo, &hi, &inc);
+        db = std::clamp(db, lo, hi);
+        if (SUCCEEDED(vol->SetMasterVolumeLevel(db, nullptr)))
+            printf("  %s HEADPHONES: %s's volume set to %.1f dB (%s)\n", Clock().c_str(), name.c_str(), db, from);
+    }
+
+    // Remembers the level the headsets play at, once it has held for 2 s.
+    void KeepLevel(const std::wstring& ours, bool now = false) {
+        const float db = volumeDb_.load();
+        if (std::isnan(db) || db <= kMutedDb) return;
+        const ULONGLONG t = GetTickCount64();
+        if (db != levelSeen_) {
+            levelSeen_ = db;
+            levelSince_ = t;
+        }
+        if (levelSeen_ != levelSaved_ && (now || t >= levelSince_ + 2000)) {
+            detail::SaveLevel(ours, levelSeen_);
+            levelSaved_ = levelSeen_;
+        }
+    }
+
     void SetDescribe(const std::string& s) {
         bool changed;
         {
@@ -419,11 +525,51 @@ private:
     // device, Windows switches to another), opens it again after a second.
     void Run() {
         ComScope com;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);  // ahead of games' threads
         while (!stop_) {
             RecordOnce();
             for (int i = 0; i < 20 && !stop_; ++i) Sleep(50);
         }
     }
+
+    // A silent stream of our own on the recorded device. Without any stream
+    // playing, Windows stops the device and the recording with it, and the
+    // jacks' buffers would empty and refill at every pause. Its 200 ms are
+    // topped up every time the recorder wakes; a gap in silence is silence.
+    struct Silence {
+        ComPtr<IAudioClient> client;
+        ComPtr<IAudioRenderClient> render;
+        UINT32 frames = 0;
+
+        void Open(IMMDevice* dev, const WAVEFORMATEX* wf) {
+            if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client)) ||
+                FAILED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 2000000, 0, wf, nullptr)) ||
+                FAILED(client->GetBufferSize(&frames)) || FAILED(client->GetService(IID_PPV_ARGS(&render)))) {
+                client.Reset();
+                return;
+            }
+        }
+        void Start() {
+            if (!client) return;
+            Fill();
+            client->Start();
+        }
+        void Stop() {
+            if (!client) return;
+            client->Stop();
+            client->Reset();
+        }
+        void Fill() {
+            UINT32 pad = 0;
+            BYTE* p = nullptr;
+            if (client && SUCCEEDED(client->GetCurrentPadding(&pad)) && pad < frames &&
+                SUCCEEDED(render->GetBuffer(frames - pad, &p)))
+                render->ReleaseBuffer(frames - pad, AUDCLNT_BUFFERFLAGS_SILENT);
+        }
+        ~Silence() {
+            if (client) client->Stop();
+        }
+    };
 
     void RecordOnce() {
         ComPtr<IMMDeviceEnumerator> en;
@@ -458,27 +604,39 @@ private:
             SetDescribe(name + ": its sample format is not supported");
             return;
         }
-        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 1000000 /* 100 ms */, 0, wf,
-                                nullptr);
+        Silence silence;
+        silence.Open(dev.Get(), wf);
+        struct Event {
+            HANDLE h = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            ~Event() { CloseHandle(h); }
+        } ready;
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                0, 0, wf, nullptr);
         CoTaskMemFree(wf);
+        if (SUCCEEDED(hr)) hr = client->SetEventHandle(ready.h);
         ComPtr<IAudioCaptureClient> cap;
         if (SUCCEEDED(hr)) hr = client->GetService(IID_PPV_ARGS(&cap));
-        if (SUCCEEDED(hr)) hr = client->Start();
         if (FAILED(hr)) {
             char b[32];
             snprintf(b, sizeof b, " (0x%08lX)", static_cast<unsigned long>(hr));
             SetDescribe("cannot record " + name + b);
             return;
         }
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            buffer_.Reset(rate);
+        }
+        ComPtr<IAudioEndpointVolume> vol;
+        DWORD hardware = 0;
+        if (SUCCEEDED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, &vol)))
+            vol->QueryHardwareSupport(&hardware);
         char fmt[64];
         snprintf(fmt, sizeof fmt, " (%u Hz, %u ch)", rate, channels);
         SetDescribe("recording " + name + fmt);
-        ComPtr<IAudioEndpointVolume> vol;
-        dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, &vol);
         appliedOutput_ = false;
 
         // The device's volume, followed every 50 ms and eased in over ~5 ms
-        // so a change does not click.
+        // so a change does not click; only where the recording lacks it.
         float gain = -1, target = 1;
         const float ease = float(1.0 - std::exp(-1.0 / (rate * 0.005)));
         ULONGLONG nextVolume = 0;
@@ -486,67 +644,71 @@ private:
             BOOL muted = FALSE;
             float db = 0;
             if (vol && SUCCEEDED(vol->GetMute(&muted)) && SUCCEEDED(vol->GetMasterVolumeLevel(&db))) {
-                target = muted ? 0.0f : float(std::pow(10.0, db / 20.0));
+                target = muted ? ((hardware & ENDPOINT_HARDWARE_SUPPORT_MUTE) ? 0.0f : 1.0f)
+                               : ((hardware & ENDPOINT_HARDWARE_SUPPORT_VOLUME) ? float(std::pow(10.0, db / 20.0)) : 1.0f);
                 volumeDb_ = muted ? kMutedDb : db;
             } else {
                 target = 1;
                 volumeDb_ = std::nanf("");
             }
             if (gain < 0) gain = target;
+            if (tookOutput_) KeepLevel(openedId);
         };
 
-        // Linear resampling to 48 kHz: `pos` is where the next output sample
-        // falls, in input samples after `prev`.
-        double step = double(rate) / kRate, pos = 0;
-        float prev[2] = {0, 0};
-        std::vector<int16_t> out;
+        std::vector<float> in;
         ULONGLONG nextCheck = GetTickCount64() + 1000;
+        bool recording = false;
         while (!stop_) {
+            if (playing_ != recording) {
+                recording = !recording;
+                if (recording) {
+                    {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        buffer_.Reset(rate);  // nothing from last time
+                    }
+                    silence.Start();
+                    if (FAILED(hr = client->Start())) break;
+                } else {
+                    client->Stop();
+                    client->Reset();
+                    silence.Stop();
+                }
+            }
+            WaitForSingleObject(ready.h, 20);
             if (GetTickCount64() >= nextVolume) {
                 nextVolume = GetTickCount64() + 50;
                 readVolume();
             }
+            if (recording) silence.Fill();
             UINT32 next = 0;
             while (SUCCEEDED(hr = cap->GetNextPacketSize(&next)) && next) {
                 BYTE* data = nullptr;
                 UINT32 frames = 0;
                 DWORD flags = 0;
                 if (FAILED(hr = cap->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
-                out.clear();
+                in.resize(size_t(frames) * 2);
                 for (UINT32 f = 0; f < frames; ++f) {
-                    float cur[2];
                     gain += (target - gain) * ease;
                     if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-                        cur[0] = cur[1] = 0;
+                        in[f * 2] = in[f * 2 + 1] = 0;
                     } else {
-                        cur[0] = SampleAt(data, kind, size_t(f) * channels) * gain;
-                        cur[1] = channels > 1 ? SampleAt(data, kind, size_t(f) * channels + 1) * gain : cur[0];
+                        in[f * 2] = SampleAt(data, kind, size_t(f) * channels) * gain;
+                        in[f * 2 + 1] = channels > 1 ? SampleAt(data, kind, size_t(f) * channels + 1) * gain : in[f * 2];
                     }
-                    // Output samples between prev (pos 0) and cur (pos 1).
-                    while (pos <= 1.0) {
-                        for (int c = 0; c < 2; ++c) {
-                            float v = prev[c] + float(pos) * (cur[c] - prev[c]);
-                            out.push_back(int16_t(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f)));
-                        }
-                        pos += step;
-                    }
-                    pos -= 1.0;
-                    prev[0] = cur[0];
-                    prev[1] = cur[1];
                 }
                 cap->ReleaseBuffer(frames);
-                Push(out);
+                std::lock_guard<std::mutex> lock(mu_);
+                buffer_.Write(in.data(), frames);
             }
             if (FAILED(hr)) break;  // e.g. AUDCLNT_E_DEVICE_INVALIDATED: open it again
-            ApplyOutput(en.Get(), openedId, name, wantOutput_.load());
+            ApplyOutput(en.Get(), openedId, name, vol.Get(), wantOutput_.load());
             if (deviceId_.empty() && GetTickCount64() >= nextCheck) {  // follow the default device
                 nextCheck = GetTickCount64() + 1000;
                 if (DefaultOutputId(en.Get(), eConsole) != openedId) break;
             }
-            Sleep(4);
         }
         client->Stop();
-        ApplyOutput(en.Get(), openedId, name, false);  // leaving this device: give the default back
+        ApplyOutput(en.Get(), openedId, name, vol.Get(), false);  // leaving this device: give the default back
         if (FAILED(hr) && !stop_) SetDescribe(name + " went away; trying again");
     }
 
@@ -560,31 +722,18 @@ private:
         }
     }
 
-    void Push(const std::vector<int16_t>& s) {
-        std::lock_guard<std::mutex> lock(mu_);
-        ring_.insert(ring_.end(), s.begin(), s.end());
-        size_t max = size_t(kRate) * 2 * kMaxMs / 1000;
-        if (ring_.size() > max && !filling_) {  // our clock is behind the device's: drop back to the target
-            size_t keep = size_t(kRate) * 2 * kTargetMs / 1000;
-            ring_.erase(ring_.begin(), ring_.end() - ptrdiff_t(keep));
-            ++overflows_;
-        } else if (ring_.size() > max) {  // nobody is reading yet: keep only the newest
-            ring_.erase(ring_.begin(), ring_.end() - ptrdiff_t(size_t(kRate) * 2 * kTargetMs / 1000));
-        }
-    }
-
     std::thread thread_;
     std::atomic<bool> stop_{true};
     std::wstring deviceId_;
     std::mutex mu_;
-    std::vector<int16_t> ring_;  // 48 kHz stereo, interleaved
-    bool filling_ = true;
+    SoundBuffer buffer_;  // under mu_
     std::string describe_ = "not started";
-    std::atomic<int> underflows_{0}, overflows_{0};
     std::atomic<float> volumeDb_{std::nanf("")};
-    std::atomic<bool> wantOutput_{false}, tookOutput_{false};
+    std::atomic<bool> wantOutput_{false}, tookOutput_{false}, playing_{false};
     bool appliedOutput_ = false;
     std::wstring prevConsole_, prevMedia_;  // the defaults the switch replaced
+    float levelSeen_ = kMutedDb, levelSaved_ = kMutedDb;
+    ULONGLONG levelSince_ = 0;
 };
 
 }  // namespace loopback

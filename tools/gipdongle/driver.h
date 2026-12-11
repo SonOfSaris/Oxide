@@ -857,18 +857,88 @@ private:
     bool woken_ = false;
 };
 
-void PipeReader(WINUSB_INTERFACE_HANDLE usb, UCHAR pipe, ULONG bufLen, std::atomic<bool>* stop, Inbox* inbox) {
-    std::vector<uint8_t> buf(bufLen);
-    while (!stop->load()) {
-        ULONG got = 0;
-        if (!WinUsb_ReadPipe(usb, pipe, buf.data(), bufLen, &got, nullptr)) {
-            DWORD e = GetLastError();
-            if (e == ERROR_SEM_TIMEOUT) continue;
-            if (!stop->load()) printf("  [reader for pipe %02X stopped: %s]\n", pipe, gip::ErrorText(e).c_str());
-            return;
-        }
-        if (got) inbox->Push(Message{QpcNow(), std::vector<uint8_t>(buf.begin(), buf.begin() + got)});
+// While it lives, the calling thread goes ahead of a game's threads: an input
+// should not wait for a game that overloads the PC. It makes no difference
+// until then (0.02 ms either way). With 32 busy threads on 16 cores, 8 of them
+// at high priority, normal priority held packets up for as long as 384 ms and
+// this for 8 (some earlier runs of that load still saw 0.3 s). Windows' audio
+// priority (MMCSS) never took more than 2 ms there, but it lets other threads
+// go first for 2 ms of every 10, so 19 % of packets waited that long whenever
+// every core was busy.
+class RaisedThread {
+public:
+    RaisedThread() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL); }
+    ~RaisedThread() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL); }
+    RaisedThread(const RaisedThread&) = delete;
+    RaisedThread& operator=(const RaisedThread&) = delete;
+};
+
+// Windows slows down programs it takes for background work, and lets a
+// minimized one's 1 ms timer go coarse; a driver is neither. Call once.
+inline void KeepProcessResponsive() {
+    // PROCESS_POWER_THROTTLING_STATE, with a flag newer than some SDKs.
+    struct {
+        ULONG version = 1, control = 0, state = 0;
+    } t;
+    constexpr ULONG kExecutionSpeed = 0x1, kIgnoreTimerResolution = 0x4;
+    t.control = kExecutionSpeed | kIgnoreTimerResolution;  // state 0: off
+    if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &t, sizeof t)) {
+        t.control = kExecutionSpeed;  // Windows 10
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &t, sizeof t);
     }
+}
+
+// Reads one of the adapter's IN pipes into `inbox` until `stop`. Several
+// reads are always queued, so the next packet never waits for this thread to
+// ask for it.
+void PipeReader(WINUSB_INTERFACE_HANDLE usb, UCHAR pipe, ULONG bufLen, std::atomic<bool>* stop, Inbox* inbox) {
+    RaisedThread raised;
+    constexpr int kReads = 8;
+    struct Read {
+        OVERLAPPED ov = {};
+        std::vector<uint8_t> buf;
+        bool pending = false;
+    } reads[kReads];
+    ULONG wait = 0;  // the queued reads have no time limit; the stop below aborts them
+    WinUsb_SetPipePolicy(usb, pipe, PIPE_TRANSFER_TIMEOUT, sizeof wait, &wait);
+    DWORD failed = 0;
+    auto submit = [&](Read& r) {
+        r.ov.Internal = r.ov.InternalHigh = 0;
+        ResetEvent(r.ov.hEvent);
+        ULONG got = 0;
+        r.pending = WinUsb_ReadPipe(usb, pipe, r.buf.data(), bufLen, &got, &r.ov) || GetLastError() == ERROR_IO_PENDING;
+        if (!r.pending && !failed) failed = GetLastError();
+    };
+    for (auto& r : reads) {
+        r.ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        r.buf.resize(bufLen);
+        submit(r);
+    }
+    // They complete in the order they were queued.
+    for (int i = 0; !stop->load() && !failed;) {
+        Read& r = reads[i];
+        if (WaitForSingleObject(r.ov.hEvent, 200) == WAIT_TIMEOUT) continue;
+        LONGLONG at = QpcNow();
+        ULONG got = 0;
+        r.pending = false;
+        if (!WinUsb_GetOverlappedResult(usb, &r.ov, &got, FALSE)) {
+            DWORD e = GetLastError();
+            if (e != ERROR_SEM_TIMEOUT && e != ERROR_OPERATION_ABORTED) failed = e;
+        } else if (got) {
+            inbox->Push(Message{at, std::vector<uint8_t>(r.buf.begin(), r.buf.begin() + got)});
+        }
+        if (!failed) submit(r);
+        i = (i + 1) % kReads;
+    }
+    if (failed && !stop->load()) printf("  [reader for pipe %02X stopped: %s]\n", pipe, gip::ErrorText(failed).c_str());
+    WinUsb_AbortPipe(usb, pipe);
+    for (auto& r : reads) {
+        ULONG got = 0;
+        if (r.pending) WinUsb_GetOverlappedResult(usb, &r.ov, &got, TRUE);
+        CloseHandle(r.ov.hEvent);
+    }
+    wait = 200;  // as Open sets it
+    WinUsb_SetPipePolicy(usb, pipe, PIPE_TRANSFER_TIMEOUT, sizeof wait, &wait);
 }
 
 // ---------------------------------------------------------------------------
@@ -992,6 +1062,16 @@ struct SubDevice {
     bool headset = false;          // identified as Windows.Xbox.Input.Headset
     uint8_t prefIn = 0, prefOut = 0;  // its preferred formats
     int speaker = -1, sidetone = -1;  // as the jack last reported them
+    // Each mic packet says how many bytes of sound per packet the controller
+    // wants, by how full its own buffer is (MS-GIPUSB 3.2.5.1.5), and comes at
+    // its clock's pace.
+    uint16_t flow = 0;
+    std::map<uint16_t, int> flowSeen;  // since the last report
+    uint8_t micSeq = 0;
+    uint64_t micPackets = 0, micLost = 0;
+    LONGLONG micFirstQpc = 0, micLastQpc = 0;
+    loopback::SoundBuffer::Reader reader;  // where this jack is in the recording
+    uint64_t framesOut = 0;                // 48 kHz frames sent, for the test signal
 };
 
 // A connected controller and its GIP session.
@@ -1019,6 +1099,7 @@ struct Client {
     int16_t sticks[4] = {};
     int lastStatus = -1;
     int announces = 0, authPackets = 0, otherPackets = 0, inputs = 0, inputPrints = 0;
+    LONGLONG lastInputQpc = 0;  // when the last input report came
     // rumble test
     int rumbleStep = -1;
     ULONGLONG rumbleAt = 0;
@@ -1325,7 +1406,7 @@ public:
         }
     }
 
-    // ---- What the UI reads and does (call on the driver's thread, under its lock) ----
+    // ---- What the UI reads and does (call on the driver's thread) ----
 
     void Snapshot(RadioView* r, std::vector<ControllerView>* cs, std::array<SlotView, kSlots>* ss) const {
         r->up = true;
@@ -1662,6 +1743,7 @@ public:
         printf("  GIP packets sent to controllers: %d\n", gipSent_);
         if (bridge_) {
             printf("  virtual pads created: %d; game rumble commands forwarded: %d\n", padsCreated_, rumblesForwarded_);
+            PrintLatency("input: between a controller's reports while it moves", inputGapsUs_);
             PrintLatency("input: USB read -> virtual pad has it", inputLatencyUs_);
             PrintLatency("  of which SendReport itself", sendReportUs_);
             PrintLatency("rumble: game callback -> sent to the adapter", rumbleLatencyUs_);
@@ -2452,7 +2534,10 @@ private:
         if (s.packets == 1)
             printf("  %s SUB-DEVICE %u of wcid %u: first packet (index %u is %s)\n", Now().c_str(), index, wcid, index,
                    index == 1 ? "the 3.5 mm jack" : "unknown");
-        if (h.cmd == kGipAudioSamples) s.lastAudioIn = GetTickCount64();
+        if (h.cmd == kGipAudioSamples) {
+            s.lastAudioIn = GetTickCount64();
+            if (h.length >= 2 && !(h.opts & kGipOptChunk)) NoteFlow(s, h.seq, uint16_t(data[0] | data[1] << 8));
+        }
         bool show = h.cmd == kGipAudioSamples ? ++s.samplesIn <= 3 : ++s.shown <= 60;
         if (show)
             printf("  %s SUB %u: GIP 0x%02X %s opts 0x%02X seq %u, %u bytes%s: %s\n", Now().c_str(), index, h.cmd,
@@ -2486,6 +2571,42 @@ private:
         }
         if (h.opts & kGipOptAcknowledge) Acknowledge(wcid, c, h, 0, index);
         DispatchSub(wcid, c, index, h, data, h.length);
+    }
+
+    void NoteFlow(SubDevice& s, uint8_t seq, uint16_t flow) {
+        s.flow = flow;
+        ++s.flowSeen[flow];
+        LONGLONG rx = rxQpc_ ? rxQpc_ : QpcNow();
+        if (s.micPackets) s.micLost += uint64_t((seq - s.micSeq - 1 + 255) % 255);  // sequence 1-255, 0 skipped
+        else s.micFirstQpc = rx;
+        s.micSeq = seq;
+        s.micLastQpc = rx;
+        ++s.micPackets;
+    }
+
+    // The controller's clock against the PC's, from its mic packets (one per
+    // 8 ms of its own clock), and the flow rates it asked for since the last call.
+    std::string FlowReport(SubDevice& s) {
+        std::string out;
+        char b[96];
+        double us = QpcToUs(s.micLastQpc - s.micFirstQpc);
+        uint64_t n = s.micPackets + s.micLost;
+        if (n > 1 && us > 1e6) {
+            double ppm = (double(n - 1) * kGipAudioIntervalMs * 1000.0 / us - 1) * 1e6;
+            snprintf(b, sizeof b, "controller's clock %+.0f ppm over %.0f s (%llu packets, %llu lost); ", ppm, us / 1e6,
+                     static_cast<unsigned long long>(s.micPackets), static_cast<unsigned long long>(s.micLost));
+            out += b;
+        }
+        out += "asked for";
+        int total = 0;
+        for (const auto& kv : s.flowSeen) total += kv.second;
+        for (const auto& kv : s.flowSeen) {
+            snprintf(b, sizeof b, " %u bytes %.0f%%,", kv.first, 100.0 * kv.second / total);
+            out += b;
+        }
+        if (out.back() == ',') out.pop_back();
+        s.flowSeen.clear();
+        return out;
     }
 
     void DispatchSub(uint8_t wcid, Client& c, uint8_t index, const GipHeader& h, const uint8_t* d, uint32_t len) {
@@ -2632,6 +2753,8 @@ private:
                                                                                      : "no answer after 6 starts");
                         s.audio = SubDevice::Audio::kStreaming;
                         s.lastAudioIn = s.lastAudioIn ? s.lastAudioIn : now;
+                        s.reader = {};  // from the newest sound
+                        s.framesOut = 0;
                     } else if (now >= s.nextStart) {
                         const uint8_t on = kGipPowerOn;
                         SendGipSub(kv.first, kv.second, index, kGipPower, kGipOptInternal, &on, 1);
@@ -2659,19 +2782,35 @@ private:
         return false;
     }
 
-    // One clock for every jack: each 8 ms block of 48 kHz stereo (the test
-    // signal, or the recording) goes to every streaming jack, converted to its
-    // format, as one GIP 0x60 packet on the adapter's audio queue
-    // (gip_send_audio_samples, xone_dongle_prep_packet with queue 2). Paced by
-    // the performance counter: blocks that fall due are sent, and if the loop
-    // fell more than 4 behind, the gap is skipped rather than sent in a burst.
+    // How much sound the next packet to a jack should hold, in bytes: what
+    // its last mic packet asked for, which keeps the controller's buffer
+    // level (MS-GIPUSB 3.2.5.1.5: up to one sample per channel per ms more or
+    // less than its format's 8 ms). Without it the sound falls behind: the
+    // controller plays at its own clock, 200 ppm off being 0.7 s an hour.
+    static uint32_t PacketBytes(const SubDevice& s) {
+        const uint32_t frame = FormatChannels(s.formatOut) * 2;
+        const uint32_t nominal = FormatRate(s.formatOut) * kGipAudioIntervalMs / 1000 * frame;
+        const uint32_t slack = kGipAudioIntervalMs * frame * 2;  // twice what the spec allows
+        if (!s.flow || s.flow < nominal - slack || s.flow > nominal + slack) return nominal;
+        return s.flow / frame * frame;
+    }
+
+    // One clock for every jack: each 8 ms, every streaming jack gets one GIP
+    // 0x60 packet on the adapter's audio queue (gip_send_audio_samples,
+    // xone_dongle_prep_packet with queue 2) with as much sound as it asked
+    // for, read from the recording at its own pace (soundbuffer.h), or of the
+    // test signal. Paced by the performance counter: packets that fall due are
+    // sent, and if the loop fell more than 4 behind, the gap is skipped rather
+    // than sent in a burst.
     void PumpJackAudio() {
         bool any = false;
         for (const auto& kv : clients_)
             for (const auto& sub : kv.second.subs) any = any || sub.second.audio == SubDevice::Audio::kStreaming;
-        if (capture_) capture_->SetTakeOutput(any && !headphonesRecord_.empty() && !jackTest_);
+        if (capture_) {
+            capture_->SetPlaying(AudioActive() && !jackTest_);  // also while a jack starts, to be ready for it
+            capture_->SetTakeOutput(any && !headphonesRecord_.empty() && !jackTest_);
+        }
         if (!any) {
-            if (capture_) capture_->Discard();
             if (timerRaised_) {
                 timeEndPeriod(1);
                 timerRaised_ = false;
@@ -2683,7 +2822,6 @@ private:
             timeBeginPeriod(1);
             timerRaised_ = true;
         }
-        constexpr unsigned kFrames = 48000 * kGipAudioIntervalMs / 1000;  // 384
         if (!audioStart_) {
             audioStart_ = QpcNow();
             audioBlocks_ = 0;
@@ -2693,17 +2831,20 @@ private:
             audioSkips_ += due - audioBlocks_ - 1;
             audioBlocks_ = due - 1;
         }
-        int16_t block[kFrames * 2];
+        int16_t block[1024];
         std::vector<uint8_t> pcm;
         while (audioBlocks_ < due) {
-            if (jackTest_) JackTestSignal(audioBlocks_ * kFrames, block, kFrames);
-            else if (capture_) capture_->Read(block, kFrames);
-            else std::fill(block, block + kFrames * 2, int16_t(0));
             for (auto& kv : clients_)
                 for (auto& sub : kv.second.subs) {
                     SubDevice& s = sub.second;
                     if (s.audio != SubDevice::Audio::kStreaming) continue;
-                    ConvertBlock(block, kFrames, s.formatOut, &pcm);
+                    const unsigned n = PacketBytes(s) / (FormatChannels(s.formatOut) * 2);
+                    const unsigned frames = std::min(n * 48000 / FormatRate(s.formatOut), 512u);
+                    if (jackTest_) JackTestSignal(s.framesOut, block, frames);
+                    else if (capture_) capture_->Read(s.reader, block, frames);
+                    else std::fill(block, block + frames * 2, int16_t(0));
+                    s.framesOut += frames;
+                    ConvertBlock(block, frames, n, s.formatOut, &pcm);
                     if (!++s.audioSeq) ++s.audioSeq;  // never 0
                     SendGipFrame(kv.first, kv.second, kGipAudioSamples, uint8_t(kGipOptInternal | sub.first),
                                  s.audioSeq, pcm.data(), uint32_t(pcm.size()), 0, kQueueAudio);
@@ -2714,21 +2855,29 @@ private:
         ULONGLONG now = GetTickCount64();
         if (now >= audioReport_) {
             if (audioReport_)
-                printf("  %s HEADPHONES: %llu blocks sent (%.1f s), %llu skipped as late; recording underflows %d, "
-                       "overflows %d; volume %s\n",
-                       Now().c_str(), static_cast<unsigned long long>(audioBlocks_), audioBlocks_ * 0.008,
-                       static_cast<unsigned long long>(audioSkips_), capture_ ? capture_->Underflows() : 0,
-                       capture_ ? capture_->Overflows() : 0, capture_ ? capture_->VolumeText().c_str() : "-");
+                printf("  %s HEADPHONES: %llu blocks sent (%.1f s), %llu skipped as late; volume %s\n", Now().c_str(),
+                       static_cast<unsigned long long>(audioBlocks_), audioBlocks_ * 0.008,
+                       static_cast<unsigned long long>(audioSkips_), capture_ ? capture_->VolumeText().c_str() : "-");
+            for (auto& kv : clients_)
+                for (auto& sub : kv.second.subs) {
+                    SubDevice& s = sub.second;
+                    if (s.audio != SubDevice::Audio::kStreaming || !audioReport_) continue;
+                    if (capture_ && !jackTest_)
+                        printf("  %s JACK %u: %.1f ms of sound waits (aim %.0f), speed %+.0f ppm, %d holes, %d jumps\n",
+                               Now().c_str(), sub.first, s.reader.waitMs, s.reader.targetMs, s.reader.speed * 1e6,
+                               s.reader.holes, s.reader.jumps);
+                    if (s.micPackets) printf("  %s JACK %u: %s\n", Now().c_str(), sub.first, FlowReport(s).c_str());
+                }
             audioReport_ = now + 10000;
         }
     }
 
-    // 8 ms of 48 kHz stereo, as the jack's format wants it: little-endian
-    // 16-bit, resampled linearly and averaged to mono where needed.
-    static void ConvertBlock(const int16_t* src, unsigned frames, uint8_t format, std::vector<uint8_t>* out) {
+    // 48 kHz stereo as the jack's format wants it, `n` frames of it: little-
+    // endian 16-bit, resampled linearly and averaged to mono where needed.
+    static void ConvertBlock(const int16_t* src, unsigned frames, unsigned n, uint8_t format, std::vector<uint8_t>* out) {
         const unsigned rate = FormatRate(format), channels = FormatChannels(format);
-        const unsigned n = rate * kGipAudioIntervalMs / 1000;
-        out->resize(size_t(n) * channels * 2);
+        out->assign(size_t(n) * channels * 2, 0);
+        if (!frames) return;
         uint8_t* o = out->data();
         for (unsigned i = 0; i < n; ++i) {
             double pos = double(i) * 48000.0 / rate;
@@ -3179,6 +3328,10 @@ private:
     void HandleInput(Client& c, const uint8_t* d, uint32_t len) {
         ++c.inputs;
         if (len < 14) return;
+        // How often the controller reports while something moves.
+        if (c.lastInputQpc && QpcToUs(rxQpc_ - c.lastInputQpc) < 50000 && inputGapsUs_.size() < 200000)
+            inputGapsUs_.push_back(QpcToUs(rxQpc_ - c.lastInputQpc));
+        c.lastInputQpc = rxQpc_;
         memcpy(c.input, d, sizeof c.input);
         Slot* s = c.slot >= 0 ? &slots_[size_t(c.slot)] : nullptr;
         if (s && s->pad) {  // Stage 4: the report goes to the slot's virtual pad, with the controller's deadzones
@@ -3278,7 +3431,7 @@ private:
     std::array<Slot, kSlots> slots_ = {};
     std::map<Mac, ControllerSettings> settings_;  // by radio address
     LONGLONG rxQpc_ = 0;
-    std::vector<double> inputLatencyUs_, sendReportUs_, rumbleLatencyUs_;
+    std::vector<double> inputGapsUs_, inputLatencyUs_, sendReportUs_, rumbleLatencyUs_;
     int rumblesForwarded_ = 0, padsCreated_ = 0;
     ULONGLONG pairingEnds_ = 0;
     int savedChannel_ = 0;  // radio-channel.txt as read at start or last written

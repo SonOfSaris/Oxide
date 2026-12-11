@@ -255,7 +255,7 @@ public:
         inbox_.Wake();
     }
 
-    // Runs `fn` on the driver's thread, under its lock.
+    // Runs `fn` on the driver's thread.
     void Post(std::function<void(Radio&)> fn) {
         if (state_ != State::kRunning) return;
         {
@@ -265,21 +265,26 @@ public:
         inbox_.Wake();
     }
 
-    // Copies the driver's state for the window (UI thread only). It never waits
-    // for the driver: while the driver thread is busy (creating or removing a
-    // virtual pad can take a while, and Windows may need this thread to keep
-    // running meanwhile), it returns the last copy.
+    // Copies the driver's state for the window (UI thread only). Neither side
+    // ever waits for the other: the driver thread makes the copy when asked
+    // (Publish) and passes it on whole, so the window cannot hold up the
+    // controllers' inputs, and while the driver thread is busy (creating or
+    // removing a virtual pad can take a while, and Windows may need this
+    // thread to keep running meanwhile), this returns the last copy.
     bool Snapshot(RadioView* r, std::vector<ControllerView>* c, std::array<SlotView, kSlots>* s) {
-        std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
-        if (lock.owns_lock()) {
-            haveCopy_ = radio_ != nullptr;
-            if (radio_) radio_->Snapshot(&copyR_, &copyC_, &copyS_);
+        if (std::unique_ptr<Copy> fresh{fresh_.exchange(nullptr)}) {
+            copy_ = std::move(*fresh);
             lastFresh_ = GetTickCount64();
         }
-        if (!haveCopy_) return false;
-        *r = copyR_;
-        *c = copyC_;
-        *s = copyS_;
+        wantCopy_ = true;
+        if (state_ != State::kRunning && state_ != State::kStopping) {  // nothing runs, so nothing is late
+            copy_.running = false;
+            lastFresh_ = GetTickCount64();
+        }
+        if (!copy_.running) return false;
+        *r = copy_.radio;
+        *c = copy_.controllers;
+        *s = copy_.slots;
         return true;
     }
 
@@ -287,6 +292,27 @@ public:
     ULONGLONG BusyMs() const { return GetTickCount64() - lastFresh_; }
 
 private:
+    struct Copy {
+        bool running = false;
+        RadioView radio;
+        std::vector<ControllerView> controllers;
+        std::array<SlotView, kSlots> slots;
+    };
+
+    // Driver thread: a copy for the window, if it asked for one: between
+    // messages when it can be (`idle`), or 50 ms later at the latest.
+    void Publish(Radio& radio, bool idle) {
+        if (!wantCopy_) return;
+        const ULONGLONG now = GetTickCount64();
+        if (!idle && now < lastPublish_ + 50) return;
+        wantCopy_ = false;
+        lastPublish_ = now;
+        auto copy = std::make_unique<Copy>();
+        copy->running = true;
+        radio.Snapshot(&copy->radio, &copy->controllers, &copy->slots);
+        delete fresh_.exchange(copy.release());
+    }
+
     void Fail(const std::string& what) {
         printf("%s\n", what.c_str());
         std::lock_guard<std::mutex> lock(errMu_);
@@ -328,13 +354,10 @@ private:
         if (o.bridge) radio.SetBridge(true);
         if (o.headphones) radio.SetHeadphones(true, o.headphonesDevice, o.headphonesCopy);
         if (radio.Init()) {  // pairing waits for Pair or the adapter's button
-            {
-                std::lock_guard<std::mutex> lock(mu_);
-                radio_ = &radio;
-            }
             state_ = State::kRunning;
             printf("Driver running. Turn a controller on; to pair a new one, press Pair (or the adapter's button).\n");
             Message m;
+            RaisedThread raised;  // inputs and sound ahead of a busy game
             while (!stop_) {
                 bool got = inbox_.Pop(&m, radio.AudioPending() ? 1 : radio.RumblePending() ? 2 : 20);
                 std::deque<std::function<void(Radio&)>> cmds;
@@ -342,34 +365,24 @@ private:
                     std::lock_guard<std::mutex> lock(cmdMu_);
                     cmds.swap(cmds_);
                 }
-                std::lock_guard<std::mutex> lock(mu_);
                 if (got) Handle(radio, m);
                 for (auto& fn : cmds) fn(radio);
                 radio.PumpRumble();
                 radio.Tick();
+                Publish(radio, !got);
             }
             state_ = State::kStopping;
             if (powerOff_) {
-                {
-                    std::lock_guard<std::mutex> lock(mu_);
-                    radio.PowerOffClients();
-                }
+                radio.PowerOffClients();
                 ULONGLONG end = GetTickCount64() + 5000;
-                for (;;) {
-                    {
-                        std::lock_guard<std::mutex> lock(mu_);
-                        if (!radio.HasClients() || GetTickCount64() >= end) break;
-                    }
-                    if (inbox_.Pop(&m, 100)) {
-                        std::lock_guard<std::mutex> lock(mu_);
-                        Handle(radio, m);
-                    }
+                while (radio.HasClients() && GetTickCount64() < end) {
+                    if (inbox_.Pop(&m, 100)) Handle(radio, m);
+                    Publish(radio, true);
                 }
             }
-            std::lock_guard<std::mutex> lock(mu_);
             radio.Shutdown();
             radio.PrintSummary();
-            radio_ = nullptr;
+            delete fresh_.exchange(nullptr);
         } else {
             Fail("Radio init failed. (See the log.)");
         }
@@ -384,16 +397,15 @@ private:
     std::thread thread_;
     std::atomic<State> state_{State::kStopped};
     std::atomic<bool> stop_{false}, powerOff_{false};
-    std::mutex mu_, cmdMu_, errMu_;
-    Radio* radio_ = nullptr;
+    std::mutex cmdMu_, errMu_;
     Inbox inbox_;
     std::deque<std::function<void(Radio&)>> cmds_;
     std::string error_;
     // Snapshot's last copy (UI thread only)
-    bool haveCopy_ = false;
-    RadioView copyR_;
-    std::vector<ControllerView> copyC_;
-    std::array<SlotView, kSlots> copyS_ = {};
+    std::atomic<Copy*> fresh_{nullptr};    // made by the driver thread, taken by the window
+    std::atomic<bool> wantCopy_{false};
+    ULONGLONG lastPublish_ = 0;            // driver thread only
+    Copy copy_;                            // the window's
     ULONGLONG lastFresh_ = 0;
 };
 
@@ -2429,8 +2441,8 @@ void DrawHeadphonesBar(const RadioView& rv, bool running) {
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("The controllers' own output, one that plays nowhere. Windows switches to it while a\n"
-                          "headset plays, so the sound is in the headsets only. Automatic picks Voicemeeter VAIO3\n"
-                          "Input, which standard Voicemeeter and Banana have no strip for.");
+                          "headset plays, so the sound is in the headsets only. Automatic picks the quickest one:\n"
+                          "Steam's virtual output if nothing listens to it, else Voicemeeter VAIO3 Input.");
     ImGui::SameLine();
     if (ImGui::Checkbox("Copy: speakers keep playing", &g_config.headphonesCopy)) {
         SaveConfig();
@@ -3115,6 +3127,7 @@ HICON AppIcon(HINSTANCE inst, bool titleBar) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_log.Start();
     printf("gipui: elevated=%s\n", gip::IsElevated() ? "yes" : "no");
+    KeepProcessResponsive();  // it drives the controllers even when minimized
     LoadConfig();
 
     ImGui_ImplWin32_EnableDpiAwareness();

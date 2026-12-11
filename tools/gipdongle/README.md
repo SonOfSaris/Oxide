@@ -33,7 +33,7 @@ build\gipbind.exe microsoft               rem elevated: back to Microsoft's driv
 
 **`radio --jack-test`** also starts the headset jack's audio and plays a quiet test tone ([The headset jack's audio](#the-headset-jacks-audio---jack-test)). It implies `--auth`. Keep the headset off your ears until you know the level.
 
-**`--headphones`** (`radio` or `bridge`) sends what Windows plays to every controller's headset jack ([Headphones](#headphones---headphones)). It implies `--auth`. While a controller plays, Windows' output switches to the controllers' own output, a device that plays nowhere, and back afterwards. That device is picked automatically: *Voicemeeter VAIO3 Input*. If none fits, gipdongle lists the devices and stops.
+**`--headphones`** (`radio` or `bridge`) sends what Windows plays to every controller's headset jack ([Headphones](#headphones---headphones)). It implies `--auth`. While a controller plays, Windows' output switches to the controllers' own output, a device that plays nowhere, and back afterwards. That device is picked automatically: Steam's virtual output, or *Voicemeeter VAIO3 Input*. If none fits, gipdongle lists the devices and stops.
 - **`--device NAME`:** pick the device yourself. `NAME` is part of the device's name, for example `VAIO3`.
 - **`--copy`** instead: record Windows' default output as it is. It keeps playing there too.
 
@@ -197,26 +197,51 @@ What Windows plays goes to every controller with headphones in its jack. gipui h
 **Where the sound comes from: the controllers' own output device.**
 - **Recording:** gipdongle records the device by WASAPI loopback ([`loopback.h`](loopback.h)). This needs no administrator rights. Loopback copies a device's sound; it does not take it away from the device.
 - **A device that plays nowhere.** With Voicemeeter Banana, *Voicemeeter VAIO3 Input* is one: Banana has no strip for it. A quiet tone played to it showed on none of Banana's meters, inputs or buses. *Voicemeeter Input* and *AUX Input* are Banana strips 4 and 5 and go to A1 and B1, and B1 can carry a microphone too.
-- **Picked automatically** unless the user picks one (`loopback::AutomaticOutput`): *Voicemeeter VAIO3 Input*, which standard Voicemeeter and Banana have no strip for. With Voicemeeter closed, nothing plays it either. Voicemeeter Potato does give it a strip, so while Potato runs (`voicemeeter8.exe` or `voicemeeter8x64.exe`) nothing is picked. Then gipui copies Windows' output and asks for a device; gipdongle lists the devices and stops.
+- **Picked automatically** unless the user picks one (`loopback::AutomaticOutput`). The first of these that fits, quickest first ([Delay](#delay)):
+  1. *Speakers (Steam Streaming Speakers)*, if enabled. Only Steam Remote Play listens to it.
+  2. *Speakers (Steam Streaming Microphone)*, while the virtual microphone of that name is disabled. If it is enabled, an app could be recording it, so it doesn't count.
+  3. *Voicemeeter VAIO3 Input*, which standard Voicemeeter and Banana have no strip for. With Voicemeeter closed, nothing plays it either. Voicemeeter Potato does give it a strip, so it doesn't count while Potato runs (`voicemeeter8.exe` or `voicemeeter8x64.exe`).
+
+  If nothing fits, gipui copies Windows' output and asks for a device; gipdongle lists the devices and stops.
 - **The switch:** while any controller plays, that device is Windows' default output for the console and multimedia roles. The communications role is left alone. Apps that follow the default move their sound there, so only the headsets have it. When the last headset stops, the previous default comes back, unless the user picked another device meanwhile.
 - **How it switches:** through `IPolicyConfig`, Windows' own undocumented interface for the default device. Sound settings uses it, and so do EarTrumpet and SoundSwitch. It is the same from Windows 7 to 11.
 - **After a crash:** a marker file, `%ProgramData%\XboxControllerCustom\headphones-output.txt`, holds the switch while it lasts. The next radio start puts the old default back.
 - **What doesn't move:** an app that picked a particular output device, as some games do at launch, keeps playing there.
 
 **Volume.**
-- The recording is taken before the device's volume and mute. This was checked on the FiiO USB DAC and on Voicemeeter's inputs, which all report hardware volume: the recorded level stayed at -37.8 dBFS whether the device's volume was 48% or 100%.
-- So gipdongle applies the device's volume and mute itself. It reads them every 50 ms and eases a change in over about 5 ms, so there is no click.
+- **Devices with hardware volume** (the FiiO USB DAC, Voicemeeter's inputs) are recorded before their volume and mute: the recorded level stayed at -37.8 dBFS whether the volume was 48% or 100%. There gipdongle applies the volume and mute itself. It reads them every 50 ms and eases a change in over about 5 ms, so there is no click.
+- **Devices without it** (Steam's) are recorded after their volume: 30% gave -48.2 dBFS and 100% gave -30.0. There gipdongle applies nothing more.
+- **The level moves with the headsets.** `%ProgramData%\XboxControllerCustom\headphones-level.txt` keeps the device and volume they last played at. When they play through another device, its volume is set to that level, so a change of device never makes them louder. With nothing saved yet, VAIO3's volume is used, or else -18 dB (30%).
 - While the switch holds, Windows' volume keys set the headsets' volume. The jack's own speaker volume is the ceiling.
-- The jack's scale is steep. At 30 the headset was very quiet even with VAIO3 at -7.7 dB; at 100, VAIO3 at 20% to 30% (-24.4 to -18.2 dB) matched the speakers. Windows' volume at 100% is about 20 dB above that, so keep VAIO3 low.
+- The jack's scale is steep. At 30 the headset was very quiet even with VAIO3 at -7.7 dB; at 100, VAIO3 at 20% to 30% (-24.4 to -18.2 dB) matched the speakers. Windows' volume at 100% is about 20 dB above that, so keep it low.
 
 **`--copy`** records Windows' default output and follows it when it changes. Nothing switches, so the speakers keep playing too, and the headsets get the default device's volume.
 
-**Timing.** Recording runs on a thread of its own, resampled linearly to 48 kHz stereo if the device runs at another rate. It keeps 40 to 120 ms of sound in a buffer:
-- **More than that** (the device's clock runs faster than ours): it drops back to 40 ms.
-- **Empty:** silence until 40 ms has built up again.
-- **Nothing playing yet:** while no jack is streaming, nothing is kept.
+### Delay
 
-One 8 ms clock feeds every streaming jack the same block, converted to that jack's format.
+The sound used to reach the headset 0.25 to 0.4 s after the speakers would have played it (the user's estimate). Three clocks are involved: Windows', the PC's and the controller's. Wherever two of them meet, sound waits, and any difference between them adds up.
+
+**On the PC,** from an app handing Windows its sound to the driver having it ready to send (2026-12-11, 48 pulses each, about 22 ms of it the test app's own buffer):
+
+| Recorder | Device | Median | Range |
+|---|---|---|---|
+| Before | VAIO3 | 211 ms | 207–215 |
+| Now | VAIO3 | 176 ms | 169–182 |
+| Now | Steam Streaming Microphone | **44 ms** | 38–50 |
+
+- **The device matters most.** VAIO3's driver buffers over 100 ms of its own. A low-latency stream (`IAudioClient3`, 128 samples) held open on it brought that down by 55 ms in some runs and not at all in others, so gipdongle doesn't use one.
+- **Our buffer** ([`soundbuffer.h`](soundbuffer.h)) averages 20 ms instead of 40 to 120. Each jack reads the recording at its own pace, through a resampler that changes speed by at most 0.5% to keep the wait steady. If it runs dry, that jack keeps 4 ms more from then on, up to 60.
+- **Recording runs only while a jack plays.** An open sound stream would keep the PC awake. Meanwhile a silent stream of ours keeps the device running, so pauses in the sound don't empty the buffer.
+
+**In the controller.** Each packet from the jack starts with how many bytes of sound the controller wants per packet, which goes up and down with how full its buffer is (MS-GIPUSB 3.2.5.1.5). gipdongle used to ignore it, as xone does, and always sent 1,536. Now each packet is the size that jack last asked for. Without that, a controller whose clock runs 200 ppm slow would be 0.7 s behind after an hour, by simulation.
+
+**Checked so far:** the PC side by the measurements above, and an hour of play by simulation, with both clocks up to 200 ppm off. The wait stayed at 20 ms with no holes, and the resampler's distortion was 82 to 101 dB below the tone.
+
+**Not checked yet:** any of it through a headset, and how much the controller itself buffers.
+
+While a headset plays, the log has a report every 10 s:
+- `HEADPHONES`: packets sent, packets skipped as late, and the volume.
+- `JACK n`: the sound waiting, the speed change and any holes; then the controller's clock against the PC's, and the packet sizes it asked for.
 
 **Unplugging.** A jack that sends nothing for 1.5 s is taken as unplugged, and its stream stops. When the last one stops, the default output goes back. Plugging the headset in again makes the jack announce itself again, and it starts over.
 
@@ -224,7 +249,7 @@ One 8 ms clock feeds every streaming jack the same block, converted to that jack
 
 **Why not a sound device of our own?** A virtual sound device on Windows is a kernel driver, and 64-bit Windows loads only drivers Microsoft has signed. Scream, the open-source one, is cross-signed with a certificate that expired on 2023-07-06 and carries no timestamp. Windows 10 refused to install it ("considered unsigned, and Code Integrity is enforced"). So we use a device that already exists.
 
-**Tested** on 2026-12-09 with the 1697 controller and VAIO3 ([test 5](../../docs/audio-jack.md#test-5-windows-sound-2026-12-08-and-2026-12-09)):
+**Tested** on 2026-12-09, before the changes under [Delay](#delay), with the 1697 controller and VAIO3 ([test 5](../../docs/audio-jack.md#test-5-windows-sound-2026-12-08-and-2026-12-09)):
 - The speakers stayed silent while the headset played.
 - The volume keys set the headset's level. With the jack at 100, VAIO3 at 20% to 30% was just right.
 - Unplugging the headset gave the speakers Windows' output back within 20 ms of the jack being taken as unplugged. Plugging it in again took it back.
@@ -268,10 +293,19 @@ One 8 ms clock feeds every streaming jack the same block, converted to that jack
 
 Neither reply carries the controller's colour.
 
-**Latency.** At the end, the summary prints three figures:
+**Latency.** At the end, the summary prints four figures:
+- the time between a controller's input reports while something moves;
 - from the USB read to the virtual pad having the input;
 - of that, `SendReport` alone;
 - from the game's rumble callback to the radio.
+
+**Keeping it low** (2026-12-11):
+- **USB reads:** eight are always queued on each pipe, so a packet never waits for the driver to ask for it. Before, there was one.
+- **Priority:** the threads that read, forward and record run at Windows' highest ordinary priority. This only matters when the PC is overloaded. With 32 busy threads on 16 cores, handing a packet over took up to 384 ms at normal priority and up to 8 ms now. With cores to spare it takes 0.02 ms either way.
+- **gipui's window** gets copies of the driver's state. It used to share a lock with the driver, so drawing could hold up an input.
+- **Sending a command to the adapter** takes 0.03 ms, so sound packets don't hold up inputs.
+
+What remains is mostly outside the driver: how often the controller reports, the radio, and Windows' virtual pad.
 
 ## Results (Windows 10 19045, 2026-12-06)
 
