@@ -2529,6 +2529,25 @@ float DrawBrand() {
     return w;
 }
 
+// The Pair button: it starts 60 s of pairing, as the adapter's own button does.
+// While that runs it reads "Pairing...", or "Stop" under the mouse, and a click
+// ends it. Returns true when it is clicked.
+bool PairButton(bool pairing) {
+    // Its labels share one width, or it would shrink away from under the mouse.
+    const float w = ImGui::CalcTextSize("Pairing...").x + ImGui::GetStyle().FramePadding.x * 2;
+    // "Stop" waits until the mouse has left since the last click, so that it
+    // doesn't replace "Pair" the moment that is clicked.
+    static bool hovered = false, left = true;
+    if (!hovered) left = true;
+    const bool clicked = ImGui::Button(!pairing ? "Pair###pair" : hovered && left ? "Stop###pair" : "Pairing...###pair",
+                                       ImVec2(w, 0));
+    hovered = ImGui::IsItemHovered();  // for the next frame
+    if (clicked) left = false;
+    if (hovered && !pairing)
+        ImGui::SetTooltip("Lets a new controller pair for 60 seconds, as the adapter's own button does.");
+    return clicked;
+}
+
 // The top bar. From the left: three rows for the adapter, our driver and the
 // radio's figures; the headphones' block; the logo. The block is the tallest,
 // by its frame, so the rows and the logo start level with the block's own rows.
@@ -2609,7 +2628,10 @@ void DrawTopBar(const RadioView& rv, bool running) {
     ImGui::SameLine();
     if (ImGui::Button("Stop and turn controllers off")) g_driver.RequestStop(true);
     ImGui::SameLine();
-    if (ImGui::Button(rv.pairing ? "Pairing..." : "Pair (60 s)")) g_driver.Post([](Radio& r) { r.TogglePairing(true); });
+    if (PairButton(rv.pairing)) {
+        const bool on = !rv.pairing;
+        g_driver.Post([on](Radio& r) { r.TogglePairing(on); });
+    }
     ImGui::EndDisabled();
     if (running && rv.pairing) {
         ImGui::SameLine();

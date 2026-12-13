@@ -49,7 +49,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   Oxide looks once a second while its window is open, so plugging the adapter in, pulling it out or changing its driver elsewhere shows up by itself.
 - **Our driver:**
   - **Start**, **Stop**, and **Stop and turn controllers off**.
-  - **Pair (60 s)**: lets a new controller pair, as the adapter's own button does. Starting the driver does not pair: the radio starts on the channel where a controller last connected, so controllers paired before come straight back ([Channels](../gipdongle/README.md#channels)).
+  - **Pair**: lets a new controller pair for 60 s, as the adapter's own button does. Meanwhile the button reads **Pairing...**, and **Stop** under the mouse: a click ends the pairing early. Starting the driver does not pair: the radio starts on the channel where a controller last connected, so controllers paired before come straight back ([Channels](../gipdongle/README.md#channels)).
 - **Radio:** its channel, address and counts, while the driver runs.
 - **Headphones,** in a framed block of its own beside the logo: sends what Windows plays to every controller's headset jack ([gipdongle's headphones](../gipdongle/README.md#headphones---headphones)). Its two checkboxes are on the first row, the device on the second.
   - **through:** the controllers' own output device, one that plays nowhere. While a headset plays, Windows' output switches to it, so the speakers play only with Copy on. Windows' volume keys then set the headsets' volume. When the last headset stops, the output goes back.
