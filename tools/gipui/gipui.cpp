@@ -425,10 +425,32 @@ DriverHost g_driver;
 // colours only (no logos or artwork). The controller drawing stays an Xbox
 // controller; a theme recolours it, and the PlayStation ones label its face
 // buttons with shapes in the places they share (cross for A, circle for B,
-// square for X, triangle for Y).
+// square for X, triangle for Y). An empty slot is the outline of the console's
+// own controller port (Port).
 // ---------------------------------------------------------------------------
 
 enum class Glyphs { kLetters, kShapes };
+
+// What an empty slot is drawn as: the outline of the console's controller
+// port, or of what stands in for one where the console has none.
+// docs/controller-ports.md has where each shape comes from.
+enum class Port {
+    kUsbA,         // Xbox One
+    kUsbAPair,     // Xbox Series X|S: the port and the round Pair button beside it
+    kUsbATwo,      // Xbox 360: the two ports behind the door on its front
+    kUsbC,         // PlayStation 5
+    kPlayStation,  // PlayStation and PlayStation 2
+    kNes,
+    kSnes,
+    kN64,
+    kGameCube,
+    kWiiRemote,    // Wii: the Remote's extension connector, where the Nunchuk plugs in
+    kJoyConRail,   // Switch: the rail edge of a Joy-Con
+    kGameBoyLink,  // Game Boy: the link port
+    kDSubRounded,  // Genesis: a 9-pin D moulded with round corners
+    kDSubSquare,   // Atari 2600: the same D with sharper corners
+    kDreamcast,
+};
 
 struct Theme {
     const char* id;     // kept in gipui.ini
@@ -449,6 +471,7 @@ struct Theme {
     uint32_t padBody, padEdge, padIdle, padHot, padWell, padText;
     uint32_t face[4];  // A, B, X, Y: bottom, right, left, top
     Glyphs glyphs;
+    Port port;  // the outline of an empty slot
 };
 
 // clang-format off
@@ -458,86 +481,86 @@ const Theme kThemes[] = {
      0x171A1F, 0x1F2129, 0x1C1F26, 0x3B404D, 0xE6EBF0, 0x8A929E,
      0x335C45, 0x73D98C, 0x5DCAA5, 0xFF9966, 0x80D9FF,
      0x343A46, 0x5A6270, 0x4E5664, 0x78C8FF, 0x1E2128, 0xE6EBF0,
-     {0x6EC44A, 0xE24A3C, 0x4092E4, 0xECC43C}, Glyphs::kLetters},
+     {0x6EC44A, 0xE24A3C, 0x4092E4, 0xECC43C}, Glyphs::kLetters, Port::kUsbA},
     {"xboxseries",  "Xbox Series X|S", "Microsoft", false, false, 6,
      0x0C0C0D, 0x151617, 0x1A1B1D, 0x2E3033, 0xF0F0F0, 0x8E9196,
      0x107C10, 0x5BC236, 0x5BC236, 0xFF8A65, 0x7FD3FF,
      0x222326, 0x3E4044, 0x3A3C41, 0x9BF00B, 0x0E0E0F, 0xE8E8E8,
-     {0x5DBB3F, 0xE0443A, 0x3B8EDB, 0xEFC23A}, Glyphs::kLetters},
+     {0x5DBB3F, 0xE0443A, 0x3B8EDB, 0xEFC23A}, Glyphs::kLetters, Port::kUsbAPair},
     {"xbox360",     "Xbox 360",        "Microsoft", true,  false, 6,
      0xE4E7EA, 0xF2F3F5, 0xFFFFFF, 0xC3C8CE, 0x22262A, 0x646C76,
      0xB4DB82, 0x3F9418, 0x2B7F17, 0xC2410C, 0x1E6FB5,
      0xF4F5F6, 0xA9AFB6, 0xC9CED4, 0x6CC417, 0x8E959D, 0x2B2F33,
-     {0x5DAE2F, 0xD93A2E, 0x2F7BD0, 0xE8B91E}, Glyphs::kLetters},
+     {0x5DAE2F, 0xD93A2E, 0x2F7BD0, 0xE8B91E}, Glyphs::kLetters, Port::kUsbATwo},
 
     {"ps1",         "PlayStation",     "Sony",      true,  false, 3,
      0xCDCED1, 0xDCDDDF, 0xE9EAEB, 0xA2A4A9, 0x1E1F22, 0x52555B,
      0xB9C0D8, 0x2E5FB0, 0x0B7A3B, 0xB3202A, 0x2E5FB0,
      0xC4C5C8, 0x8C8E93, 0x85878D, 0x2E5FB0, 0x46484D, 0xF2F2F4,
-     {0x6E9BE0, 0xE8505A, 0xDA78BC, 0x24B394}, Glyphs::kShapes},
+     {0x6E9BE0, 0xE8505A, 0xDA78BC, 0x24B394}, Glyphs::kShapes, Port::kPlayStation},
     {"ps2",         "PlayStation 2",   "Sony",      false, false, 2,
      0x0A0B0F, 0x13151B, 0x171A21, 0x2A2F3B, 0xE7E9EF, 0x878D9A,
      0x1F3F99, 0x5B8CFF, 0x58B7FF, 0xFF6B5B, 0x8FB3FF,
      0x1B1C20, 0x3A3D45, 0x30333A, 0x4A7DFF, 0x0B0C0E, 0xE7E9EF,
-     {0x7FA8E8, 0xF06A72, 0xE08BC8, 0x3CC7A6}, Glyphs::kShapes},
+     {0x7FA8E8, 0xF06A72, 0xE08BC8, 0x3CC7A6}, Glyphs::kShapes, Port::kPlayStation},
     {"ps5",         "PlayStation 5",   "Sony",      false, false, 10,
      0x0B1020, 0x121A33, 0x16203D, 0x2A365E, 0xF2F4FA, 0x8E98B8,
      0x0070D1, 0x4BA3FF, 0x5CC8FF, 0xFF7A6B, 0xA9CCFF,
      0xE8EBF1, 0xA7ADBB, 0x2B2F3A, 0x3D9BFF, 0x1C1F27, 0xF2F4FA,
-     {0x8DB4F0, 0xF08C92, 0xE6A1D3, 0x6FD8C0}, Glyphs::kShapes},
+     {0x8DB4F0, 0xF08C92, 0xE6A1D3, 0x6FD8C0}, Glyphs::kShapes, Port::kUsbC},
 
     {"nes",         "NES",             "Nintendo",  false, true,  0,
      0x1E1E1F, 0x2A2A2B, 0x313132, 0x4C4C4E, 0xE9E8E4, 0xA09F9A,
      0xB71C1C, 0xE53935, 0x8BD17C, 0xFF7043, 0x90CAF9,
      0xCFCECA, 0x8D8C88, 0x505054, 0xE53935, 0x3A3A3B, 0xE9E8E4,
-     {0xD32F2F, 0xD32F2F, 0xD32F2F, 0xD32F2F}, Glyphs::kLetters},
+     {0xD32F2F, 0xD32F2F, 0xD32F2F, 0xD32F2F}, Glyphs::kLetters, Port::kNes},
     {"snes",        "Super Nintendo",  "Nintendo",  true,  false, 5,
      0xD0D0D7, 0xDEDEE5, 0xE9E9EE, 0xA4A3B3, 0x211F2D, 0x58566A,
      0xBDB6E3, 0x5B4E9A, 0x2F7D3B, 0xB0303C, 0x4B4FB5,
      0xDADADF, 0x9C9AA8, 0x4A4757, 0x7B68D8, 0x5E5C6C, 0xF2F1F7,
-     {0xE6B71E, 0xD12F3A, 0x2E9A4B, 0x2B5FC2}, Glyphs::kLetters},
+     {0xE6B71E, 0xD12F3A, 0x2E9A4B, 0x2B5FC2}, Glyphs::kLetters, Port::kSnes},
     {"n64",         "Nintendo 64",     "Nintendo",  false, false, 6,
      0x1D1E23, 0x26282E, 0x2B2D34, 0x41444D, 0xEDEDED, 0x9A9EA8,
      0x2E4EB2, 0xF2C12E, 0x4CC266, 0xEF5350, 0xF2C12E,
      0x9C9EA3, 0x6C6E73, 0x4A4C52, 0xF2C12E, 0x2F3136, 0xEDEDED,
-     {0x2F4FB4, 0x2E9E46, 0xF2C12E, 0xD7262E}, Glyphs::kLetters},
+     {0x2F4FB4, 0x2E9E46, 0xF2C12E, 0xD7262E}, Glyphs::kLetters, Port::kN64},
     {"gamecube",    "GameCube",        "Nintendo",  false, false, 8,
      0x1A152C, 0x221C3A, 0x282144, 0x40376A, 0xEFEBF9, 0xA59DC4,
      0x5646A6, 0x9D8BFF, 0x4CD08A, 0xFF6B5E, 0xC3B5FF,
      0x5B50A3, 0x8479C4, 0x3C3470, 0xF5C518, 0x2A2452, 0xEFEBF9,
-     {0x2BB673, 0xE0453B, 0xC9C5D6, 0xC9C5D6}, Glyphs::kLetters},
+     {0x2BB673, 0xE0453B, 0xC9C5D6, 0xC9C5D6}, Glyphs::kLetters, Port::kGameCube},
     {"wii",         "Wii",             "Nintendo",  true,  false, 12,
      0xECEFF3, 0xF7F9FB, 0xFFFFFF, 0xCBD3DC, 0x283039, 0x66717D,
      0xC4ECFA, 0x18A6DD, 0x0B76A3, 0xD23F3A, 0x0B76A3,
      0xF5F6F7, 0xB5BCC4, 0xD3D8DE, 0x34BEED, 0xA3AAB2, 0x283039,
-     {0x34BEED, 0x34BEED, 0x34BEED, 0x34BEED}, Glyphs::kLetters},
+     {0x34BEED, 0x34BEED, 0x34BEED, 0x34BEED}, Glyphs::kLetters, Port::kWiiRemote},
     {"switch",      "Nintendo Switch", "Nintendo",  false, false, 12,
      0x1B1B1D, 0x232325, 0x2A2A2D, 0x3D3D41, 0xF1F1F1, 0x9C9CA1,
      0xC8101E, 0x00C3E3, 0x00C3E3, 0xFF4554, 0x00C3E3,
      0x323236, 0x505056, 0x4A4A50, 0xFF4554, 0x161618, 0xF1F1F1,
-     {0xFF4554, 0xFF4554, 0x00C3E3, 0x00C3E3}, Glyphs::kLetters},
+     {0xFF4554, 0xFF4554, 0x00C3E3, 0x00C3E3}, Glyphs::kLetters, Port::kJoyConRail},
     {"gameboy",     "Game Boy",        "Nintendo",  true,  true,  0,
      0x9BBC0F, 0x8BAC0F, 0x9BBC0F, 0x306230, 0x0F380F, 0x306230,
      0x9BBC0F, 0x0F380F, 0x0F380F, 0x7A2E0E, 0x0F380F,
      0x8BAC0F, 0x306230, 0x306230, 0x0F380F, 0x306230, 0x9BBC0F,
-     {0x0F380F, 0x0F380F, 0x0F380F, 0x0F380F}, Glyphs::kLetters},
+     {0x0F380F, 0x0F380F, 0x0F380F, 0x0F380F}, Glyphs::kLetters, Port::kGameBoyLink},
 
     {"genesis",     "Genesis",         "Sega",      false, false, 3,
      0x0B0B0B, 0x151515, 0x1A1A1A, 0x343434, 0xEDEDED, 0x939393,
      0xB3121D, 0xE2231A, 0x4DA3FF, 0xFF6A4D, 0x4DA3FF,
      0x1C1C1C, 0x3C3C3C, 0x343434, 0xE2231A, 0x0A0A0A, 0xEDEDED,
-     {0xBDBDBD, 0xBDBDBD, 0xBDBDBD, 0xBDBDBD}, Glyphs::kLetters},
+     {0xBDBDBD, 0xBDBDBD, 0xBDBDBD, 0xBDBDBD}, Glyphs::kLetters, Port::kDSubRounded},
     {"dreamcast",   "Dreamcast",       "Sega",      true,  false, 8,
      0xEBEBE6, 0xF5F5F1, 0xFFFFFF, 0xCDCDC5, 0x25272A, 0x676A6F,
      0xF7B088, 0xE0581A, 0x1565C0, 0xC62828, 0x1565C0,
      0xF0F0EB, 0xB3B3AB, 0xCACAC2, 0xF26A21, 0x9E9E96, 0x2B2B2B,
-     {0xE03A3E, 0x2F6FD6, 0xF2C230, 0x2EA055}, Glyphs::kLetters},
+     {0xE03A3E, 0x2F6FD6, 0xF2C230, 0x2EA055}, Glyphs::kLetters, Port::kDreamcast},
 
     {"atari2600",   "Atari 2600",      "Atari",     false, true,  0,
      0x16100B, 0x21170F, 0x281D13, 0x4B3726, 0xF2E7D7, 0xA9957C,
      0x6E4322, 0xE8731C, 0xF0B24A, 0xE5533B, 0xE8731C,
      0x1B1B1B, 0x3D3D3D, 0x363636, 0xD2401E, 0x0B0B0B, 0xF2E7D7,
-     {0xC8321E, 0xC8321E, 0xC8321E, 0xC8321E}, Glyphs::kLetters},
+     {0xC8321E, 0xC8321E, 0xC8321E, 0xC8321E}, Glyphs::kLetters, Port::kDSubSquare},
 };
 // clang-format on
 constexpr int kThemeCount = int(sizeof kThemes / sizeof kThemes[0]);
@@ -1628,30 +1651,166 @@ void DashedPolyline(ImDrawList* dl, const std::vector<ImVec2>& pts, ImU32 col, f
     flush();
 }
 
-// An empty slot: the dashed outline of a GameCube controller socket, a circle
-// with its top cut flat and small rounded corners where the two meet. Centred
-// in the w x h box at `o`.
-void DrawPort(ImDrawList* dl, ImVec2 o, float w, float h, float u) {
-    const float pi = 3.14159265f, cut = 0.7f;  // the flat top sits 0.7 radii above the centre
-    const float r = std::min(w * 0.32f, h * 0.85f / (1 + cut)) * 0.64f;
-    const float cx = o.x + w / 2, top = o.y + (h - r * (1 + cut)) / 2, cy = top + r * cut;
-    const float side = asinf(cut), fillet = 6 * u, bend = 0.16f;  // corner: along the top, and round the circle
+// A closed outline, built point by point in a port's own units.
+struct Outline {
     std::vector<ImVec2> pts;
-    auto circle = [&](float t) { return ImVec2(cx + r * cosf(t), cy + r * sinf(t)); };
-    auto corner = [&](ImVec2 a, ImVec2 c, ImVec2 b) {  // a quadratic curve from a to b, pulled toward c
-        for (int i = 0; i <= 6; ++i) {
+    void To(float x, float y) { pts.push_back(ImVec2(x, y)); }
+    // A curve from the last point to (x, y), pulled toward the corner (cx, cy).
+    void Curve(float cx, float cy, float x, float y) {
+        const ImVec2 a = pts.back();
+        for (int i = 1; i <= 6; ++i) {
             const float t = float(i) / 6, s = 1 - t;
-            pts.push_back(ImVec2(s * s * a.x + 2 * s * t * c.x + t * t * b.x, s * s * a.y + 2 * s * t * c.y + t * t * b.y));
+            To(s * s * a.x + 2 * s * t * cx + t * t * x, s * s * a.y + 2 * s * t * cy + t * t * y);
         }
-    };
-    const ImVec2 right = circle(-side), left = circle(pi + side);  // where the flat top meets the circle
-    corner(ImVec2(right.x - fillet, top), right, circle(-side + bend));
-    for (int i = 1; i < 48; ++i) {  // round the bottom, right to left
-        const float t0 = -side + bend, t1 = pi + side - bend;
-        pts.push_back(circle(t0 + (t1 - t0) * float(i) / 48));
     }
-    corner(circle(pi + side - bend), left, ImVec2(left.x + fillet, top));
-    DashedPolyline(dl, pts, Col(Mix(T().card, T().muted, 0.5f)), 4.8f * u, 9 * u, 6 * u);  // closing it draws the flat top
+    // Part of an ellipse about (cx, cy), from angle a0 to a1 in degrees. 0 points
+    // right and 90 down, so rising angles run clockwise on screen.
+    void Arc(float cx, float cy, float rx, float ry, float a0, float a1) {
+        const int steps = std::max(4, int(fabsf(a1 - a0) / 5));
+        for (int i = 0; i <= steps; ++i) {
+            const float t = (a0 + (a1 - a0) * float(i) / float(steps)) * 3.14159265f / 180;
+            To(cx + rx * cosf(t), cy + ry * sinf(t));
+        }
+    }
+};
+
+Outline RoundRect(float x, float y, float w, float h, float r) {
+    Outline o;
+    o.Arc(x + w - r, y + r, r, r, -90, 0);
+    o.Arc(x + w - r, y + h - r, r, r, 0, 90);
+    o.Arc(x + r, y + h - r, r, r, 90, 180);
+    o.Arc(x + r, y + r, r, r, 180, 270);
+    return o;
+}
+
+// A polygon with each corner eased by a curve that starts `radii[i]` back along
+// both of its sides (or half a side, if that is shorter).
+Outline EasedPolygon(const std::vector<ImVec2>& corners, const std::vector<float>& radii) {
+    Outline o;
+    const size_t n = corners.size();
+    for (size_t i = 0; i < n; ++i) {
+        const ImVec2 v = corners[i];
+        auto toward = [&](ImVec2 q) {
+            const float dx = q.x - v.x, dy = q.y - v.y, len = sqrtf(dx * dx + dy * dy);
+            const float t = std::min(radii[i], len / 2) / len;
+            return ImVec2(v.x + dx * t, v.y + dy * t);
+        };
+        const ImVec2 in = toward(corners[(i + n - 1) % n]), out = toward(corners[(i + 1) % n]);
+        o.To(in.x, in.y);
+        o.Curve(v.x, v.y, out.x, out.y);
+    }
+    return o;
+}
+
+// The outlines of port `p`, and in `width` how wide they are drawn together in
+// a full-size slot (pixels at 100%). Each port is in the units it was measured
+// in: millimetres where a connector drawing gave them, otherwise pixels of a
+// straight-on photo. As you face the console, y down.
+// docs/controller-ports/drafts.py has the same numbers, with the pins, tongues
+// and bezels that the app leaves out.
+std::vector<Outline> PortOutlines(Port p, float* width) {
+    const auto usbA = [](float x) { return RoundRect(x, 0, 12.5f, 5.12f, 0.4f); };
+    const auto dsub = [](float r) {  // wide side up, its ends slanted 10 degrees
+        return EasedPolygon({{0, 0}, {16.92f, 0}, {15.445f, 8.36f}, {1.475f, 8.36f}}, {r, r, r, r});
+    };
+    Outline o;
+    switch (p) {
+    case Port::kUsbA:
+        *width = 96;
+        return {usbA(0)};
+    case Port::kUsbAPair:
+        *width = 140;
+        o.Arc(18.75f, 2.56f, 3.1f, 3.1f, 0, 352.5f);  // the Pair button, a port's length along
+        return {usbA(0), o};
+    case Port::kUsbATwo:
+        *width = 140;
+        return {usbA(0), usbA(18.75f)};
+    case Port::kUsbC:
+        *width = 104;
+        return {RoundRect(0, 0, 8.34f, 2.56f, 1.28f)};
+    case Port::kPlayStation:  // flat top, and both lower corners cut away in a wide curve
+        *width = 140;
+        o.Arc(437, 8, 8, 8, -90, 0);
+        o.Arc(403, 43, 42, 48, 0, 90);
+        o.Arc(42, 43, 42, 48, 90, 180);
+        o.Arc(8, 8, 8, 8, 180, 270);
+        return {o};
+    case Port::kNes:  // upright, its top right corner cut off
+        *width = 53.7f;
+        return {EasedPolygon({{0, 0}, {33, 0}, {63, 35.8f}, {63, 101.7f}, {0, 101.7f}}, {9, 5.4f, 5.4f, 9, 9})};
+    case Port::kSnes:  // port 1: round end on the left, square end on the right
+        *width = 136;
+        o.Arc(34.8f, 1, 1, 1, -90, 0);
+        o.Arc(34.8f, 8.9f, 1, 1, 0, 90);
+        o.Arc(4.95f, 4.95f, 4.95f, 4.95f, 90, 270);
+        return {o};
+    case Port::kN64:  // arched top, flat bottom
+        *width = 71;
+        o.Arc(37, 37, 37, 37, 180, 360);
+        o.Arc(66, 48, 8, 8, 0, 90);
+        o.Arc(8, 48, 8, 8, 90, 180);
+        return {o};
+    case Port::kGameCube: {  // a circle of radius 1 about (0, 0), its top cut flat 0.7 above the centre
+        const float pi = 3.14159265f, cut = 0.7f, side = asinf(cut);
+        const float fillet = 0.154f, bend = 0.16f;  // the corner: along the top, and round the circle
+        const float deg = 180 / pi, ex = cosf(side), bx = cosf(side - bend), by = -sinf(side - bend);
+        *width = 77.8f;
+        o.To(ex - fillet, -cut);
+        o.Curve(ex, -cut, bx, by);
+        o.Arc(0, 0, 1, 1, (-side + bend) * deg, (pi + side - bend) * deg);
+        o.Curve(-ex, -cut, -ex + fillet, -cut);
+        return {o};
+    }
+    case Port::kWiiRemote:  // the notch is on the Remote's button side
+        *width = 95.3f;
+        return {EasedPolygon({{0, 0}, {95, 0}, {105, 25}, {165, 25}, {175, 0}, {270, 0}, {270, 155}, {0, 155}},
+                             {22, 6, 6, 6, 6, 22, 22, 22})};
+    case Port::kJoyConRail:
+        *width = 172;
+        return {RoundRect(0, 0, 573, 60, 9)};
+    case Port::kGameBoyLink:  // both lower corners cut off
+        *width = 90;
+        return {EasedPolygon({{0, 0}, {100, 0}, {100, 36.5f}, {86, 50}, {14, 50}, {0, 36.5f}}, {3, 3, 2, 2, 2, 2})};
+    case Port::kDSubRounded:
+        *width = 96;
+        return {dsub(2.0f)};
+    case Port::kDSubSquare:
+        *width = 96;
+        return {dsub(0.9f)};
+    case Port::kDreamcast:  // flat top, straight sides, round bottom
+        *width = 70.4f;
+        o.Arc(162, 18, 18, 18, -90, 0);
+        o.Arc(90, 87, 90, 65, 0, 180);
+        o.Arc(18, 18, 18, 18, 180, 270);
+        return {o};
+    }
+    return {};
+}
+
+// An empty slot: the dashed outline of the controller port of the theme's
+// console, centred in the w x h box at `o`.
+void DrawPort(ImDrawList* dl, ImVec2 o, float w, float h, float u) {
+    float width = 0;
+    const std::vector<Outline> outlines = PortOutlines(T().port, &width);
+    ImVec2 lo, hi;
+    bool any = false;
+    for (const Outline& outline : outlines)
+        for (const ImVec2& p : outline.pts) {
+            if (!any) lo = hi = p;
+            any = true;
+            lo = ImVec2(std::min(lo.x, p.x), std::min(lo.y, p.y));
+            hi = ImVec2(std::max(hi.x, p.x), std::max(hi.y, p.y));
+        }
+    if (!any || hi.x <= lo.x) return;
+    const float k = width * (w / 190) / (hi.x - lo.x);  // a full-size slot's drawing is 190 wide at 100%
+    const ImVec2 origin(o.x + w / 2 - (lo.x + hi.x) / 2 * k, o.y + h / 2 - (lo.y + hi.y) / 2 * k);
+    const ImU32 col = Col(Mix(T().card, T().muted, 0.5f));
+    for (const Outline& outline : outlines) {
+        std::vector<ImVec2> pts;
+        pts.reserve(outline.pts.size());
+        for (const ImVec2& p : outline.pts) pts.push_back(ImVec2(origin.x + p.x * k, origin.y + p.y * k));
+        DashedPolyline(dl, pts, col, 4.8f * u, 9 * u, 6 * u);  // closing each one draws its last side
+    }
 }
 
 // The body colour chosen for a controller in Customize, or 0 for none.

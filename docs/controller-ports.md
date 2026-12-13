@@ -1,6 +1,8 @@
 # Controller ports of the theme consoles
 
-Researched 2026-12-12. The question: Oxide draws an empty slot as the dashed outline of a GameCube controller socket (`DrawPort` in `tools/gipui/gipui.cpp`). What would the matching outline be for each of the 16 themes: which port the console uses for controllers, its shape as you face it, and the details around it?
+Researched 2026-12-12. The question: Oxide drew an empty slot as the dashed outline of a GameCube controller socket, whatever the theme. What would the matching outline be for each of the 16 themes: which port the console uses for controllers, its shape as you face it, and the details around it?
+
+**Built the same day.** Oxide now draws each theme's own outline (`PortOutlines` in `tools/gipui/gipui.cpp`). See [What was chosen](#what-was-chosen) and [The drafts](#the-drafts).
 
 Every shape here is described **looking straight into the socket on the console, as mounted**. A plug's face is the mirror image of its socket and many pinout pages draw the plug, so each outline was taken from a photo or drawing of the console side, not from a pinout diagram alone.
 
@@ -9,7 +11,7 @@ Every shape here is described **looking straight into the socket on the console,
 - **Nine themes have a wired controller port of their own.** NES, Super Nintendo, Nintendo 64, GameCube, PlayStation, PlayStation 2, Genesis, Dreamcast and Atari 2600. Seven outlines between them: PlayStation and PlayStation 2 share one port, Genesis and Atari 2600 share the DE-9.
 - **Four are USB:** Xbox 360, Xbox One, Xbox Series X|S (USB-A) and PlayStation 5 (USB-C, plus USB-A on the 2020 model).
 - **Three have no controller port:** Wii, Switch and Game Boy. Each has a recognisable stand-in (below).
-- **The GameCube outline we draw is right.** The flat sits 0.68 to 0.76 radii above the centre in the sources; `DrawPort` uses 0.70.
+- **The GameCube outline Oxide already drew is right.** The flat sits 0.68 to 0.76 radii above the centre in the sources; Oxide uses 0.70.
 
 | Theme | Port | Outline, facing the console | Width : height | Inside | Around it |
 |---|---|---|---|---|---|
@@ -44,7 +46,7 @@ No maker's drawing with socket dimensions was found for any proprietary port. Mi
 
 - **Outline:** an upright rectangle with rounded corners and the top-right corner cut off at about 45 degrees. The recess and the raised pin block inside it have the same shape. Both ports face the same way. ([close-up][nes-photo], [NESdev][nesdev-pinout])
 - **Pins:** left column of four (GND, CLK, OUT, D0 from the top), right column of three level with the lower three rows (+5V, D3, D4). The top-right position is empty. ([NESdev][nesdev-pinout])
-- **Proportions:** recess about 0.6 wide to 1 tall. The cut takes about 40% of the top edge and 30% of the right edge. Hole pitch 4.06 mm in a replica part. ([raphnet drawing][raphnet-nes], photo)
+- **Proportions:** recess 0.62 wide to 1 tall. The cut takes 48% of the top edge and 35% of the right edge, measured on the close-up for the drafts. Hole pitch 4.06 mm in a replica part. ([raphnet drawing][raphnet-nes], [photo][nes-photo])
 - **Around it:** two ports side by side at the lower right of the front, each in its own rounded-rectangle bezel, with a red 1 and 2 printed above. Nintendo calls them Controller Socket 1 and 2. ([manual][nes-manual])
 
 ### Super Nintendo (SNS-001, SHVC-001, PAL)
@@ -65,7 +67,7 @@ No maker's drawing with socket dimensions was found for any proprietary port. Mi
 ### GameCube
 
 - **Outline:** a circle with the top cut flat. Three sources agree on flat-up: [int03's socket diagram][gc-int03], [design patent D456,853][gc-patent] and a straight-on photo of the same sockets on a Wii ([Commons][gc-wii-photo]).
-- **Where the flat sits:** 0.68 R (raphnet), 0.70 R (patent), 0.74 to 0.76 R (photo). `DrawPort` uses 0.70 and needs no change.
+- **Where the flat sits:** 0.68 R (raphnet), 0.70 R (patent), 0.74 to 0.76 R (photo). Oxide uses 0.70, as it did before.
 - **Inside:** a flat tongue across the middle, contacts 1 to 3 on top and 4 to 6 beneath, about 0.69 x 0.22 of the opening's diameter. ([int03][gc-int03], [raphnet drawing][raphnet-gc])
 - **Around it:** four in a straight row, numbered by raised dots above each; a ring about 1.6 times the opening's diameter. The patent shows sockets 1 and 4 set higher, which the production console does not have.
 
@@ -160,15 +162,31 @@ These are suggestions. Each detail is one seen on the console.
 
 ## Fitting the slot
 
-The slot's drawing area is 300 : 212, and today's socket fills about 41% of its width and half its height. Shapes near 1 : 1 to 2 : 1 fit as they are. The wide ones (PlayStation at 5 : 1, Super Nintendo at 3.6 : 1) would span more of the width. The Switch's rail at 9.5 : 1 only fits lying across the slot or as a pair.
+The slot's drawing area is 300 : 212, and the GameCube socket fills about 41% of its width and half its height. Shapes near 1 : 1 to 2 : 1 fit as they are. The wide ones (PlayStation at 5 : 1, Super Nintendo at 3.6 : 1) would span more of the width. The Switch's rail at 9.5 : 1 only fits lying across the slot or as a pair.
 
-## Choices still to make
+## What was chosen
 
-- **Wii:** the Remote's extension connector (unique to the Wii) or the GameCube sockets (literally on the console, but the same as the GameCube theme).
-- **Switch:** the Joy-Con rail edge (says "a Joy-Con goes here") or USB-C (simple, but generic).
-- **Game Boy:** the link port (the only connector for a second player) or the cartridge (more recognisable, but it says "game").
-- **Super Nintendo:** draw every slot as port 1, or mirror alternate slots as the console does.
-- **How much detail:** the outline alone, or also the pins, blocks and tongues inside it.
+- **How much detail:** the outline alone. The drafts also drew the pins, blocks, tongues and bezels; the owner liked those but chose the plain outlines for the app, and asked for the detailed drafts to be kept.
+- **Wii:** the Remote's extension connector, notch up (the button side). The GameCube sockets are literally on the console, but would repeat the GameCube theme.
+- **Switch:** the Joy-Con rail edge, lying across the slot. USB-C is simpler, but generic.
+- **Game Boy:** the link port. The cartridge is more recognisable, but it says "game".
+- **Super Nintendo:** every slot is drawn as port 1, round end on the left. Mirroring alternate slots, as the console does, was not done.
+- **Shared connectors:** with the outline alone, PlayStation and PlayStation 2 are the same shape. Genesis and Atari 2600 differ only in corner rounding. Xbox 360 shows two ports, Xbox Series X|S a port and the Pair button, Xbox One a single port.
+- **Xbox 360:** its two ports are drawn a little larger than in the drafts, where the door's outline took up room.
+
+## The drafts
+
+[controller-ports/drafts.png](controller-ports/drafts.png) shows every theme twice on its own slot card: with inner details, and outline only. It was the sheet the owner chose from.
+
+| File | What it is |
+|---|---|
+| [drafts.png](controller-ports/drafts.png) | The sheet as an image |
+| [drafts.html](controller-ports/drafts.html) | The same sheet as a page of vector drawings |
+| [drafts.py](controller-ports/drafts.py) | The script that makes the page; it holds every shape's numbers, details included |
+
+**How the shapes were checked.** Eight were measured on a straight-on photo and then laid over that photo: NES, Super Nintendo, Nintendo 64, PlayStation, Dreamcast, the Wii Remote's connector, the Joy-Con rail and the Game Boy's link port. All eight lined up; `drafts.py ov` prints the overlay used. The USB and D shapes come from the connector drawings above and were not overlaid. The GameCube socket is Oxide's earlier drawing.
+
+**Checked in the app.** A scratch program that includes `gipui.cpp` rendered `DrawPort` for all 16 themes, and the main window in three of them. The outlines match the sheet's outline-only column, except the larger Xbox 360 ports.
 
 ## What was not established
 

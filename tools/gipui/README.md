@@ -61,7 +61,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 **Virtual slots:** four cards. Each one is one of Windows' built-in virtual Xbox controllers.
 - **Virtual pads are always on** while the driver runs. A switch used to turn them off, which left the controllers connected but invisible to games; to keep one controller out of games, use **Unplug** on its slot. The old `bridge=` line in `gipui.ini` is ignored.
 - **A new controller takes the first free slot.** This used to be a checkbox (**Auto-assign**); it is always on now, and a controller can be dragged to another slot afterwards.
-- **What games see:** while a controller feeds the slot, the card draws the slot's live XInput state in the controller's colour. Otherwise it draws an empty port.
+- **What games see:** while a controller feeds the slot, the card draws the slot's live XInput state in the controller's colour. Otherwise it draws the dashed outline of an empty port: the controller port of the theme's console ([Themes](#themes)).
 - **Plugging in:** drag a controller onto a slot. Drag from one slot to another to swap them; games see no disconnect (see [Swapping slots](#swapping-slots)).
 - **Keep:** keeps the slot's virtual pad while its controller is off, so games keep its player number.
 - **Unplug:** takes the controller out of the slot.
@@ -117,8 +117,28 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 - **The controller drawings:** for controllers with no colour chosen, the body, the sticks and D-pad, and the dark parts (bumpers, stick bases, face buttons). For every controller, the pressed colour and the face buttons' letters in that console's colours.
 - **Labels:** the PlayStation themes label the face buttons with shapes in the places they share: cross for A, circle for B, square for X, triangle for Y.
 - **Shape:** the corner rounding. The NES, Game Boy and Atari themes outline their buttons and fields.
+- **Empty slots:** the dashed outline is that console's controller port, as you face the console:
 
-**What it doesn't change:** the drawing stays an Xbox controller. The themes borrow each console's colours only, with no logos or artwork.
+  | Themes | Outline |
+  |---|---|
+  | Xbox One | A USB-A port |
+  | Xbox Series X\|S | A USB-A port and the round Pair button beside it |
+  | Xbox 360 | The two USB-A ports behind the door on its front |
+  | PlayStation, PlayStation 2 | Their controller port: flat on top, both lower corners cut away |
+  | PlayStation 5 | A USB-C port |
+  | NES | Its socket: upright, the top right corner cut off |
+  | Super Nintendo | Its socket: a long slot with one round end (port 1, round end on the left) |
+  | Nintendo 64 | Its socket: arched on top, flat below |
+  | GameCube | Its socket: a circle with a flat top |
+  | Wii | The Wii Remote's extension connector, where the Nunchuk plugs in |
+  | Nintendo Switch | The rail edge of a Joy-Con |
+  | Game Boy | Its link port (EXT. CONNECTOR): both lower corners cut off |
+  | Genesis, Atari 2600 | Their 9-pin D, wide side up; the Genesis one has rounder corners |
+  | Dreamcast | Its socket: flat on top, round below |
+
+  The Wii, Switch and Game Boy have no port for a controller, so each shows the nearest thing. [docs/controller-ports.md](../../docs/controller-ports.md) has where each shape comes from. [The drafts](../../docs/controller-ports/drafts.png) show them with their pins, tongues and bezels, which the app leaves out.
+
+**What it doesn't change:** the drawing stays an Xbox controller. The themes borrow each console's colours and the outline of its controller port, with no logos or artwork.
 
 **Choosing one.** Pointing at a theme in the menu shows it at once; clicking keeps it. The choice is saved as `theme=` in `gipui.ini`.
 
