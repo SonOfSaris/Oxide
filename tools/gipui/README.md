@@ -61,8 +61,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 - **Theme:** picks a colour scheme (see [Themes](#themes)).
 
 **Virtual slots:** four cards. Each one is one of Windows' built-in virtual Xbox controllers.
-- **Virtual pads,** the switch at the section's top left, turns the bridge on or off: whether games see the controllers at all. Off, the controllers stay connected to Oxide and keep their slots, and headset sound keeps playing.
-  - **It asks first,** saying what games will see. **Don't ask again** holds from then on, if the change is made. `confirm.virtualpads=1` in `gipui.ini` brings the question back.
+- **Virtual pads are always on** while the driver runs. A switch used to turn them off, which left the controllers connected but invisible to games; to keep one controller out of games, use **Unplug** on its slot. The old `bridge=` line in `gipui.ini` is ignored.
 - **A new controller takes the first free slot.** This used to be a checkbox (**Auto-assign**); it is always on now, and a controller can be dragged to another slot afterwards.
 - **What games see:** while a controller feeds the slot, the card draws the slot's live XInput state in the controller's colour. Otherwise it draws an empty port.
 - **Plugging in:** drag a controller onto a slot. Drag from one slot to another to swap them; games see no disconnect (see [Swapping slots](#swapping-slots)).
