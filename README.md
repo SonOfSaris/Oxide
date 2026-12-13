@@ -7,6 +7,7 @@ Low-level control of Xbox One controllers and the Xbox Wireless Adapter on Windo
 - [docs/feasibility.md](docs/feasibility.md): research, and everything confirmed on real hardware
 - [docs/dongle-driver-plan.md](docs/dongle-driver-plan.md): the staged plan for our own adapter driver
 - [docs/audio-jack.md](docs/audio-jack.md): what a host can do with the controller's 3.5 mm jack, and what is in the way
+- [docs/wavebird.md](docs/wavebird.md): whether GameCube WaveBird controllers could work, and through what
 
 ## Tools
 
