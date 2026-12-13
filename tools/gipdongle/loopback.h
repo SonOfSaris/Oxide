@@ -11,6 +11,10 @@
 // file under %ProgramData% records the switch, so a crash cannot leave
 // Windows playing into nothing: RestoreLeftoverOutput undoes it.
 //
+// To have the speakers play along, the recording is played on the replaced
+// default device: SetSpeakers. The switch holds meanwhile, so turning that on
+// or off moves no app's sound and the jacks never notice.
+//
 // Where the device has its own volume control (a USB DAC, Voicemeeter's
 // inputs), the recording is taken before it, so the volume and mute are
 // applied here. Where Windows does the volume in software (Steam's virtual
@@ -35,6 +39,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <functional>
 #include <initializer_list>
 #include <mutex>
 #include <string>
@@ -361,6 +366,193 @@ inline Samples SamplesOf(const WAVEFORMATEX* wf) {
     return Samples::kUnsupported;
 }
 
+// Plays 48 kHz stereo on an output device, on a thread of its own, and moves
+// that device's volume with another's: the speakers, while Windows' volume
+// keys act on the device that is recorded for the headsets.
+class SpeakerPlayer {
+public:
+    using Source = std::function<void(SoundBuffer::Reader&, float*, size_t)>;
+
+    explicit SpeakerPlayer(Source source) : source_(std::move(source)) {}
+    ~SpeakerPlayer() {
+        stop_ = true;
+        SetEvent(changed_);
+        if (thread_.joinable()) thread_.join();
+        CloseHandle(changed_);
+    }
+
+    // The device to play on; empty: none. Returns at once, so that whoever
+    // calls it never waits for a device.
+    void Play(const std::wstring& id) {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (id == wanted_) return;
+            wanted_ = id;
+        }
+        if (!thread_.joinable()) thread_ = std::thread([this] { Run(); });
+        SetEvent(changed_);
+    }
+
+    // The volume to move with, in dB; only changes to it count. NaN: unknown or muted.
+    void Follow(float db) { leader_ = db; }
+
+    // The device that plays, or empty.
+    std::string Playing() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return playing_;
+    }
+
+    // "20.1 ms of sound waits, 21 ms queued, 0 holes", or empty.
+    std::string Report() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (playing_.empty()) return {};
+        char b[96];
+        snprintf(b, sizeof b, "%.1f ms of sound waits, %.0f ms queued, %d holes", waitMs_, queuedMs_, holes_);
+        return b;
+    }
+
+private:
+    std::wstring Wanted() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return wanted_;
+    }
+    void SetPlaying(const std::string& name) {
+        std::lock_guard<std::mutex> lock(mu_);
+        playing_ = name;
+    }
+
+    void Run() {
+        ComScope com;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);  // ahead of games' threads
+        std::string said;
+        while (!stop_) {
+            const std::wstring id = Wanted();
+            if (!id.empty()) {
+                const std::string problem = PlayOn(id);
+                if (!problem.empty() && problem != said)
+                    printf("  %s HEADPHONES: %s\n", Clock().c_str(), problem.c_str());
+                said = problem;
+                if (stop_ || Wanted() != id) continue;
+            }
+            WaitForSingleObject(changed_, id.empty() ? INFINITE : 1000);  // a device that failed: again in a second
+        }
+    }
+
+    // Plays until something else is wanted; returns what went wrong, if anything.
+    std::string PlayOn(const std::wstring& id) {
+        ComPtr<IMMDeviceEnumerator> en;
+        ComPtr<IMMDevice> dev;
+        ComPtr<IAudioClient> client;
+        ComPtr<IAudioRenderClient> render;
+        ComPtr<IAudioEndpointVolume> vol;
+        UINT32 size = 0;
+        WAVEFORMATEX wf = {WAVE_FORMAT_IEEE_FLOAT, 2, SoundBuffer::kOutRate, SoundBuffer::kOutRate * 8, 8, 32, 0};
+        struct Event {
+            HANDLE h = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            ~Event() { CloseHandle(h); }
+        } ready;
+        HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en));
+        if (SUCCEEDED(hr)) hr = en->GetDevice(id.c_str(), &dev);
+        if (FAILED(hr)) return "the speakers are not available";
+        const std::string name = NameOf(dev.Get());
+        hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client);
+        if (SUCCEEDED(hr))  // Windows converts to the device's own format
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                                        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                                    0, 0, &wf, nullptr);
+        if (SUCCEEDED(hr)) hr = client->SetEventHandle(ready.h);
+        if (SUCCEEDED(hr)) hr = client->GetBufferSize(&size);
+        if (SUCCEEDED(hr)) hr = client->GetService(IID_PPV_ARGS(&render));
+        BYTE* p = nullptr;
+        if (SUCCEEDED(hr)) hr = render->GetBuffer(size, &p);  // starts with silence
+        if (SUCCEEDED(hr)) hr = render->ReleaseBuffer(size, AUDCLNT_BUFFERFLAGS_SILENT);
+        if (SUCCEEDED(hr)) hr = client->Start();
+        if (FAILED(hr)) return Failed("cannot play on " + name, hr);
+        dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, &vol);
+        SetPlaying(name);
+        printf("  %s HEADPHONES: the speakers play too: %s\n", Clock().c_str(), name.c_str());
+
+        SoundBuffer::Reader reader;
+        Link link;
+        constexpr UINT32 kFade = 240;  // out over 5 ms, so that stopping doesn't click
+        UINT32 fade = kFade;           // frames of it left
+        bool leaving = false;
+        while (fade) {
+            if (WaitForSingleObject(ready.h, 100) == WAIT_TIMEOUT && leaving) break;
+            leaving = leaving || stop_ || Wanted() != id;
+            UINT32 queued = 0;
+            if (FAILED(hr = client->GetCurrentPadding(&queued))) break;
+            const UINT32 n = size - queued;
+            if (n) {
+                if (FAILED(hr = render->GetBuffer(n, &p))) break;
+                float* out = reinterpret_cast<float*>(p);
+                source_(reader, out, n);
+                for (UINT32 i = 0; leaving && i < n; ++i) {
+                    if (fade) --fade;
+                    out[i * 2] *= float(fade) / kFade;
+                    out[i * 2 + 1] *= float(fade) / kFade;
+                }
+                if (FAILED(hr = render->ReleaseBuffer(n, 0))) break;
+            }
+            if (vol) link.Update(vol.Get(), leader_);
+            std::lock_guard<std::mutex> lock(mu_);
+            waitMs_ = reader.waitMs;
+            queuedMs_ = queued * 1000.0 / SoundBuffer::kOutRate;
+            holes_ = reader.holes;
+        }
+        if (SUCCEEDED(hr)) Sleep(size * 1000 / SoundBuffer::kOutRate + 10);  // until the fade has played
+        client->Stop();
+        SetPlaying("");
+        if (FAILED(hr)) return Failed(name + " stopped playing", hr);
+        printf("  %s HEADPHONES: the speakers stopped\n", Clock().c_str());
+        return {};
+    }
+
+    static std::string Failed(const std::string& what, HRESULT hr) {
+        char b[32];
+        snprintf(b, sizeof b, " (0x%08lX)", static_cast<unsigned long>(hr));
+        return what + b;
+    }
+
+    // Keeps the speakers' volume as far above or below the leader's as it was
+    // when they started, or as the user last put it.
+    struct Link {
+        float offset = 0, leader = 0, set = 0;
+        bool on = false;
+
+        void Update(IAudioEndpointVolume* vol, float now) {
+            float own = 0;
+            if (std::isnan(now) || FAILED(vol->GetMasterVolumeLevel(&own))) return;
+            if (!on || std::fabs(own - set) > 0.1f) {  // first, or the user moved the speakers' own
+                offset = own - (on ? leader : now);
+                set = own;
+            }
+            if (on && std::fabs(now - leader) > 0.01f) {
+                // Always from the offset, never step by step: at the end of the
+                // speakers' range steps would be lost, and they would come back louder.
+                float lo = 0, hi = 0, step = 0;
+                if (FAILED(vol->GetVolumeRange(&lo, &hi, &step))) return;
+                if (SUCCEEDED(vol->SetMasterVolumeLevel(std::clamp(now + offset, lo, hi), nullptr)))
+                    vol->GetMasterVolumeLevel(&set);
+            }
+            leader = now;
+            on = true;
+        }
+    };
+
+    Source source_;
+    std::thread thread_;
+    HANDLE changed_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    std::atomic<bool> stop_{false};
+    std::atomic<float> leader_{std::nanf("")};
+    std::mutex mu_;  // for the rest
+    std::wstring wanted_;
+    std::string playing_;
+    double waitMs_ = 0, queuedMs_ = 0;
+    int holes_ = 0;
+};
+
 // Records an output device while any jack plays, on a thread of its own, at
 // the device's rate. Each jack reads it at its own pace, as 48 kHz stereo
 // (soundbuffer.h). It can also make that device Windows' default meanwhile.
@@ -381,6 +573,7 @@ public:
         if (thread_.joinable()) thread_.join();
         std::lock_guard<std::mutex> lock(mu_);
         buffer_.Reset(buffer_.Rate());
+        plain_.Reset(plain_.Rate());
     }
 
     // `frames` frames of 48 kHz stereo, interleaved, for the jack `r` reads
@@ -422,6 +615,12 @@ public:
     // Windows' default output, for the console and multimedia roles; the
     // communications role is left alone. Applied on the recording thread.
     void SetTakeOutput(bool on) { wantOutput_ = on; }
+
+    // Whether the device that SetTakeOutput replaced plays the recording too,
+    // at its own volume.
+    void SetSpeakers(bool on) { wantSpeakers_ = on; }
+    std::string SpeakersPlaying() { return speakers_.Playing(); }
+    std::string SpeakersReport() { return speakers_.Report(); }
 
     // Whether any jack plays or is about to. Only then does it record: an open
     // sound stream keeps the PC from going to sleep.
@@ -628,6 +827,7 @@ private:
         {
             std::lock_guard<std::mutex> lock(mu_);
             buffer_.Reset(rate);
+            plain_.Reset(rate);
         }
         ComPtr<IAudioEndpointVolume> vol;
         DWORD hardware = 0;
@@ -640,7 +840,9 @@ private:
 
         // The device's volume, followed every 50 ms and eased in over ~5 ms
         // so a change does not click; only where the recording lacks it.
-        float gain = -1, target = 1;
+        // plainGain takes the volume out again where the recording has it, for
+        // the speakers, which have their own.
+        float gain = -1, target = 1, plainGain = 1, plainTarget = 1;
         const float ease = float(1.0 - std::exp(-1.0 / (rate * 0.005)));
         ULONGLONG nextVolume = 0;
         auto readVolume = [&] {
@@ -650,15 +852,24 @@ private:
                 target = muted ? ((hardware & ENDPOINT_HARDWARE_SUPPORT_MUTE) ? 0.0f : 1.0f)
                                : ((hardware & ENDPOINT_HARDWARE_SUPPORT_VOLUME) ? float(std::pow(10.0, db / 20.0)) : 1.0f);
                 volumeDb_ = muted ? kMutedDb : db;
+                plainTarget = muted ? 0.0f
+                              : (hardware & ENDPOINT_HARDWARE_SUPPORT_VOLUME)
+                                  ? 1.0f
+                                  : float(std::pow(10.0, std::min(-db, 60.0f) / 20.0));
+                speakers_.Follow(muted ? std::nanf("") : db);
             } else {
-                target = 1;
+                target = plainTarget = 1;
                 volumeDb_ = std::nanf("");
+                speakers_.Follow(std::nanf(""));
             }
-            if (gain < 0) gain = target;
+            if (gain < 0) {
+                gain = target;
+                plainGain = plainTarget;
+            }
             if (tookOutput_) KeepLevel(openedId);
         };
 
-        std::vector<float> in;
+        std::vector<float> in, plain;
         ULONGLONG nextCheck = GetTickCount64() + 1000;
         bool recording = false, first = true;
         while (!stop_) {
@@ -669,6 +880,7 @@ private:
                     {
                         std::lock_guard<std::mutex> lock(mu_);
                         buffer_.Reset(rate);  // nothing from last time
+                        plain_.Reset(rate);
                     }
                     silence.Start();
                     if (FAILED(hr = client->Start())) break;
@@ -680,7 +892,7 @@ private:
             }
             WaitForSingleObject(ready.h, 20);
             if (GetTickCount64() >= nextVolume) {
-                nextVolume = GetTickCount64() + 50;
+                nextVolume = GetTickCount64() + (wantSpeakers_ ? 10 : 50);  // both volumes move together
                 readVolume();
             }
             if (recording) silence.Fill();
@@ -693,27 +905,41 @@ private:
                 if ((flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) && !first) ++gaps_;  // undefined on the first
                 first = false;
                 in.resize(size_t(frames) * 2);
+                plain.resize(size_t(frames) * 2);
                 for (UINT32 f = 0; f < frames; ++f) {
                     gain += (target - gain) * ease;
-                    if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-                        in[f * 2] = in[f * 2 + 1] = 0;
-                    } else {
-                        in[f * 2] = SampleAt(data, kind, size_t(f) * channels) * gain;
-                        in[f * 2 + 1] = channels > 1 ? SampleAt(data, kind, size_t(f) * channels + 1) * gain : in[f * 2];
+                    plainGain += (plainTarget - plainGain) * ease;
+                    float l = 0, r = 0;
+                    if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
+                        l = SampleAt(data, kind, size_t(f) * channels);
+                        r = channels > 1 ? SampleAt(data, kind, size_t(f) * channels + 1) : l;
                     }
+                    in[f * 2] = l * gain;
+                    in[f * 2 + 1] = r * gain;
+                    plain[f * 2] = l * plainGain;
+                    plain[f * 2 + 1] = r * plainGain;
                 }
                 cap->ReleaseBuffer(frames);
                 std::lock_guard<std::mutex> lock(mu_);
                 buffer_.Write(in.data(), frames);
+                plain_.Write(plain.data(), frames);
             }
             if (FAILED(hr)) break;  // e.g. AUDCLNT_E_DEVICE_INVALIDATED: open it again
             ApplyOutput(en.Get(), openedId, name, vol.Get(), wantOutput_.load());
+            const bool speakers = wantSpeakers_ && tookOutput_ && prevConsole_ != openedId;
+            if (speakers != speakersOn_) {
+                if (speakers) readVolume();  // ApplyOutput may just have set it, and they start from here
+                speakersOn_ = speakers;
+                speakers_.Play(speakers ? prevConsole_ : std::wstring());
+            }
             if (deviceId_.empty() && GetTickCount64() >= nextCheck) {  // follow the default device
                 nextCheck = GetTickCount64() + 1000;
                 if (DefaultOutputId(en.Get(), eConsole) != openedId) break;
             }
         }
         client->Stop();
+        speakersOn_ = false;
+        speakers_.Play({});
         ApplyOutput(en.Get(), openedId, name, vol.Get(), false);  // leaving this device: give the default back
         if (FAILED(hr) && !stop_) SetDescribe(name + " went away; trying again");
     }
@@ -732,7 +958,7 @@ private:
     std::atomic<bool> stop_{true};
     std::wstring deviceId_;
     std::mutex mu_;
-    SoundBuffer buffer_;  // under mu_
+    SoundBuffer buffer_, plain_;  // under mu_: for the jacks, and before the volume for the speakers
     std::string describe_ = "not started";
     std::atomic<float> volumeDb_{std::nanf("")};
     std::atomic<unsigned> gaps_{0};
@@ -741,6 +967,12 @@ private:
     std::wstring prevConsole_, prevMedia_;  // the defaults the switch replaced
     float levelSeen_ = kMutedDb, levelSaved_ = kMutedDb;
     ULONGLONG levelSince_ = 0;
+    std::atomic<bool> wantSpeakers_{false};
+    bool speakersOn_ = false;
+    SpeakerPlayer speakers_{[this](SoundBuffer::Reader& r, float* out, size_t frames) {  // last: it reads the rest
+        std::lock_guard<std::mutex> lock(mu_);
+        plain_.Read(r, out, frames);
+    }};
 };
 
 }  // namespace loopback

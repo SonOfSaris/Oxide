@@ -179,7 +179,7 @@ gipdongle now gives each expansion index its own session, logs every packet from
 `gipdongle radio --headphones`, with the 1697 controller and wired headphones without a mic ([gipdongle README](../tools/gipdongle/README.md#headphones---headphones)). Every run recorded a Windows output device by loopback and sent it to the jack. They differ in how they kept the sound off the speakers.
 
 **Copying the speakers** (2026-12-08). gipdongle recorded the default output, the FiiO USB DAC, and left it playing.
-- The sound was clean in the headset, and the speakers played it too. This is `--copy` now.
+- The sound was clean in the headset, and the speakers played it too. This was `--copy` until 2026-12-12; now the driver plays the sound on the speakers itself.
 - 28,749 blocks over 230 s, none late, no underflows.
 
 **Muting the speakers** (2026-12-08). The same, with the FiiO muted while the headset played. Loopback still records a muted device.

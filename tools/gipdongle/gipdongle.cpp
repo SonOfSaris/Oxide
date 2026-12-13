@@ -24,11 +24,11 @@
 //                                   start firmware and radio, pair, run each
 //                                   controller's GIP session, log input, rumble test
 //   gipdongle radio --jack-test     also start the headset jack's audio and play a quiet tone
-//   gipdongle radio --headphones [--device NAME | --copy]
+//   gipdongle radio --headphones [--device NAME] [--copy]
 //                                   what Windows plays goes to every controller's headset
 //                                   jack (bridge too): Windows' output switches to a device
 //                                   that plays nowhere (picked automatically, or NAME) while
-//                                   a controller plays; --copy copies the default output
+//                                   a controller plays; with --copy the speakers play along
 //   gipdongle authtest              check the handshake's crypto (no adapter needed)
 // The security handshake (--auth) is ported from xone's auth/auth.c and
 // auth/crypto.c (Copyright (C) 2023 Severin von Wnuck-Lipinski); see auth.h.
@@ -157,18 +157,18 @@ int CmdRadio(int seconds, RumbleTest test, bool bridge, bool auth, bool jackTest
              const std::wstring& devicePart) {
     std::wstring device;  // empty without --device: picked automatically, by the driver as in gipui
     std::string deviceName;
-    if (headphones && !copy) {
+    if (headphones) {
         if (devicePart.empty()) {
             std::string why;
             const std::vector<loopback::OutputDevice> all = loopback::ListOutputDevices();
             const loopback::OutputDevice o = loopback::AutomaticOutput(all, &why);
-            if (o.id.empty()) {
+            if (o.id.empty() && !copy) {
                 printf("No output device found that plays nowhere (%s). Pick the controllers' own output with\n"
                        "--device NAME, or use --copy. ", why.c_str());
                 PrintOutputDevices(all);
                 return 2;
             }
-            deviceName = o.name + ", picked automatically";
+            if (!o.id.empty()) deviceName = o.name + ", picked automatically";
         } else if ((device = FindOutputDevice(devicePart, &deviceName)).empty()) {
             return 2;
         }
@@ -217,11 +217,11 @@ int CmdRadio(int seconds, RumbleTest test, bool bridge, bool auth, bool jackTest
             printf("Headphones: what Windows plays goes to each controller's headset jack, at the recorded\n"
                    "device's Windows volume (the jack's own volume is %u).\n",
                    unsigned(ControllerSettings().headphoneVolume));
-            if (copy)
+            if (deviceName.empty())
                 printf("Copying Windows' default output; it keeps playing there too.\n");
             else
-                printf("While a controller plays, Windows' output is %s; it switches back after.\n",
-                       deviceName.c_str());
+                printf("While a controller plays, Windows' output is %s; it switches back after.%s\n",
+                       deviceName.c_str(), copy ? "\nThe speakers play along." : "");
         }
         if (jackTest)
             printf("Headset jack test: once the jack appears, its audio starts and a quiet 440 Hz tone plays\n"
@@ -295,7 +295,7 @@ void Usage() {
         "                                  It is picked automatically (Steam's virtual output or\n"
         "                                  Voicemeeter VAIO3 Input), or:\n"
         "    --device NAME                 the controllers' own output; NAME: part of its name\n"
-        "    --copy                        instead, record Windows' default output; it keeps playing too\n"
+        "    --copy                        the speakers play along\n"
         "  gipdongle authtest              check the handshake's crypto (no adapter needed)\n\n"
         "The adapter must be on WinUSB first: 'gipbind winusb' (elevated). 'gipbind microsoft'\n"
         "restores Microsoft's driver.\n");

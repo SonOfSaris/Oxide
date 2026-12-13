@@ -35,7 +35,7 @@ build\gipbind.exe microsoft               rem elevated: back to Microsoft's driv
 
 **`--headphones`** (`radio` or `bridge`) sends what Windows plays to every controller's headset jack ([Headphones](#headphones---headphones)). It implies `--auth`. While a controller plays, Windows' output switches to the controllers' own output, a device that plays nowhere, and back afterwards. That device is picked automatically: Steam's virtual output, or *Voicemeeter VAIO3 Input*. If none fits, gipdongle lists the devices and stops.
 - **`--device NAME`:** pick the device yourself. `NAME` is part of the device's name, for example `VAIO3`.
-- **`--copy`** instead: record Windows' default output as it is. It keeps playing there too.
+- **`--copy`:** the speakers play along.
 
 Two options replace the short rumble test:
 - **`radio --trigger-test`:** the triggers only, at full strength: right trigger, left trigger, right trigger, 1.5 s each.
@@ -202,7 +202,7 @@ What Windows plays goes to every controller with headphones in its jack. gipui h
   2. *Speakers (Steam Streaming Microphone)*, while the virtual microphone of that name is disabled. If it is enabled, an app could be recording it, so it doesn't count.
   3. *Voicemeeter VAIO3 Input*, which standard Voicemeeter and Banana have no strip for. With Voicemeeter closed, nothing plays it either. Voicemeeter Potato does give it a strip, so it doesn't count while Potato runs (`voicemeeter8.exe` or `voicemeeter8x64.exe`).
 
-  If nothing fits, gipui copies Windows' output and asks for a device; gipdongle lists the devices and stops.
+  If nothing fits, gipui records Windows' own output, which keeps playing, and asks for a device. gipdongle lists the devices and stops, or does the same with `--copy`.
 - **The switch:** while any controller plays, that device is Windows' default output for the console and multimedia roles. The communications role is left alone. Apps that follow the default move their sound there, so only the headsets have it. When the last headset stops, the previous default comes back, unless the user picked another device meanwhile.
 - **How it switches:** through `IPolicyConfig`, Windows' own undocumented interface for the default device. Sound settings uses it, and so do EarTrumpet and SoundSwitch. It is the same from Windows 7 to 11.
 - **After a crash:** a marker file, `%ProgramData%\XboxControllerCustom\headphones-output.txt`, holds the switch while it lasts. The next radio start puts the old default back.
@@ -215,7 +215,10 @@ What Windows plays goes to every controller with headphones in its jack. gipui h
 - While the switch holds, Windows' volume keys set the headsets' volume. The jack's own speaker volume is the ceiling.
 - The jack's scale is steep. At 30 the headset was very quiet even with VAIO3 at -7.7 dB; at 100, VAIO3 at 20% to 30% (-24.4 to -18.2 dB) matched the speakers. Windows' volume at 100% is about 20 dB above that, so keep it low.
 
-**`--copy`** records Windows' default output and follows it when it changes. Nothing switches, so the speakers keep playing too, and the headsets get the default device's volume.
+**`--copy`** has the speakers play along: gipdongle plays the recording on the output that was Windows' default before the switch (`SpeakerPlayer` in [`loopback.h`](loopback.h)).
+- **Turning it on or off** starts or stops only that, so the headsets never notice. Until 2026-12-12 Copy recorded the speakers instead, and every change moved Windows' output, and with it every app's sound, to another device: the headsets went quiet for a moment.
+- **The speakers' level** is what it would be without the switch: the recorded device's volume is taken out again, and the speakers' own applies. Windows' volume keys move both by the same number of dB. A change to the speakers' own volume is kept as their new distance from the headsets'.
+- **The cost:** the speakers are about 35 ms later than when apps play to them directly (worked out from the waits below). And as without Copy, Windows' output switches when the first headset starts and when the last one stops.
 
 ### Delay
 
@@ -231,21 +234,25 @@ The sound used to reach the headset 0.25 to 0.4 s after the speakers would have 
 
 - **The device matters most.** VAIO3's driver buffers over 100 ms of its own. A low-latency stream (`IAudioClient3`, 128 samples) held open on it brought that down by 55 ms in some runs and not at all in others, so gipdongle doesn't use one.
 - **Our buffer** ([`soundbuffer.h`](soundbuffer.h)) averages 20 ms instead of 40 to 120. Each jack reads the recording at its own pace, through a resampler that changes speed by at most 0.5% to keep the wait steady. If it runs dry, that jack keeps 4 ms more from then on, up to 60. Wherever the sound breaks off or jumps ahead, it fades over 2 ms from the last sample played. Before 2026-12-12 it didn't always: in simulation, every switch to another recorded device (as when Copy is turned on or off) made a click, and so did every jump after the radio loop stalled for 90 ms or more.
+- **The speakers,** with `--copy`, read the recording like another jack: about 20 ms waits there, and 12 ms more in Windows' queue.
 - **Recording runs only while a jack plays.** An open sound stream would keep the PC awake. Meanwhile a silent stream of ours keeps the device running, so pauses in the sound don't empty the buffer.
 
 **In the controller.** Each packet from the jack starts with how many bytes of sound the controller wants per packet, which goes up and down with how full its buffer is (MS-GIPUSB 3.2.5.1.5). gipdongle used to ignore it, as xone does, and always sent 1,536. Now each packet is the size that jack last asked for. Without that, a controller whose clock runs 200 ppm slow would be 0.7 s behind after an hour, by simulation.
 
 **Checked so far:** the PC side by the measurements above, and an hour of play by simulation, with both clocks up to 200 ppm off. The wait stayed at 20 ms with no holes, and the resampler's distortion was 79 to 99 dB below the tone.
 
-**Heard through a headset** on 2026-12-12, with Copy on, so that the speakers and the headset played the same sound at once. With one ear in the headset, the user could not tell that there were two sources. The headset-only mode, which records Steam's device, worked too, but that session's log has only about 5 s of it.
+**Heard through a headset** on 2026-12-12, with Copy on (as it was then: recording the speakers), so that the speakers and the headset played the same sound at once. With one ear in the headset, the user could not tell that there were two sources. The headset-only mode, which records Steam's device, worked too, but that session's log has only about 5 s of it.
 - **Steady:** over 18.5 minutes the log has 138,749 packets, none late, and no holes or jumps. 19 to 24 ms of sound waited.
 - **The controller's clock** (model 1697) runs about 50 ppm fast: it asked for 1,536 bytes 98% of the time and 1,540 the rest.
 - **One crackle:** the user heard a very short one while switching windows, and could not make it happen again. The log has four switches of the recorded device, which still clicked in that build, so that is the likeliest cause. A packet lost on the air is the other candidate.
 
-**Not checked yet:** a long session in headset-only mode, and how much the controller itself buffers.
+**Copy on and off** was checked on 2026-12-12 with a -60 dBFS tone between silent devices. Recording Steam's device, the jack's sound stayed within 0.01 dB through seven changes, in all 14 runs, with no click on the speakers' side. Recording VAIO3, some runs had 12 to 70 ms of silence, also with nothing being changed: VAIO3 itself drops out now and then. On the FiiO DAC the copy ran 40 s without a hole.
+
+**Not checked yet:** the new Copy by ear, a long session in headset-only mode, and how much the controller itself buffers.
 
 While a headset plays, the log has a report every 10 s:
 - `HEADPHONES`: packets sent, packets skipped as late, how often Windows reported sound missing from the recording, and the volume.
+- `SPEAKERS`, with `--copy`: the sound waiting for them, what Windows has queued, and any holes.
 - `JACK n`: the sound waiting, the speed change and any holes; then the controller's clock against the PC's, and the packet sizes it asked for.
 
 **Unplugging.** A jack that sends nothing for 1.5 s is taken as unplugged, and its stream stops. When the last one stops, the default output goes back. Plugging the headset in again makes the jack announce itself again, and it starts over.

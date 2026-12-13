@@ -692,7 +692,7 @@ struct Config {
     std::map<Mac, uint32_t> colors;     // body colour (0xRRGGBB) chosen in Customize
     bool headphones = false;            // sound to the controllers' headset jacks
     std::wstring headphonesDevice;      // the controllers' own output, Windows' while they play; empty: automatic
-    bool headphonesCopy = false;        // copy Windows' default output instead; it keeps playing
+    bool headphonesCopy = false;        // the speakers play along
     bool closeToTray = false;           // closing the window only hides it; the tray icon brings it back
 };
 
@@ -2397,10 +2397,9 @@ void PostHeadphones() {
 
 // Headphones: what Windows plays goes to every controller's headset jack.
 // Normally through the controllers' own output device, one that plays
-// nowhere, which Windows switches to while a headset plays; with "Copy",
-// Windows' default output is recorded as it is and keeps playing. The jack
-// needs the security handshake, which starts for each controller when this
-// is on.
+// nowhere, which Windows switches to while a headset plays; with "Copy", the
+// driver plays the same sound on the speakers. The jack needs the security
+// handshake, which starts for each controller when this is on.
 void DrawHeadphonesBar(const RadioView& rv, bool running) {
     if (!g_ui.outputsListed) ListOutputs();  // once, for the label
     if (ImGui::Checkbox("Headphones: sound to the controllers' headset jacks", &g_config.headphones)) {
@@ -2416,8 +2415,7 @@ void DrawHeadphonesBar(const RadioView& rv, bool running) {
     ImGui::TextDisabled("through");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(440 * U());  // fits "Voicemeeter VAIO3 Input (VB-Audio Voicemeeter VAIO)"
-    ImGui::BeginDisabled(g_config.headphonesCopy);
-    if (ImGui::BeginCombo("##hpdevice", g_config.headphonesCopy ? "Windows' default output" : OutputLabel().c_str())) {
+    if (ImGui::BeginCombo("##hpdevice", OutputLabel().c_str())) {
         if (ImGui::IsWindowAppearing()) ListOutputs();
         if (ImGui::Selectable(AutomaticLabel().c_str(), g_config.headphonesDevice.empty()) &&
             !g_config.headphonesDevice.empty()) {
@@ -2445,10 +2443,9 @@ void DrawHeadphonesBar(const RadioView& rv, bool running) {
         }
         ImGui::EndCombo();
     }
-    ImGui::EndDisabled();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    if (ImGui::IsItemHovered())
         ImGui::SetTooltip("The controllers' own output, one that plays nowhere. Windows switches to it while a\n"
-                          "headset plays, so the sound is in the headsets only. Automatic picks the quickest one:\n"
+                          "headset plays, so the speakers play only with Copy on. Automatic picks the quickest one:\n"
                           "Steam's virtual output if nothing listens to it, else Voicemeeter VAIO3 Input.");
     ImGui::SameLine();
     if (ImGui::Checkbox("Copy: speakers keep playing", &g_config.headphonesCopy)) {
@@ -2456,9 +2453,9 @@ void DrawHeadphonesBar(const RadioView& rv, bool running) {
         if (g_config.headphones) PostHeadphones();
     }
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("On: Windows' output stays where it is and keeps playing; the headsets get a copy of it.\n"
-                          "Off: Windows' output switches to the device picked, so only the headsets play.");
-    if (g_config.headphones && !g_config.headphonesCopy && g_config.headphonesDevice.empty() &&
+        ImGui::SetTooltip("On: the speakers play along with the headsets. Windows' volume keys move both.\n"
+                          "Off: only the headsets play. The headsets never notice the change.");
+    if (g_config.headphones && g_config.headphonesDevice.empty() &&
         g_ui.automatic.id.empty()) {
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();
@@ -2466,8 +2463,12 @@ void DrawHeadphonesBar(const RadioView& rv, bool running) {
     } else if (running && rv.headphones && !rv.headphonesSource.empty()) {
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("%s%s", rv.headphonesSource.c_str(),
-                            rv.headphonesSwitched ? ", Windows' output while the controllers play" : "");
+        if (!rv.headphonesSwitched)
+            ImGui::TextDisabled("%s", rv.headphonesSource.c_str());
+        else if (rv.headphonesSpeakers.empty())
+            ImGui::TextDisabled("playing in the headsets only");
+        else
+            ImGui::TextDisabled("playing in the headsets and on %s", rv.headphonesSpeakers.c_str());
     }
 }
 

@@ -1257,6 +1257,7 @@ struct RadioView {
     bool headphones = false;
     std::string headphonesSource;   // what is being recorded, or why nothing is
     bool headphonesSwitched = false;  // Windows' output is the controllers' device while they play
+    std::string headphonesSpeakers;   // the speakers that play along (copy), or empty
 };
 
 // Both triggers part-way in (of 0-1023): at either end the reading cannot wobble.
@@ -1285,14 +1286,18 @@ public:
     // a Voicemeeter input no strip takes): while any controller plays, it is
     // made Windows' default output and recorded, so the sound is in the
     // headsets only; the default goes back after. An empty `device` means
-    // automatic (loopback::AutomaticOutput). With `copy`, or when automatic
-    // finds nothing, Windows' default output is recorded as it is and keeps
-    // playing too. The recorded device's volume and mute apply to the
-    // headsets. The jack needs the security handshake, so controllers
-    // connected without it start one now.
+    // automatic (loopback::AutomaticOutput). With `copy`, the recording also
+    // plays on the output that was the default, so turning that on or off
+    // changes nothing for the headsets. When automatic finds nothing,
+    // Windows' default output is recorded as it is and keeps playing. The
+    // recorded device's volume and mute apply to the headsets. The jack needs
+    // the security handshake, so controllers connected without it start one now.
     void SetHeadphones(bool on, const std::wstring& device, bool copy) {
-        std::wstring record = copy ? std::wstring() : device;
-        if (on && !copy && device.empty()) {
+        std::wstring record = device;
+        const bool running = capture_ && capture_->Describe() != "not started";
+        if (on && device.empty() && running && headphonesAutomatic_) {
+            record = headphonesRecord_;  // keep what was picked
+        } else if (on && device.empty()) {
             std::string why;
             const loopback::OutputDevice o = loopback::AutomaticOutput(loopback::ListOutputDevices(), &why);
             record = o.id;
@@ -1306,6 +1311,7 @@ public:
         bool restart = on && headphones_ && record != headphonesRecord_;
         headphones_ = on;
         headphonesRecord_ = record;
+        headphonesAutomatic_ = device.empty() && !record.empty();
         if (!on) {
             capture_.reset();
             for (auto& kv : clients_)
@@ -1313,7 +1319,8 @@ public:
             return;
         }
         if (!capture_) capture_ = std::make_unique<loopback::Capture>();
-        if (restart || capture_->Describe() == "not started") capture_->Start(record);
+        capture_->SetSpeakers(copy);
+        if (restart || !running) capture_->Start(record);
         for (auto& kv : clients_) {
             Client& c = kv.second;
             if (c.identified && !c.auth) StartAuth(kv.first, c);
@@ -1424,6 +1431,7 @@ public:
         r->headphones = headphones_;
         r->headphonesSource = capture_ ? capture_->Describe() : "";
         r->headphonesSwitched = capture_ && capture_->TookOutput();
+        r->headphonesSpeakers = capture_ ? capture_->SpeakersPlaying() : "";
         cs->clear();
         for (const auto& kv : clients_) {
             const Client& c = kv.second;
@@ -2860,6 +2868,8 @@ private:
                        static_cast<unsigned long long>(audioBlocks_), audioBlocks_ * 0.008,
                        static_cast<unsigned long long>(audioSkips_), capture_ ? capture_->Gaps() : 0,
                        capture_ ? capture_->VolumeText().c_str() : "-");
+            const std::string speakers = audioReport_ && capture_ ? capture_->SpeakersReport() : "";
+            if (!speakers.empty()) printf("  %s SPEAKERS: %s\n", Now().c_str(), speakers.c_str());
             for (auto& kv : clients_)
                 for (auto& sub : kv.second.subs) {
                     SubDevice& s = sub.second;
@@ -3421,6 +3431,7 @@ private:
     // headphones: the recording, and the one 8 ms clock every jack is fed by
     bool headphones_ = false;
     std::wstring headphonesRecord_;  // the controllers' own output; empty: copy the default output
+    bool headphonesAutomatic_ = false;  // it was picked automatically
     std::unique_ptr<loopback::Capture> capture_;
     LONGLONG audioStart_ = 0;
     uint64_t audioBlocks_ = 0, audioSkips_ = 0;

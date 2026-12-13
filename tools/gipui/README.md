@@ -54,11 +54,11 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   - **Close to tray:** closing the window keeps Oxide running (see above).
   - **Radio statistics.**
 - **Headphones:** sends what Windows plays to every controller's headset jack ([gipdongle's headphones](../gipdongle/README.md#headphones---headphones)).
-  - **through:** the controllers' own output device, one that plays nowhere. While a headset plays, Windows' output switches to it, so only the headsets have the sound. Windows' volume keys then set the headsets' volume. When the last headset stops, the output goes back.
+  - **through:** the controllers' own output device, one that plays nowhere. While a headset plays, Windows' output switches to it, so the speakers play only with Copy on. Windows' volume keys then set the headsets' volume. When the last headset stops, the output goes back.
     - **Automatic,** the default, picks the quickest device that plays nowhere: Steam's virtual output if nothing listens to it, or else *Voicemeeter VAIO3 Input*, which standard Voicemeeter and Banana have no strip for. The list shows what it picked. The headsets' volume carries over when the device changes.
     - If nothing fits (neither is there, or Potato is running, which plays VAIO3), it says so in red, and the headsets get a copy of Windows' output until a device is picked.
-  - **Copy: speakers keep playing:** records Windows' default output instead, so the speakers keep playing too.
-  - Next to them: what is being recorded, and whether Windows' output is switched.
+  - **Copy: speakers keep playing:** the driver plays the same sound on the speakers. Turning it on or off doesn't touch the headsets' sound ([how](../gipdongle/README.md#headphones---headphones)).
+  - Next to them: where the sound is playing, or what is being recorded while no headset plays.
 - **Theme:** picks a colour scheme (see [Themes](#themes)).
 - **Show log:** opens the log in a window of its own. It can filter the log and copy it, and it shows errors in its warning colour.
 
