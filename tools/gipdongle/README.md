@@ -246,9 +246,9 @@ The sound used to reach the headset 0.25 to 0.4 s after the speakers would have 
 - **The controller's clock** (model 1697) runs about 50 ppm fast: it asked for 1,536 bytes 98% of the time and 1,540 the rest.
 - **One crackle:** the user heard a very short one while switching windows, and could not make it happen again. The log has four switches of the recorded device, which still clicked in that build, so that is the likeliest cause. A packet lost on the air is the other candidate.
 
-**Copy on and off** was checked on 2026-12-12 with a -60 dBFS tone between silent devices. Recording Steam's device, the jack's sound stayed within 0.01 dB through seven changes, in all 14 runs, with no click on the speakers' side. Recording VAIO3, some runs had 12 to 70 ms of silence, also with nothing being changed: VAIO3 itself drops out now and then. On the FiiO DAC the copy ran 40 s without a hole.
+**Copy on and off** was checked on 2026-12-12 with a -60 dBFS tone between silent devices. Recording Steam's device, the jack's sound stayed within 0.01 dB through seven changes, in all 14 runs, with no click on the speakers' side. Recording VAIO3, some runs had 12 to 70 ms of silence, also with nothing being changed: VAIO3 itself drops out now and then. On the FiiO DAC the copy ran 40 s without a hole. The user then tried it with a headset: no more pause.
 
-**Not checked yet:** the new Copy by ear, a long session in headset-only mode, and how much the controller itself buffers.
+**Not checked yet:** a long session in headset-only mode, and how much the controller itself buffers.
 
 While a headset plays, the log has a report every 10 s:
 - `HEADPHONES`: packets sent, packets skipped as late, how often Windows reported sound missing from the recording, and the volume.
