@@ -6,17 +6,17 @@
 // worker thread and shows:
 //   - along the top: which driver the adapter is on, switching between WinUSB
 //     and Microsoft's driver (through gipbind), starting and stopping ours,
-//     pairing, and the virtual pad options, with the logo and the name at the
-//     right;
+//     and pairing, with the logo and the name at the right;
 //   - a row of virtual slots, each one of Windows' built-in virtual Xbox
 //     controllers, showing what games see from it (its live XInput state) and
-//     the controller plugged into it. Drag between slots to swap;
+//     the controller plugged into it. Drag between slots to swap. A switch
+//     turns the virtual pads on and off, and asks first;
 //   - the controllers, connected or remembered, in a 2 x 2 grid of large live
 //     drawings of their buttons, triggers and sticks, in each one's colour.
 //     Drag one onto a slot. Customize names it, sets its colour, and shows
 //     its details, tests, power off and settings;
-//   - the log, in a window of its own (Show log), with its newest line along
-//     the bottom of the main window;
+//   - the log, in a window of its own (Show log, bottom left), with its
+//     newest line beside that button;
 //   - themes after the major consoles (Theme), for both windows;
 //   - with Close to tray on, an icon beside the clock. Closing the window then
 //     only hides it, and the driver runs on.
@@ -225,7 +225,7 @@ class DriverHost {
 public:
     enum class State { kStopped, kStarting, kRunning, kStopping };
     struct Options {
-        bool bridge = true, autoAssign = true;
+        bool bridge = true;
         std::array<Slot, kSlots> slots = {};
         std::map<Mac, ControllerSettings> settings;
         bool headphones = false, headphonesCopy = false;
@@ -359,7 +359,6 @@ private:
         radio.SetRumbleTest(RumbleTest::kNone);
         radio.LoadSlots(o.slots);
         radio.LoadSettings(o.settings);
-        radio.SetAutoAssign(o.autoAssign);
         if (o.bridge) radio.SetBridge(true);
         if (o.headphones) radio.SetHeadphones(true, o.headphonesDevice, o.headphonesCopy);
         if (radio.Init()) {  // pairing waits for Pair or the adapter's button
@@ -690,7 +689,8 @@ void ThemeTitleBar(HWND hwnd, const Theme& t) {
 // ---------------------------------------------------------------------------
 
 struct Config {
-    bool bridge = true, autoAssign = true;
+    bool bridge = true;       // virtual pads: games see the controllers
+    bool confirmPads = true;  // ask before turning them on or off
     std::array<Slot, kSlots> slots = {};  // assigned, addr and reserve are used
     std::map<Mac, ControllerSettings> settings;
     std::map<Mac, std::string> models;  // the last model seen per address, for display
@@ -748,8 +748,8 @@ void LoadConfig() {
         Mac m;
         if (key == "bridge") {
             g_config.bridge = val == "1";
-        } else if (key == "autoassign") {
-            g_config.autoAssign = val == "1";
+        } else if (key == "confirm.virtualpads") {
+            g_config.confirmPads = val == "1";
         } else if (key == "closetotray") {
             g_config.closeToTray = val == "1";
         } else if (key == "headphones") {
@@ -806,8 +806,8 @@ void LoadConfig() {
 void SaveConfig() {
     FILE* f = nullptr;
     if (_wfopen_s(&f, ConfigPath().c_str(), L"w") != 0 || !f) return;
-    fprintf(f, "bridge=%d\nautoassign=%d\ntheme=%s\nclosetotray=%d\n", g_config.bridge ? 1 : 0,
-            g_config.autoAssign ? 1 : 0, kThemes[g_theme].id, g_config.closeToTray ? 1 : 0);
+    fprintf(f, "bridge=%d\nconfirm.virtualpads=%d\ntheme=%s\nclosetotray=%d\n", g_config.bridge ? 1 : 0,
+            g_config.confirmPads ? 1 : 0, kThemes[g_theme].id, g_config.closeToTray ? 1 : 0);
     fprintf(f, "headphones=%d\nheadphones.copy=%d\nheadphones.device=%s\n", g_config.headphones ? 1 : 0,
             g_config.headphonesCopy ? 1 : 0, loopback::Utf8(g_config.headphonesDevice.c_str()).c_str());
     for (int i = 0; i < kSlots; ++i) {
@@ -1386,6 +1386,8 @@ struct Ui {
     std::vector<std::string> log;  // everything printed, newest last
     size_t logSeen = 0;
     bool logOpen = false, logFollow = true;
+    bool padsAsk = false;      // open the virtual pads question this frame
+    bool padsDontAsk = false;  // its "Don't ask again" box
     size_t connected = 0;  // controllers connected, as last counted (for the title)
     char logFilter[96] = {};
     std::map<Mac, std::array<char, 64>> nameEdits;
@@ -1788,11 +1790,99 @@ void DrawSlotCard(int i, const SlotView& v, bool running, ImVec2 size) {
     ImGui::PopID();
 }
 
+// A switch: a track whose knob sits at the right while on, then its label.
+// Returns true when it is clicked; the caller changes `on`, perhaps after asking.
+bool Switch(const char* label, bool on) {
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float h = ImGui::GetFrameHeight(), th = std::floor(h * 0.76f), tw = std::floor(th * 1.85f);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::PushID(label);
+    const bool clicked =
+        ImGui::InvisibleButton("##switch", ImVec2(tw + st.ItemInnerSpacing.x + ImGui::CalcTextSize(label).x, h));
+    const bool hovered = ImGui::IsItemHovered();
+    float* at = ImGui::GetStateStorage()->GetFloatRef(ImGui::GetID("at"), on ? 1.0f : 0.0f);  // the knob slides
+    *at = std::clamp(*at + ((on ? 1.0f : 0.0f) - *at) * std::min(1.0f, ImGui::GetIO().DeltaTime * 18), 0.0f, 1.0f);
+    ImGui::PopID();
+    const float t = *at, y = std::floor(p.y + (h - th) / 2), pad = std::floor(3 * U());
+    const float round = st.FrameRounding > 0 ? th / 2 : 0;  // square in the pixel-era themes
+    const ImVec4 track = ImLerp(ImGui::GetStyleColorVec4(hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg),
+                                ImGui::GetStyleColorVec4(hovered ? ImGuiCol_ButtonHovered : ImGuiCol_Button), t);
+    const ImVec4 knob = ImLerp(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), ImGui::GetStyleColorVec4(ImGuiCol_Text), t);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(ImVec2(p.x, y), ImVec2(p.x + tw, y + th), ImGui::GetColorU32(track), round);
+    if (st.FrameBorderSize > 0)
+        dl->AddRect(ImVec2(p.x, y), ImVec2(p.x + tw, y + th), ImGui::GetColorU32(ImGuiCol_Border), round, 0,
+                    st.FrameBorderSize);
+    const float ks = th - pad * 2, kx = p.x + pad + (tw - th) * t;
+    dl->AddRectFilled(ImVec2(kx, y + pad), ImVec2(kx + ks, y + pad + ks), ImGui::GetColorU32(knob),
+                      round > 0 ? ks / 2 : 0);
+    dl->AddText(ImVec2(p.x + tw + st.ItemInnerSpacing.x, p.y + st.FramePadding.y), ImGui::GetColorU32(ImGuiCol_Text),
+                label);
+    return clicked;
+}
+
+// Virtual pads on or off: games see the controllers appear or go.
+void SetVirtualPads(bool on) {
+    g_config.bridge = on;
+    SaveConfig();
+    g_driver.Post([on](Radio& r) { r.SetBridge(on); });
+}
+
+// Asks before the virtual pads go on or off, saying what games will see.
+// "Don't ask again" holds from the next time on, if the change is made.
+void DrawPadsQuestion() {
+    if (g_ui.padsAsk) {
+        ImGui::OpenPopup("###padsquestion");
+        g_ui.padsAsk = false;
+        g_ui.padsDontAsk = false;
+    }
+    const bool on = !g_config.bridge;  // what it would become
+    const float u = U();
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(std::min(460 * u, vp->WorkSize.x - 40 * u), 0));  // height fits the contents
+    bool open = true;
+    if (!ImGui::BeginPopupModal(on ? "Turn virtual pads on?###padsquestion" : "Turn virtual pads off?###padsquestion",
+                                &open, ImGuiWindowFlags_NoSavedSettings))
+        return;
+    ImGui::TextWrapped("%s", on ? "Games will see the controllers in your slots as Xbox controllers. Each one "
+                                  "appears as if it had just been plugged in."
+                                : "Games will stop seeing your controllers, as if each one had been unplugged.\n\n"
+                                  "The controllers stay connected to Oxide and keep their slots, and headset sound "
+                                  "keeps playing.");
+    ImGui::Spacing();
+    ImGui::Checkbox("Don't ask again", &g_ui.padsDontAsk);
+    ImGui::Separator();
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const char* go = on ? "Turn on" : "Turn off";
+    const float bw = ImGui::CalcTextSize(go).x + ImGui::CalcTextSize("Cancel").x + st.FramePadding.x * 4 + st.ItemSpacing.x;
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - bw));
+    if (ImGui::Button(go)) {
+        if (g_ui.padsDontAsk) g_config.confirmPads = false;
+        SetVirtualPads(on);  // saves both
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
 void DrawSlots(const std::array<SlotView, kSlots>& sv, bool running) {
     const ImGuiStyle& st = ImGui::GetStyle();
     ImGui::SeparatorText("Virtual slots");
     const float width = ColumnWidth(), left = ColumnLeft(width);
     ImGui::SetCursorPosX(left);
+    if (Switch("Virtual pads", g_config.bridge)) {
+        if (g_config.confirmPads)
+            g_ui.padsAsk = true;
+        else
+            SetVirtualPads(!g_config.bridge);
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("On: games see each slot's controller as an Xbox controller.\n"
+                          "Off: games see none of them. The controllers stay connected to Oxide.");
+    DrawPadsQuestion();
+    ImGui::SameLine(0, st.ItemSpacing.x * 2);
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("Drag a controller onto a slot to plug it in, or from one slot to another to swap them.");
     std::string others;  // XInput players that are none of our slots (another driver's, say)
@@ -2544,17 +2634,13 @@ void DrawTopBar(const RadioView& rv, bool running) {
         ImGui::SameLine();
         ImGui::TextDisabled("gipbind is working...");
     }
-    const char* logLabel = g_ui.logOpen ? "Hide log" : "Show log";
     const std::string themeLabel = std::string("Theme: ") + kThemes[g_theme].name + "###theme";
-    const float bw = ImGui::CalcTextSize(logLabel).x + style.FramePadding.x * 2;
     const float tw = ImGui::CalcTextSize(themeLabel.c_str(), nullptr, true).x + style.FramePadding.x * 2;
     ImGui::SameLine();
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
-                         std::max(0.0f, ImGui::GetContentRegionAvail().x - bw - tw - style.ItemSpacing.x * 3 - brandW));
+                         std::max(0.0f, ImGui::GetContentRegionAvail().x - tw - style.ItemSpacing.x * 2 - brandW));
     if (ImGui::Button(themeLabel.c_str())) ImGui::OpenPopup("themes");
     DrawThemeMenu(ImGui::GetItemRectMax());
-    ImGui::SameLine();
-    if (ImGui::Button(logLabel)) g_ui.logOpen = !g_ui.logOpen;
 
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("Our driver");
@@ -2574,7 +2660,6 @@ void DrawTopBar(const RadioView& rv, bool running) {
     if (ImGui::Button("Start")) {
         DriverHost::Options o;
         o.bridge = g_config.bridge;
-        o.autoAssign = g_config.autoAssign;
         o.slots = g_config.slots;
         o.settings = g_config.settings;
         o.headphones = g_config.headphones;
@@ -2612,18 +2697,6 @@ void DrawTopBar(const RadioView& rv, bool running) {
                               "again; quitting won't wait for the stuck call.");
     }
 
-    if (ImGui::Checkbox("Virtual pads (games see the controllers)", &g_config.bridge)) {
-        SaveConfig();
-        bool on = g_config.bridge;
-        g_driver.Post([on](Radio& r) { r.SetBridge(on); });
-    }
-    ImGui::SameLine();
-    if (ImGui::Checkbox("Give new controllers the first free slot", &g_config.autoAssign)) {
-        SaveConfig();
-        bool on = g_config.autoAssign;
-        g_driver.Post([on](Radio& r) { r.SetAutoAssign(on); });
-    }
-    ImGui::SameLine();
     if (ImGui::Checkbox("Close to tray", &g_config.closeToTray)) SaveConfig();
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("On: closing this window only hides it, and the controllers keep working. Oxide's icon beside\n"
@@ -2690,11 +2763,18 @@ void DrawUi() {
 
     // The controllers take the rest. Only they scroll, and only when more are
     // remembered than fit.
-    const float bodyH = std::max(120 * U(), ImGui::GetContentRegionAvail().y - ImGui::GetTextLineHeightWithSpacing());
+    const float bodyH = std::max(120 * U(), ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing());
     ImGui::BeginChild("controllers", ImVec2(0, bodyH));
     DrawControllers(cs, running);
     ImGui::EndChild();
-    if (!g_ui.log.empty()) ImGui::TextDisabled("%s", g_ui.log.back().c_str());
+    if (ImGui::Button(g_ui.logOpen ? "Hide log" : "Show log")) g_ui.logOpen = !g_ui.logOpen;
+    if (!g_ui.log.empty()) {  // its newest line, without the indent it has in the log
+        const std::string& line = g_ui.log.back();
+        const size_t from = line.find_first_not_of(' ');
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%s", from == std::string::npos ? "" : line.c_str() + from);
+    }
     DrawCustomize(cs);
     ImGui::End();
 

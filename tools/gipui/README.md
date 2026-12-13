@@ -50,8 +50,6 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 - **Our driver:**
   - **Start**, **Stop**, and **Stop and turn controllers off**.
   - **Pair (60 s)**: lets a new controller pair, as the adapter's own button does. Starting the driver does not pair: the radio starts on the channel where a controller last connected, so controllers paired before come straight back ([Channels](../gipdongle/README.md#channels)).
-  - **Virtual pads:** turn the bridge on or off.
-  - **Auto-assign:** give each new controller the first free slot.
   - **Close to tray:** closing the window keeps Oxide running (see above).
   - **Radio statistics.**
 - **Headphones:** sends what Windows plays to every controller's headset jack ([gipdongle's headphones](../gipdongle/README.md#headphones---headphones)).
@@ -61,9 +59,11 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   - **Copy: speakers keep playing:** the driver plays the same sound on the speakers. Turning it on or off doesn't touch the headsets' sound ([how](../gipdongle/README.md#headphones---headphones)).
   - Next to them: where the sound is playing, or what is being recorded while no headset plays.
 - **Theme:** picks a colour scheme (see [Themes](#themes)).
-- **Show log:** opens the log in a window of its own. It can filter the log and copy it, and it shows errors in its warning colour.
 
 **Virtual slots:** four cards. Each one is one of Windows' built-in virtual Xbox controllers.
+- **Virtual pads,** the switch at the section's top left, turns the bridge on or off: whether games see the controllers at all. Off, the controllers stay connected to Oxide and keep their slots, and headset sound keeps playing.
+  - **It asks first,** saying what games will see. **Don't ask again** holds from then on, if the change is made. `confirm.virtualpads=1` in `gipui.ini` brings the question back.
+- **A new controller takes the first free slot.** This used to be a checkbox (**Auto-assign**); it is always on now, and a controller can be dragged to another slot afterwards.
 - **What games see:** while a controller feeds the slot, the card draws the slot's live XInput state in the controller's colour. Otherwise it draws an empty port.
 - **Plugging in:** drag a controller onto a slot. Drag from one slot to another to swap them; games see no disconnect (see [Swapping slots](#swapping-slots)).
 - **Keep:** keeps the slot's virtual pad while its controller is off, so games keep its player number.
@@ -96,6 +96,8 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 - **Small sizes:** the letters and the View and Menu marks are left off.
 
 **Colour.** Neither controller tested reports its colour. GIP has no documented field for it; the identify data and the extended capabilities reply carry none. So the colour is picked in Customize and kept by radio address. With a colour chosen, the sticks, D-pad and dark parts take shades of it; with none, the theme colours every part.
+
+**Bottom left corner:** **Show log**, with the log's newest line beside it. It opens the log in a window of its own, which can filter the log and copy it, and shows errors in its warning colour.
 
 ## Themes
 
