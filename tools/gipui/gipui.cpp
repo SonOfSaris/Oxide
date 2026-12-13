@@ -25,6 +25,7 @@
 // Its icon is gipui.ico, linked in through gipui.rc and made from logo.svg.
 // Drawn with Dear ImGui (MIT, third_party/imgui). See tools/gipui/README.md.
 
+#include "../gipbind/adapter.h"
 #include "../gipdongle/driver.h"
 
 #include <d3d11.h>
@@ -114,7 +115,8 @@ private:
 LogCapture g_log;
 
 // ---------------------------------------------------------------------------
-// gipbind, run as a child process (driver switching and status)
+// The adapter: gipbind, run as a child process, switches its driver, and
+// AdapterWatch keeps an eye on it
 // ---------------------------------------------------------------------------
 
 std::wstring ExeDir() {
@@ -125,89 +127,92 @@ std::wstring ExeDir() {
     return slash == std::wstring::npos ? L"" : s.substr(0, slash + 1);
 }
 
-// Runs gipbind with the given arguments. Its output goes to the log, or into *out.
-bool RunGipbind(const std::wstring& args, std::string* out, DWORD* exitCode) {
+// Runs gipbind with the given arguments. Its output goes to the log.
+bool RunGipbind(const std::wstring& args, DWORD* exitCode) {
     std::wstring exe = ExeDir() + L"gipbind.exe";
     std::wstring cmd = L"\"" + exe + L"\" " + args;
     std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
     cmdBuf.push_back(0);
-    SECURITY_ATTRIBUTES sa = {sizeof sa, nullptr, TRUE};
-    HANDLE rd = nullptr, wr = nullptr;
-    if (out) {
-        if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
-        SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    }
     STARTUPINFOW si = {};
     si.cb = sizeof si;
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = si.hStdError = out ? wr : g_log.writeHandle();
+    si.hStdOutput = si.hStdError = g_log.writeHandle();
     PROCESS_INFORMATION pi = {};
-    BOOL ok = CreateProcessW(exe.c_str(), cmdBuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr,
-                             &si, &pi);
-    if (wr) CloseHandle(wr);
-    if (!ok) {
-        if (rd) CloseHandle(rd);
+    if (!CreateProcessW(exe.c_str(), cmdBuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si,
+                        &pi)) {
         printf("Cannot run gipbind: %s\n", Err().c_str());
         return false;
     }
-    if (rd) {
-        char buf[4096];
-        DWORD n = 0;
-        while (ReadFile(rd, buf, sizeof buf, &n, nullptr) && n) out->append(buf, n);
-        CloseHandle(rd);
-    }
     WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    if (exitCode) *exitCode = code;
+    GetExitCodeProcess(pi.hProcess, exitCode);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return true;
 }
 
+std::atomic<bool> g_toolBusy{false};  // gipbind is running
+
 struct AdapterStatus {
-    bool known = false, present = false, onWinUsb = false;
-    std::string mode, running;
+    bool known = false, present = false, onWinUsb = false, started = false;
+    ULONG problem = 0;
+    const char* mode = "";
 };
 
-std::mutex g_adapterMu;
-AdapterStatus g_adapter;
-std::atomic<bool> g_toolBusy{false};
-
-std::string Field(const std::string& text, const char* name) {
-    size_t p = text.find(name);
-    if (p == std::string::npos) return "";
-    p += strlen(name);
-    while (p < text.size() && text[p] == ' ') ++p;
-    size_t e = text.find_first_of("\r\n", p);
-    return text.substr(p, e == std::string::npos ? std::string::npos : e - p);
-}
-
-void RefreshAdapter() {
-    std::string out;
-    AdapterStatus s;
-    if (RunGipbind(L"status", &out, nullptr)) {
-        s.known = true;
-        s.present = out.find("not plugged in") == std::string::npos;
-        s.mode = Field(out, "Mode:");
-        s.running = Field(out, "Running:");
-        s.onWinUsb = s.mode.find("WinUSB") != std::string::npos;
+// Looks at the adapter once a second for as long as the window shows it, so
+// plugging it in, pulling it out or changing its driver elsewhere shows up by
+// itself. It has a thread of its own because Windows can hold such a question
+// up while it installs a device, and the window must not wait for that.
+class AdapterWatch {
+public:
+    void Start() {
+        std::thread([this] {
+            for (;;) {
+                WaitForSingleObject(shown_, INFINITE);
+                if (!g_toolBusy) Look();  // GipbindAsync looks when gipbind is done
+                Sleep(1000);
+            }
+        }).detach();
     }
-    std::lock_guard<std::mutex> lock(g_adapterMu);
-    g_adapter = s;
-}
 
-// Runs gipbind with `args` in the background, then refreshes the adapter status.
+    // What the last look found. The window calls this in every frame it draws.
+    AdapterStatus Get() {
+        SetEvent(shown_);
+        std::lock_guard<std::mutex> lock(mu_);
+        return status_;
+    }
+
+    // Looks now.
+    void Look() {
+        std::lock_guard<std::mutex> one(lookMu_);  // the newest look is stored last
+        const adapter::State now = adapter::Look();
+        AdapterStatus s;
+        s.known = true;
+        s.present = now.present;
+        s.onWinUsb = _wcsicmp(now.service.c_str(), adapter::kWinUsbService) == 0;
+        s.started = now.started;
+        s.problem = now.problem;
+        s.mode = adapter::ModeName(now);
+        std::lock_guard<std::mutex> lock(mu_);
+        status_ = s;
+    }
+
+private:
+    const HANDLE shown_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    std::mutex lookMu_, mu_;
+    AdapterStatus status_;
+};
+
+AdapterWatch g_adapter;
+
+// Runs gipbind with `args` in the background, then looks at the adapter again.
 void GipbindAsync(const wchar_t* args) {
     if (g_toolBusy.exchange(true)) return;
     std::wstring a = args;
     std::thread([a] {
-        if (!a.empty()) {
-            printf("> gipbind %ls\n", a.c_str());
-            DWORD code = 0;
-            if (RunGipbind(a, nullptr, &code)) printf("> gipbind %ls finished (exit code %lu)\n", a.c_str(), code);
-        }
-        RefreshAdapter();
+        printf("> gipbind %ls\n", a.c_str());
+        DWORD code = 0;
+        if (RunGipbind(a, &code)) printf("> gipbind %ls finished (exit code %lu)\n", a.c_str(), code);
+        g_adapter.Look();
         g_toolBusy = false;
     }).detach();
 }
@@ -2511,11 +2516,7 @@ float DrawBrand() {
 
 void DrawTopBar(const RadioView& rv, bool running) {
     const float brandW = DrawBrand();
-    AdapterStatus a;
-    {
-        std::lock_guard<std::mutex> lock(g_adapterMu);
-        a = g_adapter;
-    }
+    const AdapterStatus a = g_adapter.Get();
     const DriverHost::State st = g_driver.state();
     const bool busy = g_toolBusy.load(), stopped = st == DriverHost::State::kStopped;
     const ImVec4 warn = Vec(T().warn);
@@ -2529,12 +2530,10 @@ void DrawTopBar(const RadioView& rv, bool running) {
         ImGui::TextDisabled("checking...");
     else if (!a.present)
         ImGui::TextColored(warn, "not plugged in (045E:02E6)");
+    else if (a.problem)
+        ImGui::Text("%s, running: %s (problem code %lu)", a.mode, a.started ? "yes" : "no", a.problem);
     else
-        ImGui::Text("%s, running: %s", a.mode.c_str(), a.running.c_str());
-    ImGui::SameLine();
-    ImGui::BeginDisabled(busy);
-    if (ImGui::Button("Refresh")) GipbindAsync(L"");
-    ImGui::EndDisabled();
+        ImGui::Text("%s, running: %s", a.mode, a.started ? "yes" : "no");
     ImGui::SameLine();
     ImGui::BeginDisabled(busy || !stopped || !a.present);
     if (ImGui::Button("Use our driver (WinUSB)")) GipbindAsync(L"winusb");
@@ -3302,7 +3301,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     IMGUI_CHECKVERSION();
     g_main.ctx = CreateUiContext(hwnd);
 
-    GipbindAsync(L"");  // the adapter's status
+    g_adapter.Start();
 
     bool done = false;
     while (!done) {

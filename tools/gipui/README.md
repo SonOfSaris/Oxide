@@ -46,6 +46,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 
 **Top bar:**
 - **Adapter:** which driver the adapter is on, with buttons to switch between WinUSB and Microsoft's driver.
+  Oxide looks once a second while its window is open, so plugging the adapter in, pulling it out or changing its driver elsewhere shows up by itself.
 - **Our driver:**
   - **Start**, **Stop**, and **Stop and turn controllers off**.
   - **Pair (60 s)**: lets a new controller pair, as the adapter's own button does. Starting the driver does not pair: the radio starts on the channel where a controller last connected, so controllers paired before come straight back ([Channels](../gipdongle/README.md#channels)).

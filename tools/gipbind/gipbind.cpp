@@ -33,6 +33,7 @@
 // See tools/gipbind/README.md.
 
 #include "../common/gip.h"
+#include "adapter.h"
 #include "holders.h"
 
 #include <cfgmgr32.h>
@@ -51,9 +52,8 @@
 
 namespace {
 
-constexpr wchar_t kHardwareId[] = L"USB\\VID_045E&PID_02E6";
-constexpr wchar_t kMicrosoftService[] = L"mt7612US";
-constexpr wchar_t kWinUsbService[] = L"WinUSB";
+using namespace adapter;
+
 // "Universal Serial Bus devices" setup class (USBDevice), winusb.inf's class.
 const GUID kUsbDeviceClass = {0x88BAE032, 0x5A81, 0x49F0, {0xBC, 0x3D, 0xA4, 0xFF, 0x13, 0x82, 0x16, 0xD6}};
 // GUID_DEVINTERFACE_USB_HUB
@@ -153,41 +153,6 @@ bool WaitForUnload(const wchar_t* service, DWORD timeoutMs) {
     return true;
 }
 
-struct Adapter {
-    HDEVINFO set = INVALID_HANDLE_VALUE;
-    SP_DEVINFO_DATA data = {sizeof(SP_DEVINFO_DATA)};
-    ~Adapter() {
-        if (set != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(set);
-    }
-};
-
-std::wstring Prop(const Adapter& a, DWORD prop) {
-    wchar_t buf[1024] = {};
-    if (!SetupDiGetDeviceRegistryPropertyW(a.set, const_cast<SP_DEVINFO_DATA*>(&a.data), prop, nullptr,
-                                           reinterpret_cast<BYTE*>(buf), sizeof buf - sizeof(wchar_t), nullptr))
-        return L"";
-    return buf;
-}
-
-bool HasHardwareId(const Adapter& a) {
-    wchar_t buf[2048] = {};
-    if (!SetupDiGetDeviceRegistryPropertyW(a.set, const_cast<SP_DEVINFO_DATA*>(&a.data), SPDRP_HARDWAREID, nullptr,
-                                           reinterpret_cast<BYTE*>(buf), sizeof buf - 2 * sizeof(wchar_t), nullptr))
-        return false;
-    for (const wchar_t* p = buf; *p; p += wcslen(p) + 1)
-        if (_wcsicmp(p, kHardwareId) == 0) return true;
-    return false;
-}
-
-// Finds the present adapter. Returns false if it is not plugged in.
-bool FindAdapter(Adapter* a) {
-    a->set = SetupDiGetClassDevsW(nullptr, L"USB", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
-    if (a->set == INVALID_HANDLE_VALUE) return false;
-    for (DWORD i = 0; SetupDiEnumDeviceInfo(a->set, i, &a->data); ++i)
-        if (HasHardwareId(*a)) return true;
-    return false;
-}
-
 std::wstring InstanceId(const Adapter& a) {
     wchar_t buf[512] = {};
     SetupDiGetDeviceInstanceIdW(a.set, const_cast<SP_DEVINFO_DATA*>(&a.data), buf, 512, nullptr);
@@ -203,32 +168,6 @@ std::wstring DriverValue(const Adapter& a, const wchar_t* name) {
     RegGetValueW(key, nullptr, name, RRF_RT_REG_SZ, nullptr, buf, &size);
     RegCloseKey(key);
     return buf;
-}
-
-struct State {
-    bool present = false, started = false;
-    ULONG problem = 0;
-    std::wstring service, cls;
-};
-
-State Query(const Adapter& a) {
-    State s;
-    s.present = true;
-    s.service = Prop(a, SPDRP_SERVICE);
-    s.cls = Prop(a, SPDRP_CLASS);
-    ULONG status = 0, problem = 0;
-    if (CM_Get_DevNode_Status(&status, &problem, a.data.DevInst, 0) == CR_SUCCESS) {
-        s.started = (status & DN_STARTED) != 0;
-        s.problem = (status & DN_HAS_PROBLEM) ? problem : 0;
-    }
-    return s;
-}
-
-const char* ModeName(const State& s) {
-    if (!s.present) return "not plugged in";
-    if (_wcsicmp(s.service.c_str(), kMicrosoftService) == 0) return "Microsoft driver";
-    if (_wcsicmp(s.service.c_str(), kWinUsbService) == 0) return "WinUSB";
-    return "other / no driver";
 }
 
 void PrintStatus() {
