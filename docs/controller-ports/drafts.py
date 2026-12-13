@@ -11,7 +11,7 @@
 #                               a photo open in a browser, for checking its shape
 #
 # drafts.png is drafts.html rendered by Edge:
-#   msedge --headless=new --force-device-scale-factor=1.5 --window-size=956,2230
+#   msedge --headless=new --force-device-scale-factor=1.5 --window-size=956,2510
 #          --screenshot=drafts.png drafts.html
 #
 # Each shape is in its own units: millimetres where a connector drawing gave them,
@@ -81,6 +81,15 @@ def xbox_series():
 def xbox_360():
     e = usb_a(0) + usb_a(18.75) + [('d', rrect(-5, -3.4, 41.25, 11.92, 5.96))]
     return dict(e=e, box=(-5, -3.4, 36.25, 8.52), width=166)
+
+def xbox_og():
+    # The console's socket on a straight-on photo is 403 x 200 and its plug 403 x 191;
+    # the outline is drawn between the two, 2.06 : 1.
+    W, H = 412, 200
+    e = [('o', rrect(0, 0, W, H, 100)), ('d', rrect(31.5, 22, 350, 155, 77.5)), ('d', rrect(81.5, 90, 255, 57, 8))]
+    for x in (113.5, 164.5, 202.5, 240.5, 289.5):
+        e.append(('d', rrect(x - 11, 77, 22, 13, 2)))
+    return dict(e=e, box=(0, 0, W, H), width=96, ref=('xbox', W, H))
 
 def ps_port():
     p = P().M(8, 0).L(437, 0).A(8, 8, 0, 1, 445, 8).L(445, 43).A(42, 48, 0, 1, 403, 91).L(42, 91).A(42, 48, 0, 1, 0, 43).L(0, 8).A(8, 8, 0, 1, 8, 0).Z()
@@ -206,6 +215,9 @@ THEMES = [
  ('genesis', 'Genesis', 0x1A1A1A, 0x343434, 0xEDEDED, 0x939393, 0x0B0B0B, 3, genesis, '9-pin D on its panel'),
  ('dreamcast', 'Dreamcast', 0xFFFFFF, 0xCDCDC5, 0x25272A, 0x676A6F, 0xEBEBE6, 8, dreamcast, 'Socket in its scooped recess'),
  ('atari2600', 'Atari 2600', 0x281D13, 0x4B3726, 0xF2E7D7, 0xA9957C, 0x16100B, 0, atari, '9-pin D in its notch'),
+ # added after the first sixteen
+ ('ps3', 'PlayStation 3', 0x17171B, 0x35363D, 0xEDEEF2, 0x8C8E97, 0x08080A, 6, xbox_one, 'USB-A'),
+ ('xbox', 'Xbox', 0x0F190D, 0x2B4A20, 0xE2F4C8, 0x84A070, 0x050805, 3, xbox_og, 'Its controller port'),
 ]
 
 def hexc(c): return '#%06X' % c

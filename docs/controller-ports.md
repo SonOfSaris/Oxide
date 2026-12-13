@@ -2,7 +2,7 @@
 
 Researched 2026-12-12. The question: Oxide drew an empty slot as the dashed outline of a GameCube controller socket, whatever the theme. What would the matching outline be for each of the 16 themes: which port the console uses for controllers, its shape as you face it, and the details around it?
 
-**Built the same day.** Oxide now draws each theme's own outline (`PortOutline` in `tools/gipui/gipui.cpp`). See [What was chosen](#what-was-chosen) and [The drafts](#the-drafts).
+**Built the same day.** Oxide now draws each theme's own outline (`PortOutline` in `tools/gipui/gipui.cpp`). See [What was chosen](#what-was-chosen) and [The drafts](#the-drafts). Two themes were added afterwards, PlayStation 3 and Xbox: see [Themes added later](#themes-added-later).
 
 Every shape here is described **looking straight into the socket on the console, as mounted**. A plug's face is the mirror image of its socket and many pinout pages draw the plug, so each outline was taken from a photo or drawing of the console side, not from a pinout diagram alone.
 
@@ -137,6 +137,22 @@ No controller port. Candidates:
 - **Four-switch:** the ports are far apart in a black plastic shroud with the pin numbers moulded inside.
 - **Pins:** 1 up, 2 down, 3 left, 4 right, 5 paddle B, 6 trigger, 7 +5 V, 8 ground, 9 paddle A. ([Atari joystick port][atari-port])
 
+## Themes added later
+
+Added on 2026-12-12 at the owner's request, after the sixteen above.
+
+### Xbox (2001)
+
+- **Outline:** a pill: flat top and bottom, semicircular ends. The owner supplied a photo of the plug on a breakaway cable; it is taken at an angle, so the proportions come from a straight-on photo of both connectors. ([connector photos][xbox-photo])
+- **Proportions:** the console's socket is 403 x 200 pixels on that photo (2.0 : 1) and the plug's shell 403 x 191 (2.1 : 1). Oxide draws 2.06 : 1. A pill of the plug's proportions, tilted to match, sits on the plug's rim in the owner's photo.
+- **Inside the socket:** a second pill-shaped wall, and a tongue across the middle with five contacts on its upper face. The same picture labels the wires: 5 V, data minus, data plus, an unused clock line, ground.
+- **Around it:** each port sits in a scooped recess, with its number moulded in a circle above. ([front of a console][xbox-front]; ports 3 and 4 are visible, from above and to the left, and port 4 in that photo has been modified.)
+- **Not established:** dimensions in millimetres, and a straight-on photo of the socket in the console's face.
+
+### PlayStation 3
+
+The owner asked for a USB port, as for the Xbox themes. Nothing about the console was looked up.
+
 ## Standard connector sizes
 
 | Connector | Opening | Notes | Source |
@@ -176,7 +192,7 @@ The slot's drawing area is 300 : 212, and the GameCube socket fills about 41% of
 
 ## The drafts
 
-[controller-ports/drafts.png](controller-ports/drafts.png) shows every theme twice on its own slot card: with inner details, and outline only. It was the sheet the owner chose from.
+[controller-ports/drafts.png](controller-ports/drafts.png) shows every theme twice on its own slot card: with inner details, and outline only. Its first sixteen themes are the sheet the owner chose from; PlayStation 3 and Xbox were appended when those themes were added.
 
 | File | What it is |
 |---|---|
@@ -186,7 +202,7 @@ The slot's drawing area is 300 : 212, and the GameCube socket fills about 41% of
 
 **How the shapes were checked.** Eight were measured on a straight-on photo and then laid over that photo: NES, Super Nintendo, Nintendo 64, PlayStation, Dreamcast, the Wii Remote's connector, the Joy-Con rail and the Game Boy's link port. All eight lined up; `drafts.py ov` prints the overlay used. The USB and D shapes come from the connector drawings above and were not overlaid. The GameCube socket is Oxide's earlier drawing.
 
-**Checked in the app.** A scratch program that includes `gipui.cpp` rendered `DrawPort` for all 16 themes, and the main window in three of them. The outlines match the sheet's outline-only column, except for the three themes changed afterwards: Xbox 360, Xbox Series X|S and Switch.
+**Checked in the app.** A scratch program that includes `gipui.cpp` rendered `DrawPort` for every theme, and the main window in several of them. The outlines match the sheet's outline-only column, except for the three themes changed afterwards: Xbox 360, Xbox Series X|S and Switch.
 
 ## What was not established
 
@@ -270,6 +286,8 @@ The slot's drawing area is 300 : 212, and the GameCube socket fills about 41% of
 [atari-photo]: https://apps.lib.umich.edu/online-exhibits/files/fullsize/c3dd15c8e6e9f86c39400453c6135260.jpg
 [atari-photo2]: https://commons.wikimedia.org/wiki/File:Atari-2600-Woody-BR.jpg
 [atari-port]: https://en.wikipedia.org/wiki/Atari_joystick_port
+[xbox-photo]: https://www.s-config.com/core/wp-content/uploads/2016/04/Original-Xbox-Pinouts-DIY-cabling.jpg
+[xbox-front]: https://lh6.googleusercontent.com/-0vydwvS7Xoo/TIHq4C98NUI/AAAAAAAAAvo/3ISzItUUrTs/s1024/IMG_5307.JPG
 [usb-a]: https://gct.co/files/drawings/usb1046.pdf
 [usb-c]: https://extranet.mandieselturbo.com/electronics/datasheets/GCT/USB4210/usb4210.pdf
 [usb-wiki]: https://en.wikipedia.org/wiki/USB_hardware

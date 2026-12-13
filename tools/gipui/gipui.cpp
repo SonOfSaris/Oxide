@@ -435,7 +435,8 @@ enum class Glyphs { kLetters, kShapes };
 // port, or of what stands in for one where the console has none.
 // docs/controller-ports.md has where each shape comes from.
 enum class Port {
-    kUsbA,         // Xbox One, Xbox Series X|S and Xbox 360
+    kUsbA,         // Xbox One, Xbox Series X|S, Xbox 360 and PlayStation 3
+    kXbox,         // Xbox: its own controller port, a wide pill
     kUsbC,         // PlayStation 5
     kPlayStation,  // PlayStation and PlayStation 2
     kNes,
@@ -489,6 +490,11 @@ const Theme kThemes[] = {
      0xB4DB82, 0x3F9418, 0x2B7F17, 0xC2410C, 0x1E6FB5,
      0xF4F5F6, 0xA9AFB6, 0xC9CED4, 0x6CC417, 0x8E959D, 0x2B2F33,
      {0x5DAE2F, 0xD93A2E, 0x2F7BD0, 0xE8B91E}, Glyphs::kLetters, Port::kUsbA},
+    {"xbox",        "Xbox",            "Microsoft", false, false, 3,
+     0x050805, 0x0B120A, 0x0F190D, 0x2B4A20, 0xE2F4C8, 0x84A070,
+     0x3C6E0F, 0xB4E61E, 0xA5E12D, 0xFF8038, 0xE8F25A,
+     0x1B1D19, 0x444A3C, 0x353A2E, 0xB4E61E, 0x0A0C09, 0xE2F4C8,
+     {0x52B043, 0xD8362E, 0x2F6BD8, 0xE6C41F}, Glyphs::kLetters, Port::kXbox},
 
     {"ps1",         "PlayStation",     "Sony",      true,  false, 3,
      0xCDCED1, 0xDCDDDF, 0xE9EAEB, 0xA2A4A9, 0x1E1F22, 0x52555B,
@@ -500,6 +506,11 @@ const Theme kThemes[] = {
      0x1F3F99, 0x5B8CFF, 0x58B7FF, 0xFF6B5B, 0x8FB3FF,
      0x1B1C20, 0x3A3D45, 0x30333A, 0x4A7DFF, 0x0B0C0E, 0xE7E9EF,
      {0x7FA8E8, 0xF06A72, 0xE08BC8, 0x3CC7A6}, Glyphs::kShapes, Port::kPlayStation},
+    {"ps3",         "PlayStation 3",   "Sony",      false, false, 6,
+     0x08080A, 0x111114, 0x17171B, 0x35363D, 0xEDEEF2, 0x8C8E97,
+     0x3A3D47, 0xC8CDD7, 0x5BE37D, 0xFF5A4D, 0x8FB8FF,
+     0x1C1C20, 0x46474F, 0x33343A, 0xE5383B, 0x0B0B0D, 0xEDEEF2,
+     {0x7FA8E8, 0xF06A72, 0xE08BC8, 0x3CC7A6}, Glyphs::kShapes, Port::kUsbA},
     {"ps5",         "PlayStation 5",   "Sony",      false, false, 10,
      0x0B1020, 0x121A33, 0x16203D, 0x2A365E, 0xF2F4FA, 0x8E98B8,
      0x0070D1, 0x4BA3FF, 0x5CC8FF, 0xFF7A6B, 0xA9CCFF,
@@ -1714,6 +1725,9 @@ Outline PortOutline(Port p, float* width) {
     case Port::kUsbA:
         *width = 96;
         return RoundRect(0, 0, 12.5f, 5.12f, 0.4f);
+    case Port::kXbox:  // a pill a little over twice as wide as tall
+        *width = 96;
+        return RoundRect(0, 0, 2.06f, 1, 0.5f);
     case Port::kUsbC:
         *width = 104;
         return RoundRect(0, 0, 8.34f, 2.56f, 1.28f);

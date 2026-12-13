@@ -105,8 +105,8 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 
 | Maker | Themes |
 |---|---|
-| Microsoft | Xbox One (the original look, and the default), Xbox Series X\|S, Xbox 360 |
-| Sony | PlayStation, PlayStation 2, PlayStation 5 |
+| Microsoft | Xbox One (the original look, and the default), Xbox Series X\|S, Xbox 360, Xbox (the first one, from 2001) |
+| Sony | PlayStation, PlayStation 2, PlayStation 3, PlayStation 5 |
 | Nintendo | NES, Super Nintendo, Nintendo 64, GameCube, Wii, Nintendo Switch, Game Boy |
 | Sega | Genesis, Dreamcast |
 | Atari | Atari 2600 |
@@ -121,7 +121,8 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 
   | Themes | Outline |
   |---|---|
-  | Xbox One, Xbox Series X\|S, Xbox 360 | A USB-A port |
+  | Xbox One, Xbox Series X\|S, Xbox 360, PlayStation 3 | A USB-A port |
+  | Xbox | Its controller port: a pill about twice as wide as tall |
   | PlayStation, PlayStation 2 | Their controller port: flat on top, both lower corners cut away |
   | PlayStation 5 | A USB-C port |
   | NES | Its socket: upright, the top right corner cut off |
