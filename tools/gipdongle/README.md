@@ -230,16 +230,19 @@ The sound used to reach the headset 0.25 to 0.4 s after the speakers would have 
 | Now | Steam Streaming Microphone | **44 ms** | 38–50 |
 
 - **The device matters most.** VAIO3's driver buffers over 100 ms of its own. A low-latency stream (`IAudioClient3`, 128 samples) held open on it brought that down by 55 ms in some runs and not at all in others, so gipdongle doesn't use one.
-- **Our buffer** ([`soundbuffer.h`](soundbuffer.h)) averages 20 ms instead of 40 to 120. Each jack reads the recording at its own pace, through a resampler that changes speed by at most 0.5% to keep the wait steady. If it runs dry, that jack keeps 4 ms more from then on, up to 60. Wherever the sound breaks off or jumps ahead, it fades over 2 ms from the last sample played. Before 2026-12-12 it didn't always: in simulation, every jump after the radio loop stalled for 90 ms or more made a click.
+- **Our buffer** ([`soundbuffer.h`](soundbuffer.h)) averages 20 ms instead of 40 to 120. Each jack reads the recording at its own pace, through a resampler that changes speed by at most 0.5% to keep the wait steady. If it runs dry, that jack keeps 4 ms more from then on, up to 60. Wherever the sound breaks off or jumps ahead, it fades over 2 ms from the last sample played. Before 2026-12-12 it didn't always: in simulation, every switch to another recorded device (as when Copy is turned on or off) made a click, and so did every jump after the radio loop stalled for 90 ms or more.
 - **Recording runs only while a jack plays.** An open sound stream would keep the PC awake. Meanwhile a silent stream of ours keeps the device running, so pauses in the sound don't empty the buffer.
 
 **In the controller.** Each packet from the jack starts with how many bytes of sound the controller wants per packet, which goes up and down with how full its buffer is (MS-GIPUSB 3.2.5.1.5). gipdongle used to ignore it, as xone does, and always sent 1,536. Now each packet is the size that jack last asked for. Without that, a controller whose clock runs 200 ppm slow would be 0.7 s behind after an hour, by simulation.
 
 **Checked so far:** the PC side by the measurements above, and an hour of play by simulation, with both clocks up to 200 ppm off. The wait stayed at 20 ms with no holes, and the resampler's distortion was 79 to 99 dB below the tone.
 
-**Heard through a headset** on 2026-12-12, with Copy on, so that the speakers and the headset played the same sound at once. With one ear in the headset, the user could not tell that there were two sources. The headset-only mode, which records Steam's device, worked well too. The user heard one very short crackle while switching windows, and could not make it happen again; its cause is unknown.
+**Heard through a headset** on 2026-12-12, with Copy on, so that the speakers and the headset played the same sound at once. With one ear in the headset, the user could not tell that there were two sources. The headset-only mode, which records Steam's device, worked too, but that session's log has only about 5 s of it.
+- **Steady:** over 18.5 minutes the log has 138,749 packets, none late, and no holes or jumps. 19 to 24 ms of sound waited.
+- **The controller's clock** (model 1697) runs about 50 ppm fast: it asked for 1,536 bytes 98% of the time and 1,540 the rest.
+- **One crackle:** the user heard a very short one while switching windows, and could not make it happen again. The log has four switches of the recorded device, which still clicked in that build, so that is the likeliest cause. A packet lost on the air is the other candidate.
 
-**Not checked yet:** how much the controller itself buffers.
+**Not checked yet:** a long session in headset-only mode, and how much the controller itself buffers.
 
 While a headset plays, the log has a report every 10 s:
 - `HEADPHONES`: packets sent, packets skipped as late, how often Windows reported sound missing from the recording, and the volume.
