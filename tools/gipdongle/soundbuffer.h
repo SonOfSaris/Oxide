@@ -40,7 +40,8 @@ public:
         double waits[5] = {};            // the waits before the last Reads
         unsigned reads = 0;
         int holes = 0, jumps = 0;        // ran dry; too much waiting, so jumped ahead
-        unsigned fade = 0;               // frames left of the fade-in after a start
+        float last[2] = {}, edge[2] = {};  // the last frame played; the one before the sound broke off
+        unsigned fade = 0;                 // frames left of the fade from `edge` to what comes after it
     };
 
     // A new source format. Readers start over.
@@ -63,10 +64,58 @@ public:
         written_ += frames;
     }
 
-    // `frames` frames of 48 kHz stereo, interleaved; silence while nothing waits.
+    // `frames` frames of 48 kHz stereo, interleaved; silence while nothing
+    // waits. Wherever the sound breaks off or starts, it fades over 2 ms from
+    // the last frame played, so that a hole or a jump doesn't click.
     void Read(Reader& r, float* out, size_t frames) {
-        std::fill(out, out + frames * 2, 0.0f);
-        if (!rate_ || !frames) return;
+        double step = 1;
+        const size_t ready = Prepare(r, frames, &step);
+        for (size_t i = 0; i < frames; ++i) {
+            float l = 0, rr = 0;
+            if (i < ready) {
+                const double base = std::floor(r.pos);
+                const double phase = (r.pos - base) * kPhases;
+                const unsigned p0 = unsigned(phase);
+                const float pf = float(phase - p0);
+                const float* c0 = &filter_[size_t(p0) * taps_];
+                const float* c1 = c0 + taps_;
+                const int64_t first = int64_t(base) - int64_t(half_) + 1;
+                for (unsigned k = 0; k < taps_; ++k) {
+                    const float c = c0[k] + pf * (c1[k] - c0[k]);
+                    const size_t at = size_t(first + int64_t(k)) & (kRing - 1);
+                    l += c * ring_[at * 2];
+                    rr += c * ring_[at * 2 + 1];
+                }
+                r.pos += step;
+            } else if (i == ready) {  // nothing more to play in this block
+                StartFade(r);
+            }
+            if (r.fade) {
+                const float g = float(r.fade--) / kFade;
+                l += (r.edge[0] - l) * g;
+                rr += (r.edge[1] - rr) * g;
+            }
+            out[i * 2] = r.last[0] = l;
+            out[i * 2 + 1] = r.last[1] = rr;
+        }
+    }
+
+private:
+    static constexpr size_t kRing = size_t(1) << 17;  // frames; power of two; 0.68 s at 192 kHz
+    static constexpr unsigned kPhases = 256, kFade = 96;  // 2 ms
+    static constexpr double kJumpMs = 80;
+    static constexpr double kKp = 0.1, kKi = 0.0025;  // per second, per second²
+
+    static void StartFade(Reader& r) {
+        r.edge[0] = r.last[0];
+        r.edge[1] = r.last[1];
+        r.fade = kFade;
+    }
+
+    // Decides where the next `frames` frames come from: how many of them there
+    // is sound for, and the input frames per output frame.
+    size_t Prepare(Reader& r, size_t frames, double* stepOut) {
+        if (!rate_ || !frames) return 0;
         const double perMs = rate_ / 1000.0, dt = double(frames) / kOutRate;
         if (r.pos > double(written_)) {  // the source started over (Reset)
             r.started = false;
@@ -74,25 +123,25 @@ public:
         }
         if (!r.started) {
             if (r.fresh) {  // begin with the newest sound
-                if (double(written_) < std::max(r.targetMs, kSettleMs) * perMs + half_) return;
+                if (double(written_) < std::max(r.targetMs, kSettleMs) * perMs + half_) return 0;
                 // Right after a write (10 ms at a time) the wait is at its
                 // longest, 5 ms over its average.
                 r.pos = double(written_) - (r.targetMs + 5) * perMs;
             } else if (double(written_) - r.pos < r.targetMs * perMs) {
-                return;  // after a hole: go on where it stopped, once enough waits again
+                return 0;  // after a hole: go on where it stopped, once enough waits again
             }
             r.started = true;
             r.fresh = false;
             r.waitMs = (double(written_) - r.pos) / perMs;
             r.reads = 0;
-            r.fade = kFade;
+            StartFade(r);
         }
         double wait = (double(written_) - r.pos) / perMs;
         if (wait > r.targetMs + kJumpMs) {  // far behind, after a stall: jump rather than race
             r.pos = double(written_) - r.targetMs * perMs;
             r.waitMs = wait = r.targetMs;
             r.reads = 0;
-            r.fade = kFade;
+            StartFade(r);
             ++r.jumps;
         }
         // Keep the average wait at the target: a proportional part, and an
@@ -108,46 +157,15 @@ public:
         const double err = (r.waitMs - r.targetMs) / 1000.0;  // seconds too much
         r.drift = std::clamp(r.drift + kKi * err * dt, -kMaxSpeed, kMaxSpeed);
         r.speed = std::clamp(kKp * err + r.drift, -kMaxSpeed, kMaxSpeed);
-        const double step = double(rate_) / kOutRate * (1.0 + r.speed);
-        size_t ready = frames;
-        if (r.pos + step * double(frames) + half_ > double(written_)) {  // a hole: play out what is there, then wait
-            const double left = (double(written_) - half_ - r.pos) / step;
-            ready = left > 0 ? std::min(frames, size_t(left)) : 0;
-            r.started = false;
-            r.targetMs = std::min(r.targetMs + kTargetStepMs, kMaxTargetMs);
-            ++r.holes;
-        }
-        for (size_t i = 0; i < ready; ++i) {
-            const double base = std::floor(r.pos);
-            const double phase = (r.pos - base) * kPhases;
-            const unsigned p0 = unsigned(phase);
-            const float pf = float(phase - p0);
-            const float* c0 = &filter_[size_t(p0) * taps_];
-            const float* c1 = c0 + taps_;
-            const int64_t first = int64_t(base) - int64_t(half_) + 1;
-            float l = 0, rr = 0;
-            for (unsigned k = 0; k < taps_; ++k) {
-                const float c = c0[k] + pf * (c1[k] - c0[k]);
-                const size_t at = size_t(first + int64_t(k)) & (kRing - 1);
-                l += c * ring_[at * 2];
-                rr += c * ring_[at * 2 + 1];
-            }
-            float g = r.started ? 1.0f : 1.0f - float(i + 1) / float(ready);  // fade out into a hole
-            if (r.fade) {
-                g *= 1.0f - float(r.fade) / kFade;
-                --r.fade;
-            }
-            out[i * 2] = l * g;
-            out[i * 2 + 1] = rr * g;
-            r.pos += step;
-        }
+        const double step = *stepOut = double(rate_) / kOutRate * (1.0 + r.speed);
+        if (r.pos + step * double(frames) + half_ <= double(written_)) return frames;
+        // A hole: play out what is there, then wait.
+        r.started = false;
+        r.targetMs = std::min(r.targetMs + kTargetStepMs, kMaxTargetMs);
+        ++r.holes;
+        const double left = (double(written_) - half_ - r.pos) / step;
+        return left > 0 ? std::min(frames, size_t(left)) : 0;
     }
-
-private:
-    static constexpr size_t kRing = size_t(1) << 17;  // frames; power of two; 0.68 s at 192 kHz
-    static constexpr unsigned kPhases = 256, kFade = 96;  // fade in over 2 ms
-    static constexpr double kJumpMs = 80;
-    static constexpr double kKp = 0.1, kKi = 0.0025;  // per second, per second²
 
     // kPhases + 1 rows of a Kaiser-windowed sinc, each summing to 1. For a
     // source faster than 48 kHz it cuts off at 48 kHz's range, with

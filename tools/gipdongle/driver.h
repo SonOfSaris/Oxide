@@ -2855,9 +2855,11 @@ private:
         ULONGLONG now = GetTickCount64();
         if (now >= audioReport_) {
             if (audioReport_)
-                printf("  %s HEADPHONES: %llu blocks sent (%.1f s), %llu skipped as late; volume %s\n", Now().c_str(),
+                printf("  %s HEADPHONES: %llu blocks sent (%.1f s), %llu skipped as late; %u gaps in the recording; volume %s\n",
+                       Now().c_str(),
                        static_cast<unsigned long long>(audioBlocks_), audioBlocks_ * 0.008,
-                       static_cast<unsigned long long>(audioSkips_), capture_ ? capture_->VolumeText().c_str() : "-");
+                       static_cast<unsigned long long>(audioSkips_), capture_ ? capture_->Gaps() : 0,
+                       capture_ ? capture_->VolumeText().c_str() : "-");
             for (auto& kv : clients_)
                 for (auto& sub : kv.second.subs) {
                     SubDevice& s = sub.second;

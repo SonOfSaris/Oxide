@@ -398,6 +398,9 @@ public:
         }
     }
 
+    // How often Windows said that sound was missing from the recording.
+    unsigned Gaps() const { return gaps_; }
+
     // What is being recorded, or why nothing is.
     std::string Describe() {
         std::lock_guard<std::mutex> lock(mu_);
@@ -657,11 +660,12 @@ private:
 
         std::vector<float> in;
         ULONGLONG nextCheck = GetTickCount64() + 1000;
-        bool recording = false;
+        bool recording = false, first = true;
         while (!stop_) {
             if (playing_ != recording) {
                 recording = !recording;
                 if (recording) {
+                    first = true;
                     {
                         std::lock_guard<std::mutex> lock(mu_);
                         buffer_.Reset(rate);  // nothing from last time
@@ -686,6 +690,8 @@ private:
                 UINT32 frames = 0;
                 DWORD flags = 0;
                 if (FAILED(hr = cap->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
+                if ((flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) && !first) ++gaps_;  // undefined on the first
+                first = false;
                 in.resize(size_t(frames) * 2);
                 for (UINT32 f = 0; f < frames; ++f) {
                     gain += (target - gain) * ease;
@@ -729,6 +735,7 @@ private:
     SoundBuffer buffer_;  // under mu_
     std::string describe_ = "not started";
     std::atomic<float> volumeDb_{std::nanf("")};
+    std::atomic<unsigned> gaps_{0};
     std::atomic<bool> wantOutput_{false}, tookOutput_{false}, playing_{false};
     bool appliedOutput_ = false;
     std::wstring prevConsole_, prevMedia_;  // the defaults the switch replaced
