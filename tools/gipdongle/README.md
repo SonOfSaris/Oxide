@@ -237,7 +237,9 @@ The sound used to reach the headset 0.25 to 0.4 s after the speakers would have 
 
 **Checked so far:** the PC side by the measurements above, and an hour of play by simulation, with both clocks up to 200 ppm off. The wait stayed at 20 ms with no holes, and the resampler's distortion was 82 to 101 dB below the tone.
 
-**Not checked yet:** any of it through a headset, and how much the controller itself buffers.
+**Heard through a headset** on 2026-12-12, with Copy on, so that the speakers and the headset played the same sound at once. With one ear in the headset, the user could not tell that there were two sources.
+
+**Not checked yet:** the headset-only mode through a headset (it records Steam's device, Copy records the speakers' own), and how much the controller itself buffers.
 
 While a headset plays, the log has a report every 10 s:
 - `HEADPHONES`: packets sent, packets skipped as late, and the volume.
