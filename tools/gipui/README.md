@@ -35,6 +35,13 @@ Settings are kept in `%ProgramData%\XboxControllerCustom\gipui.ini`.
 
 The title keeps up while the window is minimized, so the taskbar shows it. The log window is titled `Log - Oxide`.
 
+**Close to tray** (off unless you tick it) puts an icon beside the clock. Windows may keep it behind the arrow there until you drag it out.
+- **Closing the window** then only hides it, and the log window with it. The driver runs on, and the controllers keep working.
+- **The icon** says how many controllers are connected. A click opens the window again; a right click has **Open Oxide** and **Quit**.
+- **If Windows can't show the icon,** closing only minimizes the window, so there is always a way back.
+
+**Only one Oxide runs at a time,** since only one can use the adapter. Starting it again opens the one already running, from the tray too.
+
 **Top right corner:** the logo with the name under it, together as tall as the top bar's first three rows. The logo is the icon's largest picture, scaled down by gipui itself so that it stays sharp; the name is in Segoe UI Semibold.
 
 **Top bar:**
@@ -44,6 +51,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   - **Pair (60 s)**: lets a new controller pair, as the adapter's own button does. Starting the driver does not pair: the radio starts on the channel where a controller last connected, so controllers paired before come straight back ([Channels](../gipdongle/README.md#channels)).
   - **Virtual pads:** turn the bridge on or off.
   - **Auto-assign:** give each new controller the first free slot.
+  - **Close to tray:** closing the window keeps Oxide running (see above).
   - **Radio statistics.**
 - **Headphones:** sends what Windows plays to every controller's headset jack ([gipdongle's headphones](../gipdongle/README.md#headphones---headphones)).
   - **through:** the controllers' own output device, one that plays nowhere. While a headset plays, Windows' output switches to it, so only the headsets have the sound. Windows' volume keys then set the headsets' volume. When the last headset stops, the output goes back.

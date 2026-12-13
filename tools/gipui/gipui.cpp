@@ -17,7 +17,9 @@
 //     its details, tests, power off and settings;
 //   - the log, in a window of its own (Show log), with its newest line along
 //     the bottom of the main window;
-//   - themes after the major consoles (Theme), for both windows.
+//   - themes after the major consoles (Theme), for both windows;
+//   - with Close to tray on, an icon beside the clock. Closing the window then
+//     only hides it, and the driver runs on.
 // It needs admin rights (virtual pads, driver switching), so it asks for them.
 // Settings live in %ProgramData%\XboxControllerCustom\gipui.ini.
 // Its icon is gipui.ico, linked in through gipui.rc and made from logo.svg.
@@ -30,6 +32,7 @@
 #include <dxgi.h>
 #include <fcntl.h>
 #include <io.h>
+#include <shellapi.h>
 #include <xinput.h>
 
 #include <cmath>
@@ -45,6 +48,7 @@
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "xinput.lib")
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -689,6 +693,7 @@ struct Config {
     bool headphones = false;            // sound to the controllers' headset jacks
     std::wstring headphonesDevice;      // the controllers' own output, Windows' while they play; empty: automatic
     bool headphonesCopy = false;        // copy Windows' default output instead; it keeps playing
+    bool closeToTray = false;           // closing the window only hides it; the tray icon brings it back
 };
 
 Config g_config;
@@ -740,6 +745,8 @@ void LoadConfig() {
             g_config.bridge = val == "1";
         } else if (key == "autoassign") {
             g_config.autoAssign = val == "1";
+        } else if (key == "closetotray") {
+            g_config.closeToTray = val == "1";
         } else if (key == "headphones") {
             g_config.headphones = val == "1";
         } else if (key == "headphones.copy") {
@@ -794,8 +801,8 @@ void LoadConfig() {
 void SaveConfig() {
     FILE* f = nullptr;
     if (_wfopen_s(&f, ConfigPath().c_str(), L"w") != 0 || !f) return;
-    fprintf(f, "bridge=%d\nautoassign=%d\ntheme=%s\n", g_config.bridge ? 1 : 0, g_config.autoAssign ? 1 : 0,
-            kThemes[g_theme].id);
+    fprintf(f, "bridge=%d\nautoassign=%d\ntheme=%s\nclosetotray=%d\n", g_config.bridge ? 1 : 0,
+            g_config.autoAssign ? 1 : 0, kThemes[g_theme].id, g_config.closeToTray ? 1 : 0);
     fprintf(f, "headphones=%d\nheadphones.copy=%d\nheadphones.device=%s\n", g_config.headphones ? 1 : 0,
             g_config.headphonesCopy ? 1 : 0, loopback::Utf8(g_config.headphonesDevice.c_str()).c_str());
     for (int i = 0; i < kSlots; ++i) {
@@ -2601,8 +2608,8 @@ void DrawTopBar(const RadioView& rv, bool running) {
         else
             ImGui::TextColored(warn, "driver busy for %llu s (see the log)", g_driver.BusyMs() / 1000);
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("The window keeps working meanwhile. If it never recovers, close gipui and start it "
-                              "again; closing won't wait for the stuck call.");
+            ImGui::SetTooltip("The window keeps working meanwhile. If it never recovers, quit Oxide and start it "
+                              "again; quitting won't wait for the stuck call.");
     }
 
     if (ImGui::Checkbox("Virtual pads (games see the controllers)", &g_config.bridge)) {
@@ -2616,6 +2623,12 @@ void DrawTopBar(const RadioView& rv, bool running) {
         bool on = g_config.autoAssign;
         g_driver.Post([on](Radio& r) { r.SetAutoAssign(on); });
     }
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Close to tray", &g_config.closeToTray)) SaveConfig();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("On: closing this window only hides it, and the controllers keep working. Oxide's icon beside\n"
+                          "the clock opens it again; right-click the icon to quit.\n"
+                          "Off: closing this window stops the driver and quits.");
     if (running) {
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();
@@ -2625,12 +2638,34 @@ void DrawTopBar(const RadioView& rv, bool running) {
     DrawHeadphonesBar(rv, running);
 }
 
-// The main window's title: the app's name, a controller symbol, then how many
-// controllers are connected. With none connected, whether our driver is running.
+// How many controllers are connected. With none, whether our driver is running.
+std::wstring StatusText(DriverHost::State st, size_t connected) {
+    if (connected) return std::to_wstring(connected) + L" Connected";
+    return st == DriverHost::State::kRunning ? L"Ready" : L"Stopped";
+}
+
+// The main window's title: the app's name, a controller symbol, then the status.
 std::wstring MainTitle(DriverHost::State st, size_t connected) {
-    const std::wstring name = L"Oxide \U0001F3AE ";
-    if (connected) return name + std::to_wstring(connected) + L" Connected";
-    return name + (st == DriverHost::State::kRunning ? L"Ready" : L"Stopped");
+    return L"Oxide \U0001F3AE " + StatusText(st, connected);
+}
+
+// Keeps the models seen and the slots auto-assign filled in, for the next start.
+void RememberControllers(const std::vector<ControllerView>& cs, const std::array<SlotView, kSlots>& sv) {
+    bool changed = false;
+    for (const auto& c : cs)
+        if (c.pid && g_config.models[c.addr] != ModelName(c.vid, c.pid)) {
+            g_config.models[c.addr] = ModelName(c.vid, c.pid);
+            changed = true;
+        }
+    for (int i = 0; i < kSlots; ++i) {
+        Slot& cfg = g_config.slots[size_t(i)];
+        if (cfg.assigned != sv[size_t(i)].assigned || (cfg.assigned && cfg.addr != sv[size_t(i)].addr)) {
+            cfg.assigned = sv[size_t(i)].assigned;
+            cfg.addr = sv[size_t(i)].addr;
+            changed = true;
+        }
+    }
+    if (changed) SaveConfig();
 }
 
 void DrawUi() {
@@ -2639,24 +2674,7 @@ void DrawUi() {
     std::array<SlotView, kSlots> sv = {};
     bool running = g_driver.Snapshot(&rv, &cs, &sv);
     g_ui.connected = cs.size();
-    if (running) {
-        // Remember models and the slots auto-assign filled in.
-        bool changed = false;
-        for (const auto& c : cs)
-            if (c.pid && g_config.models[c.addr] != ModelName(c.vid, c.pid)) {
-                g_config.models[c.addr] = ModelName(c.vid, c.pid);
-                changed = true;
-            }
-        for (int i = 0; i < kSlots; ++i) {
-            Slot& cfg = g_config.slots[size_t(i)];
-            if (cfg.assigned != sv[size_t(i)].assigned || (cfg.assigned && cfg.addr != sv[size_t(i)].addr)) {
-                cfg.assigned = sv[size_t(i)].assigned;
-                cfg.addr = sv[size_t(i)].addr;
-                changed = true;
-            }
-        }
-        if (changed) SaveConfig();
-    }
+    if (running) RememberControllers(cs, sv);
     PollXInput();
     MatchPlayers(sv, running);
 
@@ -3000,8 +3018,118 @@ bool UiHandles(Surface& s, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     return r != 0;
 }
 
+// The app's icon, from the exe's own resources (gipui.rc), at the size Windows
+// uses for big icons (taskbar, Alt+Tab) or for small ones (title bar).
+HICON AppIcon(HINSTANCE inst, bool titleBar) {
+    return static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                         GetSystemMetrics(titleBar ? SM_CXSMICON : SM_CXICON),
+                                         GetSystemMetrics(titleBar ? SM_CYSMICON : SM_CYICON), LR_SHARED));
+}
+
+// The icon in the tray, beside the clock: there while "Close to tray" is on.
+constexpr UINT kTrayMessage = WM_APP + 1;  // what the icon sends the main window
+constexpr UINT kTrayOpen = 1, kTrayQuit = 2;  // its menu
+struct Tray {
+    bool shown = false;
+    std::wstring tip;
+    ULONGLONG nextTry = 0;
+} g_tray;
+
+NOTIFYICONDATAW TrayData() {
+    NOTIFYICONDATAW d = {sizeof d};
+    d.hWnd = g_main.hwnd;
+    d.uID = 1;
+    return d;
+}
+
+void RemoveTrayIcon() {
+    if (!g_tray.shown) return;
+    NOTIFYICONDATAW d = TrayData();
+    Shell_NotifyIconW(NIM_DELETE, &d);
+    g_tray.shown = false;
+}
+
+// Shows, updates or removes the icon, as the setting and the status say.
+void UpdateTrayIcon() {
+    if (!g_config.closeToTray) {
+        g_tray.nextTry = 0;
+        return RemoveTrayIcon();
+    }
+    const std::wstring tip = L"Oxide: " + StatusText(g_driver.state(), g_ui.connected);
+    if (g_tray.shown && tip == g_tray.tip) return;
+    // Without a taskbar it fails, and may take seconds to: not on every frame.
+    if (!g_tray.shown && GetTickCount64() < g_tray.nextTry) return;
+    NOTIFYICONDATAW d = TrayData();
+    d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    d.uCallbackMessage = kTrayMessage;
+    d.hIcon = AppIcon(GetModuleHandleW(nullptr), true);
+    wcsncpy_s(d.szTip, tip.c_str(), _TRUNCATE);
+    g_tray.tip = tip;
+    if (g_tray.shown) {
+        Shell_NotifyIconW(NIM_MODIFY, &d);
+        return;
+    }
+    g_tray.shown = Shell_NotifyIconW(NIM_ADD, &d);
+    g_tray.nextTry = GetTickCount64() + 5000;
+    d.uVersion = NOTIFYICON_VERSION_4;
+    if (g_tray.shown) Shell_NotifyIconW(NIM_SETVERSION, &d);
+}
+
+void OpenFromTray(HWND hwnd) {
+    ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(hwnd);
+}
+
+void ShowTrayMenu(HWND hwnd, int x, int y) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, kTrayOpen, L"Open Oxide");
+    AppendMenuW(menu, MF_STRING, kTrayQuit, L"Quit");
+    SetMenuDefaultItem(menu, kTrayOpen, FALSE);
+    SetForegroundWindow(hwnd);  // or a click elsewhere would not close the menu
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, x, y, 0, hwnd, nullptr);  // its choice comes as WM_COMMAND
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+}
+
+// What Explorer sends every window when it has made a new taskbar, with no
+// icons in it yet.
+UINT TaskbarCreatedMessage() {
+    static const UINT msg = RegisterWindowMessageW(L"TaskbarCreated");
+    return msg;
+}
+
+// What a second Oxide sends the one already running. The answer, kOpened, is
+// how it knows that an older build isn't what it found.
+constexpr LRESULT kOpened = 0xC1DE;
+UINT OpenMessage() {
+    static const UINT msg = RegisterWindowMessageW(L"gipui-open");
+    return msg;
+}
+
+// Brings up the Oxide that is already running, perhaps in the tray. A second
+// one could not use the adapter.
+bool OpenRunningOne() {
+    HWND other = FindWindowW(L"gipui", nullptr);
+    if (!other) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(other, &pid);
+    AllowSetForegroundWindow(pid);
+    DWORD_PTR answer = 0;  // none from one that is shutting down or stuck
+    return SendMessageTimeoutW(other, OpenMessage(), 0, 0, SMTO_ABORTIFHUNG, 2000, &answer) && LRESULT(answer) == kOpened;
+}
+
 LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (UiHandles(g_main, hwnd, msg, wParam, lParam)) return true;
+    if (msg == TaskbarCreatedMessage()) {
+        g_tray.shown = false;
+        g_tray.nextTry = 0;
+        return 0;
+    }
+    if (msg == OpenMessage()) {
+        OpenFromTray(hwnd);
+        return kOpened;
+    }
     switch (msg) {
     case WM_SIZE:
         if (wParam != SIZE_MINIMIZED) {
@@ -3012,7 +3140,21 @@ LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_SYSCOMMAND:
         if ((wParam & 0xfff0) == SC_KEYMENU) return 0;  // no ALT menu
         break;
+    case WM_CLOSE:
+        if (!g_config.closeToTray) break;
+        // Without the icon there would be no way back, so it only minimizes.
+        ShowWindow(hwnd, g_tray.shown ? SW_HIDE : SW_MINIMIZE);
+        return 0;
+    case kTrayMessage:  // notify icon version 4: the event, and where
+        if (LOWORD(lParam) == NIN_SELECT || LOWORD(lParam) == NIN_KEYSELECT) OpenFromTray(hwnd);
+        if (LOWORD(lParam) == WM_CONTEXTMENU) ShowTrayMenu(hwnd, short(LOWORD(wParam)), short(HIWORD(wParam)));
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(wParam) == kTrayOpen) OpenFromTray(hwnd);
+        if (LOWORD(wParam) == kTrayQuit) DestroyWindow(hwnd);
+        return 0;
     case WM_DESTROY:
+        RemoveTrayIcon();
         PostQuitMessage(0);
         return 0;
     }
@@ -3097,14 +3239,14 @@ void RenderSurface(Surface& s, void (*draw)(), UINT syncInterval) {
 
 // Puts the current title on the main window, when it has changed. `drawn` says
 // DrawUi ran this frame and counted the controllers. It does not run while the
-// window is minimized, which is when the taskbar shows the title, so they are
-// counted here then.
+// window is minimized or in the tray, which is when the taskbar or the tray
+// icon shows the status, so they are counted and remembered here then.
 void ShowMainTitle(bool drawn) {
     if (!drawn) {
         RadioView rv;
         std::vector<ControllerView> cs;
         std::array<SlotView, kSlots> sv = {};
-        g_driver.Snapshot(&rv, &cs, &sv);
+        if (g_driver.Snapshot(&rv, &cs, &sv)) RememberControllers(cs, sv);
         g_ui.connected = cs.size();
     }
     static std::wstring shown;
@@ -3114,17 +3256,10 @@ void ShowMainTitle(bool drawn) {
     SetWindowTextW(g_main.hwnd, title.c_str());
 }
 
-// The app's icon, from the exe's own resources (gipui.rc), at the size Windows
-// uses for big icons (taskbar, Alt+Tab) or for small ones (title bar).
-HICON AppIcon(HINSTANCE inst, bool titleBar) {
-    return static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
-                                         GetSystemMetrics(titleBar ? SM_CXSMICON : SM_CXICON),
-                                         GetSystemMetrics(titleBar ? SM_CYSMICON : SM_CYICON), LR_SHARED));
-}
-
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
+    if (OpenRunningOne()) return 0;
     g_log.Start();
     printf("gipui: elevated=%s\n", gip::IsElevated() ? "yes" : "no");
     KeepProcessResponsive();  // it drives the controllers even when minimized
@@ -3141,6 +3276,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     HWND hwnd = CreateWindowW(L"gipui", MainTitle(DriverHost::State::kStopped, 0).c_str(), WS_OVERLAPPEDWINDOW, 80, 60,
                               1600, 1000, nullptr, nullptr, inst, nullptr);
     g_main.hwnd = hwnd;
+    // Oxide runs as administrator and Explorer doesn't, so Windows would hold
+    // back what Explorer sends.
+    ChangeWindowMessageFilterEx(hwnd, TaskbarCreatedMessage(), MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(hwnd, kTrayMessage, MSGFLT_ALLOW, nullptr);
     if (!CreateDevice(hwnd)) {
         MessageBoxW(nullptr, L"Direct3D 11 could not start.", L"Oxide", MB_ICONERROR);
         return 1;
@@ -3176,23 +3315,27 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         g_log.Take(&g_ui.log, &g_ui.logSeen);
         if (g_ui.log.size() > 5000) g_ui.log.erase(g_ui.log.begin(), g_ui.log.begin() + long(g_ui.log.size() - 5000));
 
-        // Show or hide the log window as asked, between frames.
+        // Show or hide the log window as asked, between frames. It goes to the
+        // tray and comes back with the main window.
+        const bool inTray = !IsWindowVisible(hwnd);
+        const bool logWanted = g_ui.logOpen && !inTray;
         const bool logShown = g_logWin.hwnd && IsWindowVisible(g_logWin.hwnd);
-        if (g_ui.logOpen && !logShown) {
+        if (logWanted && !logShown) {
             if (!ShowLogWindow(inst)) {
                 g_ui.logOpen = false;
                 printf("gipui: the log window could not open\n");
             }
-        } else if (!g_ui.logOpen && logShown) {
+        } else if (!logWanted && logShown) {
             ShowWindow(g_logWin.hwnd, SW_HIDE);
         }
 
-        const bool drawMain = !IsIconic(hwnd);
-        const bool drawLog = g_ui.logOpen && g_logWin.ctx && !IsIconic(g_logWin.hwnd);
+        const bool drawMain = !inTray && !IsIconic(hwnd);
+        const bool drawLog = logWanted && g_logWin.ctx && !IsIconic(g_logWin.hwnd);
         if (drawMain) RenderSurface(g_main, DrawUi, 1);  // vsync paces the loop
         if (drawLog) RenderSurface(g_logWin, DrawLogWindow, drawMain ? 0 : 1);
-        if (!drawMain && !drawLog) Sleep(50);  // both minimized: nothing to draw
+        if (!drawMain && !drawLog) Sleep(50);  // both minimized or in the tray: nothing to draw
         ShowMainTitle(drawMain);
+        UpdateTrayIcon();
     }
 
     g_driver.RequestStop(false);
