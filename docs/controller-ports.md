@@ -2,7 +2,7 @@
 
 Researched 2026-12-12. The question: Oxide drew an empty slot as the dashed outline of a GameCube controller socket, whatever the theme. What would the matching outline be for each of the 16 themes: which port the console uses for controllers, its shape as you face it, and the details around it?
 
-**Built the same day.** Oxide now draws each theme's own outline (`PortOutlines` in `tools/gipui/gipui.cpp`). See [What was chosen](#what-was-chosen) and [The drafts](#the-drafts).
+**Built the same day.** Oxide now draws each theme's own outline (`PortOutline` in `tools/gipui/gipui.cpp`). See [What was chosen](#what-was-chosen) and [The drafts](#the-drafts).
 
 Every shape here is described **looking straight into the socket on the console, as mounted**. A plug's face is the mirror image of its socket and many pinout pages draw the plug, so each outline was taken from a photo or drawing of the console side, not from a pinout diagram alone.
 
@@ -168,11 +168,11 @@ The slot's drawing area is 300 : 212, and the GameCube socket fills about 41% of
 
 - **How much detail:** the outline alone. The drafts also drew the pins, blocks, tongues and bezels; the owner liked those but chose the plain outlines for the app, and asked for the detailed drafts to be kept.
 - **Wii:** the Remote's extension connector, notch up (the button side). The GameCube sockets are literally on the console, but would repeat the GameCube theme.
-- **Switch:** the Joy-Con rail edge, lying across the slot. USB-C is simpler, but generic.
+- **Switch:** the GameCube socket, because many people play the Switch with GameCube controllers through its adapter. The Joy-Con rail edge was drafted and built first, then replaced at the owner's request.
 - **Game Boy:** the link port. The cartridge is more recognisable, but it says "game".
 - **Super Nintendo:** every slot is drawn as port 1, round end on the left. Mirroring alternate slots, as the console does, was not done.
-- **Shared connectors:** with the outline alone, PlayStation and PlayStation 2 are the same shape. Genesis and Atari 2600 differ only in corner rounding. Xbox 360 shows two ports, Xbox Series X|S a port and the Pair button, Xbox One a single port.
-- **Xbox 360:** its two ports are drawn a little larger than in the drafts, where the door's outline took up room.
+- **Xbox:** all three Xbox themes show a single USB-A port. The 360's pair of ports and the Series' Pair button were drafted and built first, then dropped at the owner's request.
+- **Shared connectors:** with the outline alone, PlayStation and PlayStation 2 are the same shape, as are the three Xbox themes, and GameCube and Switch. Genesis and Atari 2600 differ only in corner rounding.
 
 ## The drafts
 
@@ -186,7 +186,7 @@ The slot's drawing area is 300 : 212, and the GameCube socket fills about 41% of
 
 **How the shapes were checked.** Eight were measured on a straight-on photo and then laid over that photo: NES, Super Nintendo, Nintendo 64, PlayStation, Dreamcast, the Wii Remote's connector, the Joy-Con rail and the Game Boy's link port. All eight lined up; `drafts.py ov` prints the overlay used. The USB and D shapes come from the connector drawings above and were not overlaid. The GameCube socket is Oxide's earlier drawing.
 
-**Checked in the app.** A scratch program that includes `gipui.cpp` rendered `DrawPort` for all 16 themes, and the main window in three of them. The outlines match the sheet's outline-only column, except the larger Xbox 360 ports.
+**Checked in the app.** A scratch program that includes `gipui.cpp` rendered `DrawPort` for all 16 themes, and the main window in three of them. The outlines match the sheet's outline-only column, except for the three themes changed afterwards: Xbox 360, Xbox Series X|S and Switch.
 
 ## What was not established
 

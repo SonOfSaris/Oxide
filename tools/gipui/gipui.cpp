@@ -435,17 +435,14 @@ enum class Glyphs { kLetters, kShapes };
 // port, or of what stands in for one where the console has none.
 // docs/controller-ports.md has where each shape comes from.
 enum class Port {
-    kUsbA,         // Xbox One
-    kUsbAPair,     // Xbox Series X|S: the port and the round Pair button beside it
-    kUsbATwo,      // Xbox 360: the two ports behind the door on its front
+    kUsbA,         // Xbox One, Xbox Series X|S and Xbox 360
     kUsbC,         // PlayStation 5
     kPlayStation,  // PlayStation and PlayStation 2
     kNes,
     kSnes,
     kN64,
-    kGameCube,
+    kGameCube,     // GameCube, and the Switch, where many play with GameCube controllers through its adapter
     kWiiRemote,    // Wii: the Remote's extension connector, where the Nunchuk plugs in
-    kJoyConRail,   // Switch: the rail edge of a Joy-Con
     kGameBoyLink,  // Game Boy: the link port
     kDSubRounded,  // Genesis: a 9-pin D moulded with round corners
     kDSubSquare,   // Atari 2600: the same D with sharper corners
@@ -486,12 +483,12 @@ const Theme kThemes[] = {
      0x0C0C0D, 0x151617, 0x1A1B1D, 0x2E3033, 0xF0F0F0, 0x8E9196,
      0x107C10, 0x5BC236, 0x5BC236, 0xFF8A65, 0x7FD3FF,
      0x222326, 0x3E4044, 0x3A3C41, 0x9BF00B, 0x0E0E0F, 0xE8E8E8,
-     {0x5DBB3F, 0xE0443A, 0x3B8EDB, 0xEFC23A}, Glyphs::kLetters, Port::kUsbAPair},
+     {0x5DBB3F, 0xE0443A, 0x3B8EDB, 0xEFC23A}, Glyphs::kLetters, Port::kUsbA},
     {"xbox360",     "Xbox 360",        "Microsoft", true,  false, 6,
      0xE4E7EA, 0xF2F3F5, 0xFFFFFF, 0xC3C8CE, 0x22262A, 0x646C76,
      0xB4DB82, 0x3F9418, 0x2B7F17, 0xC2410C, 0x1E6FB5,
      0xF4F5F6, 0xA9AFB6, 0xC9CED4, 0x6CC417, 0x8E959D, 0x2B2F33,
-     {0x5DAE2F, 0xD93A2E, 0x2F7BD0, 0xE8B91E}, Glyphs::kLetters, Port::kUsbATwo},
+     {0x5DAE2F, 0xD93A2E, 0x2F7BD0, 0xE8B91E}, Glyphs::kLetters, Port::kUsbA},
 
     {"ps1",         "PlayStation",     "Sony",      true,  false, 3,
      0xCDCED1, 0xDCDDDF, 0xE9EAEB, 0xA2A4A9, 0x1E1F22, 0x52555B,
@@ -538,7 +535,7 @@ const Theme kThemes[] = {
      0x1B1B1D, 0x232325, 0x2A2A2D, 0x3D3D41, 0xF1F1F1, 0x9C9CA1,
      0xC8101E, 0x00C3E3, 0x00C3E3, 0xFF4554, 0x00C3E3,
      0x323236, 0x505056, 0x4A4A50, 0xFF4554, 0x161618, 0xF1F1F1,
-     {0xFF4554, 0xFF4554, 0x00C3E3, 0x00C3E3}, Glyphs::kLetters, Port::kJoyConRail},
+     {0xFF4554, 0xFF4554, 0x00C3E3, 0x00C3E3}, Glyphs::kLetters, Port::kGameCube},
     {"gameboy",     "Game Boy",        "Nintendo",  true,  true,  0,
      0x9BBC0F, 0x8BAC0F, 0x9BBC0F, 0x306230, 0x0F380F, 0x306230,
      0x9BBC0F, 0x0F380F, 0x0F380F, 0x7A2E0E, 0x0F380F,
@@ -1702,14 +1699,13 @@ Outline EasedPolygon(const std::vector<ImVec2>& corners, const std::vector<float
     return o;
 }
 
-// The outlines of port `p`, and in `width` how wide they are drawn together in
-// a full-size slot (pixels at 100%). Each port is in the units it was measured
-// in: millimetres where a connector drawing gave them, otherwise pixels of a
+// The outline of port `p`, and in `width` how wide it is drawn in a full-size
+// slot (pixels at 100%). Each port is in the units it was measured in:
+// millimetres where a connector drawing gave them, otherwise pixels of a
 // straight-on photo. As you face the console, y down.
 // docs/controller-ports/drafts.py has the same numbers, with the pins, tongues
 // and bezels that the app leaves out.
-std::vector<Outline> PortOutlines(Port p, float* width) {
-    const auto usbA = [](float x) { return RoundRect(x, 0, 12.5f, 5.12f, 0.4f); };
+Outline PortOutline(Port p, float* width) {
     const auto dsub = [](float r) {  // wide side up, its ends slanted 10 degrees
         return EasedPolygon({{0, 0}, {16.92f, 0}, {15.445f, 8.36f}, {1.475f, 8.36f}}, {r, r, r, r});
     };
@@ -1717,39 +1713,32 @@ std::vector<Outline> PortOutlines(Port p, float* width) {
     switch (p) {
     case Port::kUsbA:
         *width = 96;
-        return {usbA(0)};
-    case Port::kUsbAPair:
-        *width = 140;
-        o.Arc(18.75f, 2.56f, 3.1f, 3.1f, 0, 352.5f);  // the Pair button, a port's length along
-        return {usbA(0), o};
-    case Port::kUsbATwo:
-        *width = 140;
-        return {usbA(0), usbA(18.75f)};
+        return RoundRect(0, 0, 12.5f, 5.12f, 0.4f);
     case Port::kUsbC:
         *width = 104;
-        return {RoundRect(0, 0, 8.34f, 2.56f, 1.28f)};
+        return RoundRect(0, 0, 8.34f, 2.56f, 1.28f);
     case Port::kPlayStation:  // flat top, and both lower corners cut away in a wide curve
         *width = 140;
         o.Arc(437, 8, 8, 8, -90, 0);
         o.Arc(403, 43, 42, 48, 0, 90);
         o.Arc(42, 43, 42, 48, 90, 180);
         o.Arc(8, 8, 8, 8, 180, 270);
-        return {o};
+        return o;
     case Port::kNes:  // upright, its top right corner cut off
         *width = 53.7f;
-        return {EasedPolygon({{0, 0}, {33, 0}, {63, 35.8f}, {63, 101.7f}, {0, 101.7f}}, {9, 5.4f, 5.4f, 9, 9})};
+        return EasedPolygon({{0, 0}, {33, 0}, {63, 35.8f}, {63, 101.7f}, {0, 101.7f}}, {9, 5.4f, 5.4f, 9, 9});
     case Port::kSnes:  // port 1: round end on the left, square end on the right
         *width = 136;
         o.Arc(34.8f, 1, 1, 1, -90, 0);
         o.Arc(34.8f, 8.9f, 1, 1, 0, 90);
         o.Arc(4.95f, 4.95f, 4.95f, 4.95f, 90, 270);
-        return {o};
+        return o;
     case Port::kN64:  // arched top, flat bottom
         *width = 71;
         o.Arc(37, 37, 37, 37, 180, 360);
         o.Arc(66, 48, 8, 8, 0, 90);
         o.Arc(8, 48, 8, 8, 90, 180);
-        return {o};
+        return o;
     case Port::kGameCube: {  // a circle of radius 1 about (0, 0), its top cut flat 0.7 above the centre
         const float pi = 3.14159265f, cut = 0.7f, side = asinf(cut);
         const float fillet = 0.154f, bend = 0.16f;  // the corner: along the top, and round the circle
@@ -1759,30 +1748,27 @@ std::vector<Outline> PortOutlines(Port p, float* width) {
         o.Curve(ex, -cut, bx, by);
         o.Arc(0, 0, 1, 1, (-side + bend) * deg, (pi + side - bend) * deg);
         o.Curve(-ex, -cut, -ex + fillet, -cut);
-        return {o};
+        return o;
     }
     case Port::kWiiRemote:  // the notch is on the Remote's button side
         *width = 95.3f;
-        return {EasedPolygon({{0, 0}, {95, 0}, {105, 25}, {165, 25}, {175, 0}, {270, 0}, {270, 155}, {0, 155}},
-                             {22, 6, 6, 6, 6, 22, 22, 22})};
-    case Port::kJoyConRail:
-        *width = 172;
-        return {RoundRect(0, 0, 573, 60, 9)};
+        return EasedPolygon({{0, 0}, {95, 0}, {105, 25}, {165, 25}, {175, 0}, {270, 0}, {270, 155}, {0, 155}},
+                            {22, 6, 6, 6, 6, 22, 22, 22});
     case Port::kGameBoyLink:  // both lower corners cut off
         *width = 90;
-        return {EasedPolygon({{0, 0}, {100, 0}, {100, 36.5f}, {86, 50}, {14, 50}, {0, 36.5f}}, {3, 3, 2, 2, 2, 2})};
+        return EasedPolygon({{0, 0}, {100, 0}, {100, 36.5f}, {86, 50}, {14, 50}, {0, 36.5f}}, {3, 3, 2, 2, 2, 2});
     case Port::kDSubRounded:
         *width = 96;
-        return {dsub(2.0f)};
+        return dsub(2.0f);
     case Port::kDSubSquare:
         *width = 96;
-        return {dsub(0.9f)};
+        return dsub(0.9f);
     case Port::kDreamcast:  // flat top, straight sides, round bottom
         *width = 70.4f;
         o.Arc(162, 18, 18, 18, -90, 0);
         o.Arc(90, 87, 90, 65, 0, 180);
         o.Arc(18, 18, 18, 18, 180, 270);
-        return {o};
+        return o;
     }
     return {};
 }
@@ -1791,26 +1777,19 @@ std::vector<Outline> PortOutlines(Port p, float* width) {
 // console, centred in the w x h box at `o`.
 void DrawPort(ImDrawList* dl, ImVec2 o, float w, float h, float u) {
     float width = 0;
-    const std::vector<Outline> outlines = PortOutlines(T().port, &width);
-    ImVec2 lo, hi;
-    bool any = false;
-    for (const Outline& outline : outlines)
-        for (const ImVec2& p : outline.pts) {
-            if (!any) lo = hi = p;
-            any = true;
-            lo = ImVec2(std::min(lo.x, p.x), std::min(lo.y, p.y));
-            hi = ImVec2(std::max(hi.x, p.x), std::max(hi.y, p.y));
-        }
-    if (!any || hi.x <= lo.x) return;
+    const Outline outline = PortOutline(T().port, &width);
+    if (outline.pts.empty()) return;
+    ImVec2 lo = outline.pts[0], hi = lo;
+    for (const ImVec2& p : outline.pts) {
+        lo = ImVec2(std::min(lo.x, p.x), std::min(lo.y, p.y));
+        hi = ImVec2(std::max(hi.x, p.x), std::max(hi.y, p.y));
+    }
     const float k = width * (w / 190) / (hi.x - lo.x);  // a full-size slot's drawing is 190 wide at 100%
     const ImVec2 origin(o.x + w / 2 - (lo.x + hi.x) / 2 * k, o.y + h / 2 - (lo.y + hi.y) / 2 * k);
-    const ImU32 col = Col(Mix(T().card, T().muted, 0.5f));
-    for (const Outline& outline : outlines) {
-        std::vector<ImVec2> pts;
-        pts.reserve(outline.pts.size());
-        for (const ImVec2& p : outline.pts) pts.push_back(ImVec2(origin.x + p.x * k, origin.y + p.y * k));
-        DashedPolyline(dl, pts, col, 4.8f * u, 9 * u, 6 * u);  // closing each one draws its last side
-    }
+    std::vector<ImVec2> pts;
+    pts.reserve(outline.pts.size());
+    for (const ImVec2& p : outline.pts) pts.push_back(ImVec2(origin.x + p.x * k, origin.y + p.y * k));
+    DashedPolyline(dl, pts, Col(Mix(T().card, T().muted, 0.5f)), 4.8f * u, 9 * u, 6 * u);  // closing it draws the last side
 }
 
 // The body colour chosen for a controller in Customize, or 0 for none.
