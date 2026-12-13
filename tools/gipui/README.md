@@ -42,23 +42,21 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 
 **Only one Oxide runs at a time,** since only one can use the adapter. Starting it again opens the one already running, from the tray too.
 
-**Top right corner:** the logo with the name under it, together as tall as the top bar's first three rows. The logo is the icon's largest picture, scaled down by gipui itself so that it stays sharp; the name is in Segoe UI Semibold.
+**Top right corner:** the logo with the name under it, together as tall as the top bar's three rows. The logo is the icon's largest picture, scaled down by gipui itself so that it stays sharp; the name is in Segoe UI Semibold.
 
-**Top bar:**
+**Top bar:** three rows on the left, then the headphones' block, then the logo.
 - **Adapter:** which driver the adapter is on, with buttons to switch between WinUSB and Microsoft's driver.
   Oxide looks once a second while its window is open, so plugging the adapter in, pulling it out or changing its driver elsewhere shows up by itself.
 - **Our driver:**
   - **Start**, **Stop**, and **Stop and turn controllers off**.
   - **Pair (60 s)**: lets a new controller pair, as the adapter's own button does. Starting the driver does not pair: the radio starts on the channel where a controller last connected, so controllers paired before come straight back ([Channels](../gipdongle/README.md#channels)).
-  - **Close to tray:** closing the window keeps Oxide running (see above).
-  - **Radio statistics.**
-- **Headphones:** sends what Windows plays to every controller's headset jack ([gipdongle's headphones](../gipdongle/README.md#headphones---headphones)).
+- **Radio:** its channel, address and counts, while the driver runs.
+- **Headphones,** in a framed block of its own beside the logo: sends what Windows plays to every controller's headset jack ([gipdongle's headphones](../gipdongle/README.md#headphones---headphones)). Its two checkboxes are on the first row, the device on the second.
   - **through:** the controllers' own output device, one that plays nowhere. While a headset plays, Windows' output switches to it, so the speakers play only with Copy on. Windows' volume keys then set the headsets' volume. When the last headset stops, the output goes back.
     - **Automatic,** the default, picks the quickest device that plays nowhere: Steam's virtual output if nothing listens to it, or else *Voicemeeter VAIO3 Input*, which standard Voicemeeter and Banana have no strip for. The list shows what it picked. The headsets' volume carries over when the device changes.
     - If nothing fits (neither is there, or Potato is running, which plays VAIO3), it says so in red, and the headsets get a copy of Windows' output until a device is picked.
   - **Copy: speakers keep playing:** the driver plays the same sound on the speakers. Turning it on or off doesn't touch the headsets' sound ([how](../gipdongle/README.md#headphones---headphones)).
-  - Next to them: where the sound is playing, or what is being recorded while no headset plays.
-- **Theme:** picks a colour scheme (see [Themes](#themes)).
+  - On the third row: where the sound is playing, or what is being recorded while no headset plays.
 
 **Virtual slots:** four cards. Each one is one of Windows' built-in virtual Xbox controllers.
 - **Virtual pads are always on** while the driver runs. A switch used to turn them off, which left the controllers connected but invisible to games; to keep one controller out of games, use **Unplug** on its slot. The old `bridge=` line in `gipui.ini` is ignored.
@@ -96,7 +94,10 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 
 **Colour.** Neither controller tested reports its colour. GIP has no documented field for it; the identify data and the extended capabilities reply carry none. So the colour is picked in Customize and kept by radio address. With a colour chosen, the sticks, D-pad and dark parts take shades of it; with none, the theme colours every part.
 
-**Bottom left corner:** **Show log**, with the log's newest line beside it. It opens the log in a window of its own, which can filter the log and copy it, and shows errors in its warning colour.
+**Bottom row:**
+- **Show log,** at the left, with the log's newest line beside it. It opens the log in a window of its own, which can filter the log and copy it, and shows errors in its warning colour.
+- **Close to tray,** at the right: closing the window keeps Oxide running (see above).
+- **Theme,** in the corner: picks a colour scheme (see [Themes](#themes)). Its menu opens upwards.
 
 ## Themes
 
