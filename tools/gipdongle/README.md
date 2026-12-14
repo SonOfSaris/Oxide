@@ -296,6 +296,25 @@ While a headset plays, the log has a report every 10 s:
 - **The hang:** after about 20 of each in ten seconds, Windows' `CreateController` never returned (2026-12-07). Every earlier call had taken 0–47 ms.
 - **Naming the call:** every call into the DLL is now recorded, so gipui can name one that hangs.
 
+### Pads only some games see
+
+**What went wrong.** From 6 to 14 December 2026, every pad worked in games that use Windows.Gaming.Input (Stardew Valley, for one), and was missing from games that use XInput, DirectInput or Raw Input (Withering Realms).
+
+**Why:**
+- All virtual pads hang under one device, "Xbox Virtual Game Controller". Windows makes it for a program's first pad and removes it when that program ends.
+- `xboxgip.sys` attaches to that device and gives each pad a child there (`USB\VID_045E&PID_02FF&IG_00`). XInput, DirectInput and Raw Input read the child. Windows.Gaming.Input does without it.
+- If a program still has a pad open when the device goes, `xboxgip.sys` keeps the old device on its list. It allows only one, so it refuses the next (`0xC0000038`). The new pads' children then end up under the old device, where Windows never looks.
+- The program was Microsoft's `XboxService` ("XBOX Input Service"), one of Windows' GameInput services. It kept one pad open for eight days, through every restart of Oxide.
+
+**How to tell.** The device's driver stack (`DEVPKEY_Device_Stack`) lists `\Driver\xboxgip` when all is well, and only `\Driver\SoftwareDevice` when it was refused.
+
+**What the driver does** ([paddevice.h](paddevice.h)), each time it makes the first pad:
+1. It checks that stack, on a thread of its own.
+2. If the device was refused, it removes its pads and runs [`gipbind pads`](../gipbind/README.md#how-it-works). That pauses the GameInput services so that they let go, then restarts the device so that `xboxgip.sys` accepts it. Then the driver makes the pads again. It all takes a few seconds.
+3. It does this once by itself. If some other program is the one holding on, the log lists who holds what. `RebuildPads` tries again.
+
+**Result (2026-12-14).** On its first real run, the pad was back five seconds after the driver found the device refused. XInput, Raw Input and DirectInput then all listed it, and `XboxService` no longer held the old one. Withering Realms' own log went from no controller to `XInput Gamepad 1`.
+
 **Extended commands.** After power on, the driver also sends GIP command `0x1E` (extended) twice: capabilities (`0x00`) and serial number (`0x04`). Replies are subcommand, status, then data.
 
 | Controller | Capabilities reply | Serial number |

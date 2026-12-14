@@ -118,6 +118,6 @@ What this means for the controller's jack: [audio-jack.md](../../docs/audio-jack
 
 ## Still open
 
-- **Other APIs:** whether Windows.Gaming.Input and GameInput see the controller. Only XInput was checked. Trigger rumble (bytes 1–2) only comes through those APIs, since XInput has no trigger motors.
+- **Other APIs:** Windows.Gaming.Input sees the controller, as 045E:0B09, "Xbox Synthetic Game Controller" (2026-12-14). It can also be the only one that does ([why](../gipdongle/README.md#pads-only-some-games-see)). GameInput has not been checked. Trigger rumble (bytes 1–2) only comes through those APIs, since XInput has no trigger motors.
 - **Rumble bytes 5–11** (duration, delay, repeat?), and what kind −1 means.
 - **Games:** whether any game or anti-cheat treats synthetic controllers differently. The driver marks them with `SyntheticDeviceFlags`.

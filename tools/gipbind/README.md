@@ -12,6 +12,7 @@ build\gipbind.exe winusb      rem bind Windows' inbox "WinUsb Device" driver   (
 build\gipbind.exe microsoft   rem reinstall Microsoft's Xbox adapter driver    (elevated)
 build\gipbind.exe cycle       rem power-cycle the adapter's USB port            (elevated)
 build\gipbind.exe holders     rem who holds the adapter or a controller open    (elevated)
+build\gipbind.exe pads        rem make virtual pads visible to every game again  (elevated)
 ```
 
 While the adapter is on WinUSB, Microsoft's Xbox stack sees no controllers. They only work through our own driver once it exists. `gipbind microsoft` always gets you back.
@@ -32,6 +33,8 @@ Nothing needs signing: both INFs are Microsoft's own and already in the driver s
 **When the port cycle runs automatically.** After a switch, gipbind waits for the adapter to come up on the wanted driver. It cycles the port if Windows asked for a reboot, or if the adapter does not come up within 15 s.
 
 **`holders`** lists every process with an open handle to the adapter, one of its controllers or `\Device\XboxGIP`. It also lists handles to Xbox devices that are already gone. It reads the system handle table and names each process and the services it hosts.
+
+**`pads`** is for when a program still holds a virtual controller that is gone, which hides new ones from many games ([why](../gipdongle/README.md#pads-only-some-games-see)). It pauses Windows' GameInput services so that they let go, restarts the virtual controllers' device, and starts the services again. If nothing is in the way, it changes nothing. The driver runs this by itself when it has to, after removing its own pads.
 
 ## Stopping the adapter first
 

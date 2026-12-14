@@ -17,8 +17,10 @@
 #pragma once
 
 #include "../common/gip.h"
+#include "../gipbind/run.h"
 #include "auth.h"
 #include "loopback.h"
+#include "paddevice.h"
 
 #include <bcrypt.h>
 #include <objbase.h>
@@ -34,6 +36,7 @@
 #include <cstdlib>
 #include <cwchar>
 #include <deque>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1250,6 +1253,7 @@ inline bool SaveChannel(int ch) {
 
 struct RadioView {
     bool up = false, pairing = false, bridge = false, autoAssign = true;
+    bool padsFreeing = false, padsBlocked = false;  // see FollowPadDevice
     Mac addr = {};
     uint8_t channel = 0;
     int pairingSecondsLeft = 0, associations = 0, gipSent = 0, rumblesForwarded = 0;
@@ -1419,6 +1423,8 @@ public:
         r->up = true;
         r->pairing = pairing_;
         r->bridge = bridge_;
+        r->padsFreeing = padDevice_ == PadDevice::kFreeing;
+        r->padsBlocked = padDevice_ == PadDevice::kBlocked;
         r->autoAssign = autoAssign_;
         r->addr = addr_;
         r->channel = channels_[current_].index;
@@ -1602,12 +1608,10 @@ public:
     // Removes every pad and creates them again in slot order, so XInput's player
     // order matches the slots.
     void RebuildPads() {
-        if (!bridge_) return;
+        if (!bridge_ || padDevice_ == PadDevice::kFreeing) return;  // freeing ends with a rebuild
+        padFreeTried_ = false;
         for (int i = 0; i < kSlots; ++i) RemoveSlotPad(i);
-        for (int i = 0; i < kSlots; ++i) {
-            const Slot& s = slots_[size_t(i)];
-            if (s.wcid || (s.assigned && s.reserve)) EnsurePad(i);
-        }
+        CreateWantedPads();
         printf("  %s virtual pads rebuilt in slot order\n", Now().c_str());
     }
 
@@ -1670,6 +1674,7 @@ public:
         for (auto& kv : clients_) RumbleStep(kv.first, kv.second, now);
         if (jackTest_ || headphones_ || AudioActive()) JackTick();
         if (pairing_ && now >= pairingEnds_) TogglePairing(false);
+        FollowPadDevice();
     }
 
     // xone_dongle_process_message
@@ -3124,10 +3129,79 @@ private:
         RemoveSlotPad(slot);
     }
 
+    // A pad for every slot that has a controller, or is kept for one.
+    void CreateWantedPads() {
+        for (int i = 0; i < kSlots; ++i) {
+            const Slot& s = slots_[size_t(i)];
+            if (s.wcid || (s.assigned && s.reserve)) EnsurePad(i);
+        }
+    }
+
+    // Makes sure that every game can see the pads (paddevice.h), each time the
+    // first one is made. If Windows refused their device because a program
+    // still holds an old one, the pads are removed, gipbind gets the old one
+    // freed, and they are made again. It does that once by itself; if that
+    // does not help, the log lists who holds what, and Recreate pads tries
+    // again. The waiting is done on other threads.
+    void FollowPadDevice() {
+        if (padTask_.valid()) {
+            if (padTask_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+            const paddevice::State found = padTask_.get();
+            if (padDevice_ == PadDevice::kChecking) {
+                PadDeviceChecked(found);
+            } else if (padDevice_ == PadDevice::kFreeing) {
+                padDevice_ = PadDevice::kIdle;
+                CreateWantedPads();
+            }
+        }
+        if (padCheckWanted_ && !padTask_.valid()) {
+            padCheckWanted_ = false;
+            padDevice_ = PadDevice::kChecking;
+            padTask_ = std::async(std::launch::async, paddevice::WaitForStart);
+        }
+    }
+
+    void PadDeviceChecked(paddevice::State found) {
+        padDevice_ = PadDevice::kIdle;
+        if (found == paddevice::State::kWorking) {
+            if (padFreeTried_)
+                printf("  %s VIRTUAL PADS: the old one is gone; every game can see the new ones\n", Now().c_str());
+            padFreeTried_ = false;
+            return;
+        }
+        if (padFreeTried_) {
+            padDevice_ = PadDevice::kBlocked;
+            printf("  %s VIRTUAL PADS: FAILED to free the old one, so only some games see the pads. Programs that "
+                   "hold a device that is gone are listed next; close them, then press Recreate pads or start "
+                   "this program again:\n",
+                   Now().c_str());
+            padTask_ = GipbindTask(L"holders");
+            return;
+        }
+        if (found != paddevice::State::kRefused) return;
+        printf("  %s VIRTUAL PADS: a program still holds an old virtual pad, which hides the new ones from many "
+               "games. Freeing it; the pads come back in a few seconds...\n", Now().c_str());
+        for (int i = 0; i < kSlots; ++i) RemoveSlotPad(i);
+        padCheckWanted_ = false;
+        padFreeTried_ = true;
+        padDevice_ = PadDevice::kFreeing;
+        padTask_ = GipbindTask(L"pads");
+    }
+
+    static std::future<paddevice::State> GipbindTask(const wchar_t* command) {
+        return std::async(std::launch::async, [command] {
+            DWORD code = 0;
+            RunGipbind(command, &code);
+            return paddevice::State::kNone;
+        });
+    }
+
     // One of Windows' built-in virtual Xbox controllers for the slot.
     void EnsurePad(int slot) {
         Slot& s = slots_[size_t(slot)];
-        if (s.pad || !bridge_) return;
+        if (s.pad || !bridge_ || padDevice_ == PadDevice::kFreeing) return;
+        bool first = true;
+        for (const Slot& other : slots_) first = first && !other.pad;
         printf("  %s creating the virtual pad for slot %d...\n", Now().c_str(), slot + 1);
         void* pad = nullptr;
         const ULONGLONG t0 = GetTickCount64();
@@ -3158,6 +3232,7 @@ private:
         ++padsCreated_;
         printf("  %s VIRTUAL PAD for slot %d created and connected (%llu ms)\n", Now().c_str(), slot + 1,
                GetTickCount64() - t0);
+        if (first) padCheckWanted_ = true;
     }
 
     // Sends a slot's pad its lastReport.
@@ -3441,6 +3516,9 @@ private:
     // Stage 4
     bool bridge_ = false, synthLoaded_ = false, autoAssign_ = true, slotsChanged_ = false;
     Synthetic synth_;
+    enum class PadDevice { kIdle, kChecking, kFreeing, kBlocked } padDevice_ = PadDevice::kIdle;
+    bool padCheckWanted_ = false, padFreeTried_ = false;
+    std::future<paddevice::State> padTask_;
     std::array<Slot, kSlots> slots_ = {};
     std::map<Mac, ControllerSettings> settings_;  // by radio address
     LONGLONG rxQpc_ = 0;

@@ -27,6 +27,7 @@
 // Drawn with Dear ImGui (MIT, third_party/imgui). See tools/gipui/README.md.
 
 #include "../gipbind/adapter.h"
+#include "../gipbind/run.h"
 #include "../gipdongle/driver.h"
 
 #include <d3d11.h>
@@ -77,7 +78,6 @@ public:
         std::thread([this, rd] { Read(rd); }).detach();
         return true;
     }
-    HANDLE writeHandle() const { return wr_; }
 
     // Copies lines added since `*seen` (a running count) into out.
     void Take(std::vector<std::string>* out, size_t* seen) {
@@ -119,37 +119,6 @@ LogCapture g_log;
 // The adapter: gipbind, run as a child process, switches its driver, and
 // AdapterWatch keeps an eye on it
 // ---------------------------------------------------------------------------
-
-std::wstring ExeDir() {
-    wchar_t path[MAX_PATH];
-    DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    std::wstring s(path, n);
-    size_t slash = s.find_last_of(L'\\');
-    return slash == std::wstring::npos ? L"" : s.substr(0, slash + 1);
-}
-
-// Runs gipbind with the given arguments. Its output goes to the log.
-bool RunGipbind(const std::wstring& args, DWORD* exitCode) {
-    std::wstring exe = ExeDir() + L"gipbind.exe";
-    std::wstring cmd = L"\"" + exe + L"\" " + args;
-    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
-    cmdBuf.push_back(0);
-    STARTUPINFOW si = {};
-    si.cb = sizeof si;
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = si.hStdError = g_log.writeHandle();
-    PROCESS_INFORMATION pi = {};
-    if (!CreateProcessW(exe.c_str(), cmdBuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si,
-                        &pi)) {
-        printf("Cannot run gipbind: %s\n", Err().c_str());
-        return false;
-    }
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    GetExitCodeProcess(pi.hProcess, exitCode);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return true;
-}
 
 std::atomic<bool> g_toolBusy{false};  // gipbind is running
 
@@ -1932,13 +1901,23 @@ void DrawSlotCard(int i, const SlotView& v, bool running, ImVec2 size) {
     ImGui::PopID();
 }
 
-void DrawSlots(const std::array<SlotView, kSlots>& sv, bool running) {
+void DrawSlots(const RadioView& rv, const std::array<SlotView, kSlots>& sv, bool running) {
     const ImGuiStyle& st = ImGui::GetStyle();
     ImGui::SeparatorText("Virtual slots");
     const float width = ColumnWidth(), left = ColumnLeft(width);
     ImGui::SetCursorPosX(left);
     ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("Drag a controller onto a slot to plug it in, or from one slot to another to swap them.");
+    if (running && rv.padsFreeing) {
+        ImGui::TextColored(Vec(T().info), "Freeing an old virtual pad, so every game sees the new ones...");
+    } else if (running && rv.padsBlocked) {
+        ImGui::TextColored(Vec(T().warn), "Only some games see the pads: another program holds an old one.");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("The log lists the programs that hold a device that is gone. Close them, then press\n"
+                              "Recreate pads in slot order, or quit Oxide and start it again.\n"
+                              "Restarting Windows clears it too.");
+    } else {
+        ImGui::TextDisabled("Drag a controller onto a slot to plug it in, or from one slot to another to swap them.");
+    }
     std::string others;  // XInput players that are none of our slots (another driver's, say)
     for (int p = 0; p < int(XUSER_MAX_COUNT); ++p) {
         bool ours = false;
@@ -2863,7 +2842,7 @@ void DrawUi() {
                      ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollbar |
                      ImGuiWindowFlags_NoScrollWithMouse);
     DrawTopBar(rv, running);
-    DrawSlots(sv, running);
+    DrawSlots(rv, sv, running);
 
     // The controllers take the rest. Only they scroll, and only when more are
     // remembered than fit.

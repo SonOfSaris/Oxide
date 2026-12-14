@@ -66,6 +66,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 - **Keep:** keeps the slot's virtual pad while its controller is off, so games keep its player number.
 - **Unplug:** takes the controller out of the slot.
 - **Recreate pads in slot order:** removes every pad and creates them again in slot order, so XInput's player numbers follow the slots.
+- **An old pad in the way:** if a program still holds a pad from before, many games can't see the new ones. The driver notices and frees it, which takes a few seconds; the line above the slots says so. If it can't, the line turns into a warning and the log lists the programs to close ([why](../gipdongle/README.md#pads-only-some-games-see)).
 
 **Controllers:** a 2 × 2 grid of large live drawings. It holds the connected controllers first, then the remembered ones, which are dimmed. **Customize** opens a dialog with three tabs:
 - **General:**

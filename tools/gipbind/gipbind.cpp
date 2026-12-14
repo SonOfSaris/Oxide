@@ -8,6 +8,8 @@
 //   gipbind cycle       power-cycle the adapter's USB port (a soft replug)
 //   gipbind holders     list processes holding the adapter, a controller or
 //                       the XboxGIP interface open
+//   gipbind pads        make virtual controllers visible to every game again
+//                       after a program kept an old one open (gipui runs this)
 //
 // "winusb" does what Device Manager's Update driver -> Let me pick ->
 // Universal Serial Bus devices -> WinUsb Device does: it builds a class driver
@@ -33,6 +35,7 @@
 // See tools/gipbind/README.md.
 
 #include "../common/gip.h"
+#include "../gipdongle/paddevice.h"
 #include "adapter.h"
 #include "holders.h"
 
@@ -319,10 +322,10 @@ void PrintHolders(const Adapter* a, bool orphans) {
     }
 }
 
-CONFIGRET TryRelease(const Adapter& a, PNP_VETO_TYPE* veto, wchar_t* vetoName) {
+CONFIGRET TryRelease(DEVINST dev, PNP_VETO_TYPE* veto, wchar_t* vetoName) {
     *veto = PNP_VetoTypeUnknown;
     vetoName[0] = L'\0';
-    return CM_Query_And_Remove_SubTreeW(a.data.DevInst, veto, vetoName, MAX_PATH,
+    return CM_Query_And_Remove_SubTreeW(dev, veto, vetoName, MAX_PATH,
                                         CM_REMOVE_UI_NOT_OK | CM_REMOVE_NO_RESTART);
 }
 
@@ -334,12 +337,12 @@ CONFIGRET TryRelease(const Adapter& a, PNP_VETO_TYPE* veto, wchar_t* vetoName) {
 bool ReleaseAdapter(const Adapter& a) {
     PNP_VETO_TYPE veto;
     wchar_t vetoName[MAX_PATH];
-    CONFIGRET cr = TryRelease(a, &veto, vetoName);
+    CONFIGRET cr = TryRelease(a.data.DevInst, &veto, vetoName);
     if (cr == CR_REMOVE_VETOED) {
         printf("  %s is holding it (%ls); pausing Windows' GameInput services and asking again...\n",
                VetoName(veto), vetoName[0] ? vetoName : L"name not reported");
         g_paused.Pause();
-        cr = TryRelease(a, &veto, vetoName);
+        cr = TryRelease(a.data.DevInst, &veto, vetoName);
     }
     if (cr == CR_SUCCESS) return true;
     if (cr == CR_REMOVE_VETOED) {
@@ -649,6 +652,40 @@ int HoldersCommand() {
     return 0;
 }
 
+// A virtual controller that is gone stays with xboxgip.sys for as long as a
+// program has it open, and hides the next ones from many games
+// (tools/gipdongle/paddevice.h). Microsoft's GameInput services were the ones
+// that did: pausing them makes them let go, and they are back when gipbind
+// exits. Then the device xboxgip.sys refused meanwhile is restarted, so that
+// it is accepted. The program that made the pads removes them before this and
+// makes them again after it.
+int PadsCommand() {
+    if (paddevice::Look() != paddevice::State::kRefused) {
+        printf("No old virtual controller is in the way.\n");
+        return 0;
+    }
+    printf("Pausing Windows' GameInput services, so they let go of virtual controllers that are gone...\n");
+    g_paused.Pause();
+    Sleep(1000);  // Windows finishes the removals they held up
+    const DEVINST dev = paddevice::Find();
+    PNP_VETO_TYPE veto;
+    wchar_t vetoName[MAX_PATH];
+    const CONFIGRET cr = dev ? TryRelease(dev, &veto, vetoName) : CR_NO_SUCH_DEVNODE;
+    if (cr == CR_SUCCESS) {
+        CM_Setup_DevNode(dev, CM_SETUP_DEVNODE_READY);
+    } else if (dev) {
+        printf("  Windows would not restart the virtual controllers' device (CONFIGRET %lu%s%ls).\n", cr,
+               cr == CR_REMOVE_VETOED ? ", held by " : "", cr == CR_REMOVE_VETOED ? vetoName : L"");
+        return 1;
+    }
+    const paddevice::State now = paddevice::WaitForStart();
+    printf("The virtual controllers' device %s.\n",
+           now == paddevice::State::kWorking   ? "is back, and every game can see them"
+           : now == paddevice::State::kRefused ? "was refused again: something still holds an old one"
+                                               : "did not start again");
+    return now == paddevice::State::kWorking ? 0 : 1;
+}
+
 void Usage() {
     printf(
         "gipbind: switch the Xbox Wireless Adapter between drivers\n\n"
@@ -657,7 +694,9 @@ void Usage() {
         "  gipbind microsoft   restore Microsoft's Xbox driver,    (elevated)\n"
         "                      repairing a stuck adapter (code 31)\n"
         "  gipbind cycle       power-cycle the adapter's USB port  (elevated)\n"
-        "  gipbind holders     who holds the adapter or controllers open (elevated)\n");
+        "  gipbind holders     who holds the adapter or controllers open (elevated)\n"
+        "  gipbind pads        make virtual controllers visible to every (elevated)\n"
+        "                      game again\n");
 }
 
 }  // namespace
@@ -673,7 +712,7 @@ int wmain(int argc, wchar_t** argv) {
         PrintStatus();
         return 0;
     }
-    if (cmd != L"winusb" && cmd != L"microsoft" && cmd != L"cycle" && cmd != L"holders") {
+    if (cmd != L"winusb" && cmd != L"microsoft" && cmd != L"cycle" && cmd != L"holders" && cmd != L"pads") {
         Usage();
         return 2;
     }
@@ -688,6 +727,8 @@ int wmain(int argc, wchar_t** argv) {
         rc = RestoreMicrosoft();
     else if (cmd == L"holders")
         rc = HoldersCommand();
+    else if (cmd == L"pads")
+        rc = PadsCommand();
     else
         rc = CycleCommand();
     g_paused.Resume();
