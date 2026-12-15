@@ -307,6 +307,26 @@ private:
         // The virtual pad DLL uses COM. COM is deliberately never uninitialized on
         // this thread: the DLL keeps COM objects alive after RemoveController.
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        // A radio that passes on nonsense (Radio::RadioBroken) is started again,
+        // which resets the chip; twice in a row at most.
+        constexpr int kRestarts = 2;
+        for (int restarts = 0;;) {
+            const ULONGLONG started = GetTickCount64();
+            if (!RunOnce(o) || stop_) break;
+            if (GetTickCount64() - started > 10 * 60 * 1000) restarts = 0;  // it worked for a while
+            if (restarts++ == kRestarts) {
+                Fail("The adapter still passes on nonsense after being reset. Unplug it, plug it back in, then press "
+                     "Start.");
+                break;
+            }
+            printf("Starting the driver again, which resets the adapter...\n");
+            state_ = State::kStarting;
+        }
+        state_ = State::kStopped;
+    }
+
+    // One run of the driver. True if it stopped because the radio passes on nonsense.
+    bool RunOnce(const Options& o) {
         printf("Starting the driver...\n");
         {
             std::lock_guard<std::mutex> lock(errMu_);
@@ -315,11 +335,14 @@ private:
         std::vector<uint8_t> fw;
         Dongle d;
         if (!LoadFirmwareFile(&fw) || !d.Open() || !PrintIdentity(d) || !StartFirmware(d, fw)) {
-            Fail("The driver could not start. Is the adapter on WinUSB? (See the log.)");
-            state_ = State::kStopped;
-            return;
+            Fail(d.OpenError() == ERROR_ACCESS_DENIED
+                     ? "Another program has the adapter open (gipdongle, or Oxide from another folder). Close it, then "
+                       "press Start."
+                     : "The driver could not start. Is the adapter on WinUSB? (See the log.)");
+            return false;
         }
         d.FlushInPipes();
+        inbox_.Clear();  // a run before this one may have left messages
         g_inbox = &inbox_;
         std::atomic<bool> readersStop{false};
         std::thread events(PipeReader, d.usb(), kEpInEvents, kEventBufLen, &readersStop, &inbox_);
@@ -331,6 +354,7 @@ private:
         radio.LoadSettings(o.settings);
         if (o.bridge) radio.SetBridge(true);
         if (o.headphones) radio.SetHeadphones(true, o.headphonesDevice, o.headphonesCopy);
+        bool broken = false;
         if (radio.Init()) {  // pairing waits for Pair or the adapter's button
             state_ = State::kRunning;
             printf("Driver running. Turn a controller on; to pair a new one, press Pair (or the adapter's button).\n");
@@ -348,6 +372,10 @@ private:
                 radio.PumpRumble();
                 radio.Tick();
                 Publish(radio, !got);
+                if (radio.RadioBroken() && !radio.HasClients()) {
+                    broken = true;
+                    break;
+                }
             }
             state_ = State::kStopping;
             if (powerOff_) {
@@ -369,7 +397,7 @@ private:
         frames.join();
         g_inbox = nullptr;
         printf("Driver stopped.\n");
-        state_ = State::kStopped;
+        return broken;
     }
 
     std::thread thread_;
@@ -2736,6 +2764,12 @@ void DrawTopBar(const RadioView& rv, bool running) {
     if (stopped && !err.empty()) {
         ImGui::SameLine();
         ImGui::TextColored(warn, "%s", err.c_str());
+    } else if (running && rv.deaf) {
+        ImGui::SameLine();
+        ImGui::TextColored(warn, "Hearing nothing");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("The adapter has received nothing for 30 s. If a controller won't connect, unplug the\n"
+                              "adapter and plug it back in. (A quiet place can be this silent too.)");
     }
     ImGui::SameLine();
     ImGui::BeginDisabled(!stopped || busy || !a.onWinUsb);

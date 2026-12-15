@@ -80,6 +80,7 @@ constexpr uint32_t kFceSkipFs = 0x0a6c;
 constexpr uint32_t kUsbU3DmaCfg = 0x9018;
 constexpr uint32_t kUsbDmaRxBulkEn = 1u << 22;
 constexpr uint32_t kUsbDmaTxBulkEn = 1u << 23;
+constexpr uint32_t kUsbDmaRxBusy = 1u << 30, kUsbDmaTxBusy = 1u << 31;
 
 // EFUSE control register fields
 constexpr uint32_t kEfuseKick = 1u << 30;
@@ -138,6 +139,8 @@ constexpr uint32_t kPauseEnableControl1 = 0x0a38;
 constexpr uint32_t kMacSysCtrl = 0x1004;
 constexpr uint32_t kMacSysResetCsr = 1u << 0, kMacSysResetBbp = 1u << 1;
 constexpr uint32_t kMacSysEnableTx = 1u << 2, kMacSysEnableRx = 1u << 3;
+constexpr uint32_t kMacStatus = 0x1200, kMacStatusTx = 1u << 0, kMacStatusRx = 1u << 1;
+constexpr uint32_t kBbpCoreBase = 0x2000, kBbpIbiBase = 0x2100;
 constexpr uint32_t kMacAddrDw0 = 0x1008, kMacBssidDw0 = 0x1010;
 constexpr uint32_t kMaxLenCfg = 0x1018;
 constexpr uint32_t kAmpduMaxLen20M1S = 0x1030, kAmpduMaxLen20M2S = 0x1034;
@@ -326,7 +329,8 @@ public:
         file_ = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
         if (file_ == INVALID_HANDLE_VALUE) {
-            if (!quiet) printf("Cannot open the adapter: %s\n", Err().c_str());
+            openError_ = GetLastError();
+            if (!quiet) printf("Cannot open the adapter: %s\n", gip::ErrorText(openError_).c_str());
             return false;
         }
         if (!WinUsb_Initialize(file_, &usb_)) {
@@ -493,9 +497,14 @@ public:
 
     WINUSB_INTERFACE_HANDLE usb() const { return usb_; }
 
+    // Why the last Open could not open the adapter's device; ERROR_ACCESS_DENIED
+    // means another program has it open (WinUSB lets one program at a time).
+    DWORD OpenError() const { return openError_; }
+
 private:
     HANDLE file_ = INVALID_HANDLE_VALUE;
     WINUSB_INTERFACE_HANDLE usb_ = nullptr;
+    DWORD openError_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -607,7 +616,17 @@ bool StartFirmware(Dongle& d, const std::vector<uint8_t>& fw) {
         return false;
     }
     if (state) {
-        printf("Firmware is already in the chip's RAM (FCE_DMA_ADDR=0x%08X): warm reset...\n", state);
+        // Linux mt76 resets the MCU before every firmware start. A warm reset
+        // alone once left the chip passing on nonsense instead of frames, so
+        // that no controller could connect, after the driver was stopped and
+        // started again (2026-12-14); the MCU reset cleared that.
+        printf("Firmware is already in the chip's RAM (FCE_DMA_ADDR=0x%08X): MCU reset, then warm reset...\n", state);
+        if (d.ResetMcu()) {
+            Sleep(50);
+            for (int i = 0; i < 20 && !d.Read(kFceDmaAddr | kTypeCfg, &state); ++i) Sleep(50);
+        } else {
+            printf("  MCU reset failed (%s); warm reset only\n", Err().c_str());
+        }
         bool ok = WarmReset(d);
         printf(ok ? "  firmware restarted.\n" : "");
         return ok;
@@ -841,6 +860,12 @@ public:
             woken_ = true;
         }
         cv_.notify_one();
+    }
+    // Drops what is left from an earlier run of the driver.
+    void Clear() {
+        std::lock_guard<std::mutex> lock(mu_);
+        q_.clear();
+        woken_ = false;
     }
     // True if a message was popped; false on timeout or a wake-up.
     bool Pop(Message* m, DWORD waitMs) {
@@ -1272,6 +1297,7 @@ inline bool SaveChannel(int ch) {
 struct RadioView {
     bool up = false, pairing = false, bridge = false, autoAssign = true;
     bool padsFreeing = false, padsBlocked = false;  // see FollowPadDevice
+    bool deaf = false;                               // see HearingCheck
     Mac addr = {};
     uint8_t channel = 0;
     int pairingSecondsLeft = 0, associations = 0, gipSent = 0, rumblesForwarded = 0;
@@ -1443,6 +1469,7 @@ public:
         r->bridge = bridge_;
         r->padsFreeing = padDevice_ == PadDevice::kFreeing;
         r->padsBlocked = padDevice_ == PadDevice::kBlocked;
+        r->deaf = deaf_;
         r->autoAssign = autoAssign_;
         r->addr = addr_;
         r->channel = channels_[current_].index;
@@ -1693,6 +1720,52 @@ public:
         if (jackTest_ || headphones_ || AudioActive()) JackTick();
         if (pairing_ && now >= pairingEnds_) TogglePairing(false);
         FollowPadDevice();
+        NonsenseCheck(now);
+        HearingCheck(now);
+    }
+
+    // True once the chip has passed on nonsense in bulk (NonsenseCheck): no
+    // controller can connect until the driver is started again, which resets
+    // the chip (StartFirmware).
+    bool RadioBroken() const { return radioBroken_; }
+
+    // Every 5 s: frames whose sender is a group address, which no real sender
+    // has, mean the chip is passing on nonsense. On 2026-12-14, after a stop
+    // and start, it delivered over 1,000 frames a second of it, about half with
+    // such a sender, and no controller could connect while the driver looked
+    // ready. A working radio has none.
+    void NonsenseCheck(ULONGLONG now) {
+        if (!nonsenseCheckAt_) nonsenseCheckAt_ = now + kNonsenseWindowMs;
+        if (now < nonsenseCheckAt_) return;
+        if (nonsenseNow_ >= kNonsenseLimit && !radioBroken_) {
+            radioBroken_ = true;
+            printf("  %s RADIO: the adapter is passing on nonsense (%d impossible frames in %d s), so no controller "
+                   "can connect. Starting the driver again resets it.\n",
+                   Now().c_str(), nonsenseNow_, int(kNonsenseWindowMs / 1000));
+        }
+        nonsenseNow_ = 0;
+        nonsenseCheckAt_ = now + kNonsenseWindowMs;
+    }
+
+    // A radio that receives nothing at all. On 2026-12-14 the chip twice went
+    // deaf after the driver stopped: not a frame in 40 s with a controller
+    // searching nearby, where a working radio here gets 20 a second from
+    // other devices. Only unplugging the adapter helped; resetting its MCU or
+    // loading its firmware again did not. A quiet place can be silent too, so
+    // this only says so, and only while no controller is connected.
+    void HearingCheck(ULONGLONG now) {
+        if (!heardAt_) heardAt_ = now;  // the first check counts from the start
+        if (deaf_ || !clients_.empty() || now - heardAt_ < kDeafMs) return;
+        deaf_ = true;
+        printf("  %s RADIO: nothing received in %d s. If a controller won't connect, unplug the adapter and plug it "
+               "back in.\n", Now().c_str(), int(kDeafMs / 1000));
+    }
+
+    void Heard() {
+        heardAt_ = GetTickCount64();
+        if (!deaf_) return;
+        deaf_ = false;
+        printf("  %s RADIO: receiving again\n", Now().c_str());
     }
 
     // xone_dongle_process_message
@@ -1743,7 +1816,68 @@ public:
 
     bool HasClients() const { return !clients_.empty(); }
 
-    void Shutdown() {
+    // The radio stops sending and receiving, and what it has received reaches
+    // us, before the USB reads stop: Linux mt76x2u_mac_stop. Without this, with
+    // the reads stopped while a controller still sent, the chip's next start
+    // received only nonsense, or nothing, and twice nothing short of
+    // unplugging it helped (2026-12-14). The USB readers must still be running.
+    void StopMac() {
+        const ULONGLONG t0 = GetTickCount64();
+        auto waitFor = [this](uint32_t reg, uint32_t mask, int ms) {
+            uint32_t v = 0;
+            for (ULONGLONG end = GetTickCount64() + ULONGLONG(ms);;) {
+                if (d_.Read(reg, &v) && !(v & mask)) return true;
+                if (GetTickCount64() >= end) return false;
+                Sleep(1);
+            }
+        };
+        uint32_t rts = 0, v = 0;
+        d_.Read(kTxRtsCfg, &rts);
+        d_.Write(kTxRtsCfg, rts & ~0xFFu);  // no more retries of frames to a controller that is gone
+        if (d_.Read(kTxopCtrlCfg, &v)) d_.Write(kTxopCtrlCfg, v & ~(1u << 20));
+        if (d_.Read(kTxopHldrEt, &v)) d_.Write(kTxopHldrEt, v & ~(1u << 1));
+        const bool txDma = waitFor(kUsbU3DmaCfg | kTypeCfg, kUsbDmaTxBusy, 200);
+        for (ULONGLONG end = GetTickCount64() + 100; GetTickCount64() < end; Sleep(1)) {  // frames still queued to send
+            uint32_t a = 1, b = 1, c = 1;
+            if (d_.Read(0x0438, &a) && d_.Read(0x0a30, &b) && d_.Read(0x0a34, &c) && !a && !(b & 0xff) && !(c & 0xff00ff00))
+                break;
+        }
+        if (d_.Read(kMacSysCtrl, &v)) d_.Write(kMacSysCtrl, v & ~(kMacSysEnableRx | kMacSysEnableTx));
+        bool macIdle = false;
+        for (ULONGLONG end = GetTickCount64() + 100; !macIdle && GetTickCount64() < end;) {
+            uint32_t status = 0, ibi = 0;
+            macIdle = d_.Read(kMacStatus, &status) && !(status & kMacStatusTx) && d_.Read(kBbpIbiBase + (12 << 2), &ibi) &&
+                      !ibi;
+            if (!macIdle) Sleep(1);
+        }
+        if (!macIdle) {  // as Linux does: reset the baseband's receive, then its transmit
+            const uint32_t core4 = kBbpCoreBase + (4 << 2);
+            for (uint32_t bit : {1u << 1, 1u << 0})
+                if (d_.Read(core4, &v)) d_.Write(core4, v | bit) && d_.Write(core4, v & ~bit);
+        }
+        // The pages of received frames still in the chip: none, ten times in a row.
+        // A chip that passes on nonsense never gets there, so 1 s at most.
+        bool drained = false;
+        for (int quiet = 0; !drained && GetTickCount64() < t0 + 1000;) {
+            uint32_t a = 0, b = 0, c = 0;
+            const bool empty = d_.Read(0x0430, &a) && d_.Read(0x0a30, &b) && d_.Read(0x0a34, &c) && !(a & 0x00ff0000) &&
+                               !b && !c;
+            quiet = empty ? quiet + 1 : 0;
+            drained = quiet >= 10;
+            if (!drained) Sleep(5);
+        }
+        const bool macRx = waitFor(kMacStatus, kMacStatusRx, 500);
+        const bool rxDma = waitFor(kUsbU3DmaCfg | kTypeCfg, kUsbDmaRxBusy, 200);
+        d_.Write(kTxRtsCfg, rts);
+        const bool clean = txDma && drained && macRx && rxDma;
+        printf("  %s radio stopped in %llu ms%s%s%s%s%s%s\n", Now().c_str(), GetTickCount64() - t0,
+               clean && macIdle ? "" : ":", txDma ? "" : " transmit DMA still busy;",
+               macIdle ? "" : " baseband reset;", drained ? "" : " received frames left in the chip;",
+               macRx ? "" : " receiver still busy;", rxDma ? "" : " receive DMA still busy");
+    }
+
+    // `stopMac` false is for tests that show what happens without StopMac.
+    void Shutdown(bool stopMac = true) {
         capture_.reset();
         if (timerRaised_) {
             timeEndPeriod(1);
@@ -1753,6 +1887,7 @@ public:
         for (int i = 0; i < kSlots; ++i) RemoveSlotPad(i);  // reserved pads too
         TogglePairing(false);
         d_.SetLed(kLedOff);
+        if (stopMac) StopMac();
     }
 
     // True once if auto-assign changed a slot since the last call (so the UI can save it).
@@ -1784,7 +1919,9 @@ public:
                    authStarted_, authOk_, authFailed_, decrypted_);
         if (encrypted_) printf("  encrypted frames not decrypted: %d\n", encrypted_);
         if (slotMismatches_) printf("  data frames whose wcid did not match the sender: %d\n", slotMismatches_);
-        printf("  other frames ignored: %d (truncated/loopback: %d)\n", otherFrames_, truncated_);
+        printf("  other frames ignored: %d (truncated/loopback: %d, impossible: %d)\n", otherFrames_, truncated_,
+               nonsense_);
+        if (notConnectedSent_) printf("  controllers told they are not connected: %d times\n", notConnectedSent_);
         if (lostEmpty_) printf("  client-lost reports for slots with no client: %d\n", lostEmpty_);
         for (const auto& kv : otherEvents_) printf("  other events of type 0x%02X: %d\n", kv.first, kv.second);
     }
@@ -2120,6 +2257,35 @@ private:
         if (!again) ++associations_;
     }
 
+    bool IsClient(const uint8_t* addr) const {
+        for (const auto& kv : clients_)
+            if (!memcmp(kv.second.addr.data(), addr, 6)) return true;
+        return false;
+    }
+
+    // Data from a controller that has no slot here: one that was connected
+    // when the driver last stopped without turning it off. The chip still
+    // acknowledges its frames, so it never notices on its own and never asks
+    // to connect again (2026-12-14). A disassociation, with 802.11's reason 7
+    // ("class 3 frame received from nonassociated station"), sends it back to
+    // associating. Once a second at most for each controller.
+    void NotConnected(const uint8_t* addr) {
+        ++otherFrames_;
+        Mac mac;
+        memcpy(mac.data(), addr, 6);
+        const ULONGLONG now = GetTickCount64();
+        ULONGLONG& last = toldNotConnected_[mac];
+        if (last && now - last < 1000) return;
+        last = now;
+        std::vector<uint8_t> f;
+        PutHeader(&f, kFcDisassoc, addr, addr_.data(), addr_.data());
+        Put16(&f, 7);  // reason
+        const bool ok = SendWlan(f);
+        if (++notConnectedSent_ <= 5 || notConnectedSent_ % 30 == 0)
+            printf("  %s data from %s, which is not connected: %s (%d so far)\n", Now().c_str(), MacText(addr).c_str(),
+                   ok ? "told it so (disassociation)" : ("telling it so FAILED: " + Err()).c_str(), notConnectedSent_);
+    }
+
     // xone_dongle_remove_client + xone_mt76_remove_client
     void RemoveClient(uint8_t wcid) {
         auto it = clients_.find(wcid);
@@ -2152,6 +2318,7 @@ private:
 
     // xone_dongle_process_wlan: RXWI, optional 2-byte pad after the header, MPDU length.
     void HandleWlan(const uint8_t* p, size_t n) {
+        Heard();
         if (n < kRxwiLen + 2) return;
         uint32_t rxinfo = gip::Rd32(p), ctl = gip::Rd32(p + 4);
         const uint8_t* f = p + kRxwiLen;
@@ -2183,10 +2350,17 @@ private:
         uint16_t fc = gip::Rd16(f.data());
         const uint8_t* addr1 = f.data() + 4;
         const uint8_t* addr2 = f.data() + 10;
+        if (addr2[0] & 0x01) {  // a group address never sends anything: see NonsenseCheck
+            ++nonsense_;
+            ++nonsenseNow_;
+            ++otherFrames_;
+            return;
+        }
         const uint8_t* body = f.data() + hdrLen;
         size_t bodyLen = f.size() - hdrLen;
         switch (fc & kFcTypeSubtype) {
         case kFcQosData:
+            if (!memcmp(addr1, addr_.data(), 6) && !IsClient(addr2)) return NotConnected(addr2);
             return HandleGip(wcid, fc, addr2, body, bodyLen, rxinfo);
         case kFcAssocReq: {
             static const uint8_t kZero[6] = {};
@@ -2198,8 +2372,13 @@ private:
             return AddClient(addr2);
         }
         case kFcDisassoc:
-            printf("  %s DISASSOCIATION from %s (wcid %u)\n", Now().c_str(), MacText(addr2).c_str(), wcid);
-            return RemoveClient(wcid);
+            for (const auto& kv : clients_)
+                if (!memcmp(kv.second.addr.data(), addr2, 6)) {
+                    printf("  %s DISASSOCIATION from %s (wcid %u)\n", Now().c_str(), MacText(addr2).c_str(), kv.first);
+                    return RemoveClient(kv.first);
+                }
+            ++otherFrames_;  // not one of ours
+            return;
         case kFcReserved:
             if (bodyLen < 2 || body[0] != kWlanReserved) return;
             if (body[1] == kClientPairReq) {
@@ -3551,6 +3730,18 @@ private:
     std::map<std::pair<uint8_t, uint8_t>, int> subCounts_;  // (expansion index, command) -> packets
     std::map<uint32_t, int> otherEvents_;
     int associations_ = 0, encrypted_ = 0, otherFrames_ = 0, truncated_ = 0, lostEmpty_ = 0;
+    // NonsenseCheck: frames from a group address, in all and in this window
+    static constexpr ULONGLONG kNonsenseWindowMs = 5000;
+    static constexpr int kNonsenseLimit = 100;
+    int nonsense_ = 0, nonsenseNow_ = 0;
+    // HearingCheck
+    static constexpr ULONGLONG kDeafMs = 30000;
+    ULONGLONG heardAt_ = 0;
+    bool deaf_ = false;
+    std::map<Mac, ULONGLONG> toldNotConnected_;  // NotConnected: when each was last told
+    int notConnectedSent_ = 0;
+    ULONGLONG nonsenseCheckAt_ = 0;
+    bool radioBroken_ = false;
     int gipSent_ = 0, slotMismatches_ = 0, reassociations_ = 0;
 };
 

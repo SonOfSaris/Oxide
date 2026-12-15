@@ -49,7 +49,9 @@ The other gipdongle commands need no administrator rights of their own; only the
 
 1. **Firmware file.** gipdongle loads `FW_ACC_00U.bin` from the local driver store (`mt7612us.inf_amd64_*`) and checks its SHA-256 against the image xone expects. The firmware is never copied into this repo.
 2. **Start it.** The register `FCE_DMA_ADDR` says whether firmware is already in the chip's RAM:
-   - **Warm** (Microsoft's driver ran it before the switch): restart it with a reset only.
+   - **Warm** (Microsoft's driver ran it before the switch, or an earlier run of this driver did): reset the MCU, as Linux mt76 does before every firmware start, then restart the firmware.
+     - **Why the MCU reset:** without it, a restart once left the chip passing on nonsense. Over 1,000 frames a second arrived from impossible senders, and no controller could connect, while the driver looked ready (14 December 2026).
+     - **The check:** with the committed build, a 20 s run then received 24,412 junk frames and no controller. The same run with the MCU reset first received 621 ordinary frames, none impossible, and the waiting controller connected 0.1 s after the radio came on.
    - **Cold** (after a replug): set up DMA, upload ILM and DLM in chunks over bulk OUT `0x04`, apply the RF patch, and load the vector table. xone expects the chip to drop off USB and come back at this point; gipdongle handles that, but on this adapter it was not needed.
 
 ## What `demo` does
@@ -73,9 +75,14 @@ The other gipdongle commands need no administrator rights of their own; only the
    - **Pair button** (event `0x04`): turn pairing on.
    - **Association request** addressed to this adapter: give the controller a client slot (WCID), register it with Microsoft's firmware, and answer. xone ignores a repeat request from a controller that already has a slot. gipdongle answers it again, logs it, and starts a fresh session. It also logs a data frame whose slot does not match its sender, then handles it by sender address. Both were added after one run in which a controller connected but never sent a GIP packet; neither has happened since.
    - **Pairing request** (a Microsoft-specific management frame): answer it, then end pairing.
-   - **Client lost** (event `0x0e`) or **disassociation:** free the slot.
+   - **Client lost** (event `0x0e`) or **disassociation:** free the slot. A disassociation counts only if it comes from that controller's address.
+   - **Nonsense:** a frame from a group address can't be real, since no real sender has one, so it is dropped and counted. If 100 or more arrive in 5 s, the log says `RADIO: the adapter is passing on nonsense`, and gipui starts the driver again, which resets the chip. A working radio has none. The summary's `impossible:` count is how many arrived in all.
    - **QoS data from a client:** one or more GIP packets, handled as the next section describes.
-4. **At the end** it sends every controller GIP power off and waits up to 5 s for them to leave. It then releases the clients, ends pairing, turns the LED off and prints a summary.
+   - **Data from a controller with no slot:** it was connected when the driver last stopped without turning it off. The chip still acknowledges its frames, so it would never notice by itself. It is told it is not connected (a disassociation with 802.11's reason 7, at most once a second), so it associates again.
+   - **Silence:** if nothing at all arrives for 30 s while no controller is connected, the log says `RADIO: nothing received`. The chip went deaf like this twice on 14 December 2026, and only unplugging the adapter helped. A working radio here hears about 20 frames a second from other devices, but a quiet place can be silent too, so it is only a warning.
+4. **At the end** it sends every controller GIP power off and waits up to 5 s for them to leave. It then releases the clients, ends pairing, turns the LED off, stops the radio and prints a summary.
+   - **Stopping the radio** follows Linux `mt76x2u_mac_stop`, while the USB reads still run. Frames waiting to be sent go out without retries, sending and receiving stop, the baseband is reset if it stays busy, and what the chip has received reaches the driver. It takes about 140 ms.
+   - **Why:** the driver used to stop its reads while the radio still received. Four starts after such a stop on 14 December 2026 received nonsense or nothing at all. A test program then stopped and started the radio 28 times without this step and never reproduced it, while Oxide had in both of the stops and starts tried in it. So this step follows Linux as a precaution; it is not a proven fix.
 
 ### Channels
 
@@ -149,7 +156,7 @@ The host always starts with v1; a v2 controller answers with v2 command codes, a
   - Class: `Windows.Xbox.Input.Headset`.
   - Audio formats, capture/render: `09/10` (24 kHz mono mic, 48 kHz stereo headphones) and `09/09` (24 kHz mono both ways).
 - **Unknown:** the controller also sent client command `0x0E` nine times, with 16 bytes that vary. It may be radio statistics; xone ignores it.
-- **One run before this failed to connect** for an unrelated reason. The chip delivered two 33,784-byte buffers that parse as nothing, and no association request came through. `gipdongle reset` and a fresh run fixed it.
+- **One run before this failed to connect** for an unrelated reason. The chip delivered two 33,784-byte buffers that parse as nothing, and no association request came through. `gipdongle reset` and a fresh run fixed it. Every start now does that reset (see [Starting the firmware](#starting-the-firmware-demo-and-radio)).
 
 ## The headset jack's audio (`--jack-test`)
 

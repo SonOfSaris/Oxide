@@ -49,6 +49,8 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   Oxide looks once a second while its window is open, so plugging the adapter in, pulling it out or changing its driver elsewhere shows up by itself.
 - **Our driver:**
   - **Start**, **Stop**, and **Stop and turn controllers off**.
+  - **A radio that passes on nonsense** ([why](../gipdongle/README.md#starting-the-firmware-demo-and-radio)) makes the driver start again by itself, which resets the adapter's chip, if no controller is connected. If that fails twice in a row, the driver stops and says to unplug the adapter and plug it back in, rather than looking ready while no controller can connect.
+  - **Hearing nothing** beside **running**: the adapter has received nothing at all for 30 s. If a controller won't connect, unplug the adapter and plug it back in.
   - **Pair**: lets a new controller pair for 60 s, as the adapter's own button does. Meanwhile the button reads **Pairing...**, and **Stop** under the mouse: a click ends the pairing early. Starting the driver does not pair: the radio starts on the channel where a controller last connected, so controllers paired before come straight back ([Channels](../gipdongle/README.md#channels)).
 - **Radio:** its channel, address and counts, while the driver runs.
 - **Headphones,** in a framed block of its own beside the logo: sends what Windows plays to every controller's headset jack ([gipdongle's headphones](../gipdongle/README.md#headphones---headphones)). Its two checkboxes are on the first row, the device on the second.
