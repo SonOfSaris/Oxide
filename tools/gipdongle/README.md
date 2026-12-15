@@ -68,14 +68,17 @@ The other gipdongle commands need no administrator rights of their own; only the
    - calibrate the crystal from EFUSE;
    - set the MAC address and BSSID, and the idle time that keeps quiet controllers connected;
    - calibrate the radio;
-   - try 12 channels (2.4 GHz 1/6/11, 5 GHz 36–48 and 149–165), and pick the first one with the highest transmit power from EFUSE, unless a controller last connected on another channel: then start on that one (see [Channels](#channels));
-   - restore normal traffic routing, and start the beacon.
+   - try 12 channels (2.4 GHz 1/6/11, 5 GHz 36–48 and 149–165), as xone does, and settle on the channel where a controller last connected, or else xone's pick, the first one with the highest transmit power from EFUSE;
+   - restore normal traffic routing;
+   - measure how busy each 5 GHz channel is, and move to a quieter one if the channel is busy (see [Channels](#channels));
+   - start the beacon.
 2. **Pairing on for 60 s.** The beacon's pairing flag is set and the LED blinks. The radio stays on its channel; xone also hops channels while pairing, and this driver doesn't (see [Channels](#channels)). gipui does not pair at start; Pair or the adapter's button does.
 3. **Two reader threads.** One reads chip events on bulk IN `0x85`, and one reads received 802.11 frames on bulk IN `0x84`. The main thread handles both and does all the sending:
    - **Pair button** (event `0x04`): turn pairing on.
    - **Association request** addressed to this adapter: give the controller a client slot (WCID), register it with Microsoft's firmware, and answer. xone ignores a repeat request from a controller that already has a slot. gipdongle answers it again, logs it, and starts a fresh session. It also logs a data frame whose slot does not match its sender, then handles it by sender address. Both were added after one run in which a controller connected but never sent a GIP packet; neither has happened since.
    - **Pairing request** (a Microsoft-specific management frame): answer it, then end pairing.
    - **Client lost** (event `0x0e`) or **disassociation:** free the slot. A disassociation counts only if it comes from that controller's address.
+   - **Congestion report** (client command `0x0E`) from a connected controller: logged as `CONGESTION reported by` and counted in the summary (see [Channels](#channels)).
    - **Nonsense:** a frame from a group address can't be real, since no real sender has one, so it is dropped and counted. If 100 or more arrive in 5 s, the log says `RADIO: the adapter is passing on nonsense`, and gipui starts the driver again, which resets the chip. A working radio has none. The summary's `impossible:` count is how many arrived in all.
    - **QoS data from a client:** one or more GIP packets, handled as the next section describes.
    - **Data from a controller with no slot:** it was connected when the driver last stopped without turning it off. The chip still acknowledges its frames, so it would never notice by itself. It is told it is not connected (a disassociation with 802.11's reason 7, at most once a second), so it associates again.
@@ -86,7 +89,48 @@ The other gipdongle commands need no administrator rights of their own; only the
 
 ### Channels
 
-**One channel, remembered.** The radio picks its channel at start and never changes it. The channel where a controller last connects is saved in `%ProgramData%\XboxControllerCustom\radio-channel.txt`, shared by gipui and gipdongle. The next start uses it instead of the chip's own pick.
+**One channel per start: a quiet one, remembered.** The radio picks its channel at start and never changes it while running. The channel where a controller last connects is saved in `%ProgramData%\XboxControllerCustom\radio-channel.txt`, shared by gipui and gipdongle. At start the driver measures how busy each 5 GHz channel is, then:
+- **stays on the saved channel**, since controllers come back there fastest, unless another 5 GHz channel is at least 1 percentage point quieter: then it moves there, and the controllers follow;
+- **without a saved channel**, takes the quietest 5 GHz channel;
+- **never picks 2.4 GHz** (1, 6, 11): Wi-Fi and Bluetooth crowd it, 15–31% busy here.
+
+The log shows the measurement and the choice:
+```
+  channel busy:                    36=1.0% 40=1.4% 44=0.9% 48=0.1% 149=0.8% 153=0.0% 157=0.0% 161=0.1% 165=0.0%
+  chosen channel                   153 (the quietest; controllers follow it there in a few seconds)
+                                   36, where a controller last connected, is 1.0% busy
+```
+
+**Measuring.**
+- **What:** the MAC's channel timers, CH_BUSY (`0x1134`) and CH_IDLE (`0x1130`), in microseconds and cleared when read. With xone's CH_TIME_CFG (`0x015f`) they count carrier sense, NAV and every frame sent or received as busy.
+- **How long:** 250 ms per channel, about 2.5 s per start.
+- **When:** last in the start, after the beacon is on.
+  - **Measured inside the channel set-up** instead, the same channels read 4–21% on one start and 0.1% right after.
+  - **Measured just before the beacon,** the controller associated every 4.6 s and never sent a GIP packet.
+- **A controller that is already searching** may find the adapter in the moment before the survey, lose it while the radio measures, and associate again. It connects about 2.5 s later than it would have.
+- **A searching controller also raises every channel's reading,** by about 2–4 points, so small differences say little. In one start, every channel read 2.4–4.1% while it searched.
+
+**Why: dropouts on a shared channel.** On 2026-12-14 the controller dropped out twice in 2.5 hours of play on channel 44: the chip reported it lost, and it was back about 4 s later. It also sent about 180 congestion reports (below). Measured at the adapter:
+- **Busy share,** 2 s per channel: 44 2–15%, from Wi-Fi nearby; 36 and 40 1–5%; 153, 157 and 165 0.0–0.2%.
+- **The controller lying still,** 2 minutes per channel, alternating: on 44, 6 and then 1 congestion reports; on 157, none either time.
+- **A controller finds an adapter on a new channel with pairing off.** Each time the test moved the radio, the controller was back on the new channel in 7 s. During a sweep it also associated on 161 and on 11 by itself.
+- **Not yet known:** whether the dropouts stop on a quiet channel. Two in 2.5 hours is too rare to show in a short test; the log's `client lost` lines and the summary's congestion count will tell.
+
+**Congestion reports.** A connected controller sends client command `0x0E` with three contention delays, each followed by its limit, all little-endian 16-bit: `70 0e` *d1* `5e 01` *d2* `90 01` *d3* `e8 03 00 00 00 00`, limits 350, 400 and 1000. In every one seen so far, at least one delay is at or over its limit.
+- **Microsoft's driver** (`mt7612US.sys`) names its functions in its debug strings, which is how this was read:
+  - `cmmParserXboxMgmtRspFrame_Normal` takes 16 bytes for `0x0e`;
+  - `cmmFillDrgnRspStatistics` stores the six values. When a delay reaches its limit, it calls `cmCheckContDelayForChnlChange`;
+  - that keeps a moving average of how often this happens. Above a threshold, and not too soon after the last change, it picks a new channel (`cmSelectChannelFromFutureList`) and moves the controllers there (`cmStartChnlChange`).
+- **This driver** logs and counts them; it moves channel only at start.
+
+**Not done yet: moving while running.** Moving without telling the controllers costs each of them about 7 s. Microsoft's driver moves with controllers connected, and its `cmStartChnlChange` shows how:
+- **To each connected controller** it sends client command `0x03` (CHANGE_CHAN_REQ, in xone's list but never sent by xone), 18 bytes after `70 03`:
+  - the radio's 64-bit timer now (read from registers `0x111c` and `0x1120`, likely the beacon clock, in microseconds);
+  - the new channel (1 byte);
+  - the timer value at which to switch, 200 ms ahead;
+  - `00`.
+- **Then** it switches the adapter (`rlmSwitchChannelCCI`).
+- **Not yet known:** the controller's answer, and whether the adapter switches at once or at the given time. None of this has been tried here.
 
 **Why not xone's hopping.** While pairing with no controller connected, xone moves to the next channel every 2 s, so that controllers waiting on another channel are found. But a controller comes back to the adapter on the channel where it last connected, so the hopping leaves controllers on different channels from one start to the next. On 2026-12-10:
 - **The cause:** an earlier pairing scan had left the controller on channel 40. The radio's own pick is channel 36 at every start (36 and 40 tie on EFUSE power, and the first wins).
@@ -94,9 +138,9 @@ The other gipdongle commands need no administrator rights of their own; only the
 - **A gipdongle run** with pairing on hopped to 40, and the controller connected 1 s later. With pairing then off, it reconnected on 40 in 4 s.
 - **Remembered channel set to 44,** where the controller had never been: the radio started on 44, and the controller connected there 18 s after it was switched on, without its pair button, while pairing was on. So controllers do search other channels.
 - **Oxide** then started on 44, with pairing off, and the controller connected and stayed through a play session.
-- **Not tested:** whether a controller finds an adapter on a new channel with pairing off. A remembered channel means it never has to.
+- **Since tested:** a controller does find an adapter on a new channel with pairing off, in about 7 s (see above).
 
-**Other adapters.** The radio answers an association request only if it is addressed to this adapter's address, so a controller paired to another adapter or a console is never taken. While pairing is off, the beacon's pairing flag is off too, and controllers in their own pairing mode pass it by. Other adapters in range are not looked for: the channel choice is EFUSE power only, as in xone. Microsoft's driver, by our [feasibility notes](../../docs/feasibility.md), also moves channel under interference.
+**Other adapters.** The radio answers an association request only if it is addressed to this adapter's address, so a controller paired to another adapter or a console is never taken. While pairing is off, the beacon's pairing flag is off too, and controllers in their own pairing mode pass it by. Other adapters in range are not looked for: the channel choice counts their traffic like any other.
 
 ## The GIP session (Stage 3)
 
@@ -155,7 +199,7 @@ The host always starts with v1; a v2 controller answers with v2 command codes, a
   - It announced itself as 045E:02E4 (firmware 2.3.2385.0) and answered the identify request.
   - Class: `Windows.Xbox.Input.Headset`.
   - Audio formats, capture/render: `09/10` (24 kHz mono mic, 48 kHz stereo headphones) and `09/09` (24 kHz mono both ways).
-- **Unknown:** the controller also sent client command `0x0E` nine times, with 16 bytes that vary. It may be radio statistics; xone ignores it.
+- **The controller also sent client command `0x0E` nine times,** with 16 bytes that vary. These turned out to be congestion reports (see [Channels](#channels)); xone ignores them.
 - **One run before this failed to connect** for an unrelated reason. The chip delivered two 33,784-byte buffers that parse as nothing, and no association request came through. `gipdongle reset` and a fresh run fixed it. Every start now does that reset (see [Starting the firmware](#starting-the-firmware-demo-and-radio)).
 
 ## The headset jack's audio (`--jack-test`)

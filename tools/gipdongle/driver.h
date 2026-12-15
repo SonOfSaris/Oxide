@@ -145,6 +145,9 @@ constexpr uint32_t kMacAddrDw0 = 0x1008, kMacBssidDw0 = 0x1010;
 constexpr uint32_t kMaxLenCfg = 0x1018;
 constexpr uint32_t kAmpduMaxLen20M1S = 0x1030, kAmpduMaxLen20M2S = 0x1034;
 constexpr uint32_t kXifsTimeCfg = 0x1100, kBkoffSlotCfg = 0x1104, kChTimeCfg = 0x110c;
+// Channel timers in microseconds, cleared when read (CH_TIME_CFG 0x015f): busy counts the air as
+// busy (CCA, NAV, EIFS) and every frame sent or received; idle is the rest.
+constexpr uint32_t kChIdle = 0x1130, kChBusy = 0x1134;
 constexpr uint32_t kBeaconTimeCfg = 0x1114;
 // BEACON_TX | TBTT_EN | SYNC_MODE (AP) | TIMER_EN | interval 0x640
 constexpr uint32_t kBeaconTimeOn = (1u << 20) | (1u << 19) | (3u << 17) | (1u << 16) | 0x0640;
@@ -212,6 +215,11 @@ constexpr uint8_t kWlanReserved = 0x70;
 
 // Client commands inside reserved frames (xone_mt76_client_command)
 constexpr uint8_t kClientPairReq = 0x01, kClientPairResp = 0x02, kClientEnableEncryption = 0x10;
+// A controller's congestion report: three contention delays, each followed by its limit (350, 400,
+// 1000 so far). Named after Microsoft's driver, mt7612US.sys, whose cmmFillDrgnRspStatistics reads
+// them and, when one is at or over its limit, runs cmCheckContDelayForChnlChange to move channel.
+constexpr uint8_t kClientContentionDelay = 0x0e;
+constexpr size_t kContentionDelayLen = 2 + 16;
 
 // MCU events (port CPU_RX)
 constexpr uint32_t kEvtButton = 0x04, kEvtChannels = 0x0a, kEvtPacketRx = 0x0c, kEvtCoredump = 0x0d,
@@ -787,6 +795,22 @@ constexpr Channel kChannels[] = {
 };
 constexpr int kNumChannels = int(sizeof kChannels / sizeof kChannels[0]);
 
+// Channel choice at start (see the README's Channels). busy[i] is channel i's busy share in percent,
+// or below 0 if it was not measured; remembered is the index of the channel where a controller last
+// connected, or -1. Stays on the remembered channel, since a controller comes back there fastest,
+// unless a 5 GHz channel is at least kQuieterBy points quieter. Without a remembered channel, the
+// quietest 5 GHz channel. -1 if nothing was measured and nothing is remembered.
+constexpr int kBusyDwellMs = 250;
+constexpr double kQuieterBy = 1.0;
+inline int ChooseChannel(const Channel* ch, const double* busy, int n, int remembered) {
+    int best = -1;
+    for (int i = 0; i < n; ++i)
+        if (ch[i].bandwidth != 0 && busy[i] >= 0 && (best < 0 || busy[i] < busy[best])) best = i;
+    if (remembered < 0) return best;
+    if (best < 0 || busy[remembered] < 0) return remembered;
+    return busy[remembered] - busy[best] >= kQuieterBy ? best : remembered;
+}
+
 const char* GipCommandName(uint8_t cmd) {
     switch (cmd) {
     case 0x01: return "ACKNOWLEDGE";
@@ -818,6 +842,7 @@ const char* ClientCommandName(uint8_t cmd) {
     case 0x07: return "SCAN_CHAN_REQ";
     case 0x08: return "SCAN_CHAN_RESP";
     case kClientEnableEncryption: return "ENABLE_ENCRYPTION";
+    case kClientContentionDelay: return "CONTENTION_DELAY";
     default: return "?";
     }
 }
@@ -1691,7 +1716,7 @@ public:
                Step("idle time", SetIdleTime()) && Step("radio calibration", CalibrateRadio()) &&
                Step("channel choice", InitChannels()) && (Sleep(1000), true) &&  // xone: mandatory delay
                Step("normal traffic routing", SetWowTraffic(kWowToFirmware) && SetWowEnable(false)) &&
-               Step("beacon", SetPairing(false));
+               Step("beacon", SetPairing(false)) && Step("channel survey", SurveyChannels());
     }
 
     // xone_dongle_pairing_handler: beacon flag, LED and a 60 s window (without its channel scan; see Tick).
@@ -1923,6 +1948,8 @@ public:
                nonsense_);
         if (notConnectedSent_) printf("  controllers told they are not connected: %d times\n", notConnectedSent_);
         if (lostEmpty_) printf("  client-lost reports for slots with no client: %d\n", lostEmpty_);
+        if (congestion_)
+            printf("  congestion reports from controllers: %d, %d of them over the limit\n", congestion_, congestionOver_);
         for (const auto& kv : otherEvents_) printf("  other events of type 0x%02X: %d\n", kv.first, kv.second);
     }
 
@@ -2118,6 +2145,20 @@ private:
         return true;
     }
 
+    // The channel's busy share over kBusyDwellMs, in percent: see kChBusy.
+    bool MeasureBusy(const Channel& c, double* pct) {
+        Channel m = c;
+        m.scan = false;
+        uint32_t busy = 0, idle = 0;
+        if (!SwitchChannel(m)) return false;
+        Sleep(20);
+        if (!d_.Read(kChBusy, &busy) || !d_.Read(kChIdle, &idle)) return false;  // reading clears them
+        Sleep(kBusyDwellMs);
+        if (!d_.Read(kChBusy, &busy) || !d_.Read(kChIdle, &idle) || busy + idle == 0) return false;
+        *pct = 100.0 * busy / (double(busy) + double(idle));
+        return true;
+    }
+
     bool InitChannels() {
         if (!d_.Write(kRxFiltrCfg, kRxFilterPairing)) return false;
         memcpy(channels_, kChannels, sizeof channels_);
@@ -2134,31 +2175,64 @@ private:
         }
         printf("\n");
         if (current_ < 0) current_ = kNumChannels - 1;
-        const int pick = current_;
+        pick_ = current_;
         savedChannel_ = LoadSavedChannel();
         for (int i = 0; i < kNumChannels; ++i)
             if (savedChannel_ && channels_[i].index == savedChannel_) current_ = i;
-        if (current_ != pick)
-            printf("  %-32s %u (where a controller last connected; the chip's own pick is %u)\n", "chosen channel",
-                   channels_[current_].index, channels_[pick].index);
-        else
-            printf("  %-32s %u\n", "chosen channel", channels_[current_].index);
-        Channel& c = channels_[current_];
         if (!d_.Write(kRxFiltrCfg, kRxFilterNormal)) return false;
+        return TuneTo(current_);
+    }
+
+    // xone's last steps of xone_mt76_init_channels: settle on channel i and tell the firmware the
+    // candidates: 1, that channel, then the other 11.
+    bool TuneTo(int i) {
+        current_ = i;
+        Channel& c = channels_[i];
         c.scan = true;
         if (!SwitchChannel(c) || !d_.SetPowerMode(kRadioOff)) return false;
         Sleep(50);
         if (!d_.SetPowerMode(kRadioOn)) return false;
         c.scan = false;
         if (!SwitchChannel(c)) return false;
-        // Candidates: 1, the chosen channel, then the other 11.
         std::vector<uint8_t> p;
         Put32(&p, 1);
         Put32(&p, c.index);
         Put32(&p, uint32_t(kNumChannels - 1));
-        for (int i = 0; i < kNumChannels; ++i)
-            if (channels_[i].index != c.index) Put32(&p, channels_[i].index);
+        for (int k = 0; k < kNumChannels; ++k)
+            if (channels_[k].index != c.index) Put32(&p, channels_[k].index);
         return SendMs(kMsSetChanCandidates, p.data(), p.size());
+    }
+
+    // Last step of the start: how busy the 5 GHz channels are, and the remembered one if it is a
+    // 2.4 GHz one; then stay or move (ChooseChannel). Measured only once the radio is fully up: during
+    // InitChannels the readings jumped to 4-20% on channels that read 0.1% just after. Done before the
+    // beacon instead, the controller associated every 4.6 s and never sent a GIP packet (2026-12-14).
+    bool SurveyChannels() {
+        int remembered = -1;
+        for (int i = 0; i < kNumChannels; ++i)
+            if (savedChannel_ && channels_[i].index == savedChannel_) remembered = i;
+        double busy[kNumChannels];
+        printf("  %-32s", "channel busy:");
+        for (int i = 0; i < kNumChannels; ++i) {
+            busy[i] = -1;
+            if (channels_[i].bandwidth == 0 && i != remembered) continue;
+            if (MeasureBusy(channels_[i], &busy[i]))
+                printf(" %u=%.1f%%", channels_[i].index, busy[i]);
+            else
+                printf(" %u=?", channels_[i].index);
+        }
+        printf("\n");
+        const int choice = ChooseChannel(channels_, busy, kNumChannels, remembered);
+        const int next = choice >= 0 ? choice : pick_;
+        const char* why = choice < 0 ? "the chip's own pick"
+                          : choice == remembered ? "where a controller last connected"
+                          : remembered < 0 ? "the quietest"
+                                           : "the quietest; controllers follow it there in a few seconds";
+        printf("  %-32s %u (%s)\n", "chosen channel", channels_[next].index, why);
+        if (remembered >= 0 && next != remembered)
+            printf("  %-32s %u, where a controller last connected, is %.1f%% busy\n", "", channels_[remembered].index,
+                   busy[remembered]);
+        return TuneTo(next);  // also when staying: the survey left the radio elsewhere
     }
 
     bool SetWowTraffic(uint32_t traffic) {
@@ -2255,6 +2329,23 @@ private:
         c.connectedAt = GetTickCount64();
         clients_[uint8_t(wcid)] = c;
         if (!again) ++associations_;
+    }
+
+    // A connected controller reports that it waits too long for the air to clear (kClientContentionDelay):
+    // three delays, each followed by its limit. Seen in bursts on a channel shared with Wi-Fi.
+    void CongestionReport(const uint8_t* addr, const uint8_t* p) {
+        uint16_t delay[3], limit[3];
+        bool over = false;
+        for (int i = 0; i < 3; ++i) {
+            delay[i] = gip::Rd16(p + 4 * i);
+            limit[i] = gip::Rd16(p + 4 * i + 2);
+            over |= limit[i] && delay[i] >= limit[i];
+        }
+        ++congestion_;
+        if (over) ++congestionOver_;
+        printf("  %s CONGESTION reported by %s: contention delays %u/%u %u/%u %u/%u%s\n", Now().c_str(),
+               MacText(addr).c_str(), delay[0], limit[0], delay[1], limit[1], delay[2], limit[2],
+               over ? ", over the limit" : "");
     }
 
     bool IsClient(const uint8_t* addr) const {
@@ -2385,6 +2476,10 @@ private:
                 return PairClient(addr2);
             }
             if (body[1] == kClientEnableEncryption && wcid) return EnableEncryption(wcid);
+            if (body[1] == kClientContentionDelay && bodyLen >= kContentionDelayLen) {
+                if (IsClient(addr2)) CongestionReport(addr2, body + 2);
+                return;
+            }
             printf("  %s client command 0x%02X %s from %s (wcid %u): %s\n", Now().c_str(), body[1],
                    ClientCommandName(body[1]), MacText(addr2).c_str(), wcid,
                    Hex(body, bodyLen > 24 ? 24 : bodyLen).c_str());
@@ -3725,11 +3820,13 @@ private:
     int rumblesForwarded_ = 0, padsCreated_ = 0;
     ULONGLONG pairingEnds_ = 0;
     int savedChannel_ = 0;  // radio-channel.txt as read at start or last written
+    int pick_ = 0;          // xone's choice: the first channel with the highest power
     std::map<uint8_t, Client> clients_;  // by wcid
     std::map<uint8_t, int> gipCounts_;
     std::map<std::pair<uint8_t, uint8_t>, int> subCounts_;  // (expansion index, command) -> packets
     std::map<uint32_t, int> otherEvents_;
     int associations_ = 0, encrypted_ = 0, otherFrames_ = 0, truncated_ = 0, lostEmpty_ = 0;
+    int congestion_ = 0, congestionOver_ = 0;  // see CongestionReport
     // NonsenseCheck: frames from a group address, in all and in this window
     static constexpr ULONGLONG kNonsenseWindowMs = 5000;
     static constexpr int kNonsenseLimit = 100;
