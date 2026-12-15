@@ -78,7 +78,8 @@ The other gipdongle commands need no administrator rights of their own; only the
    - **Association request** addressed to this adapter: give the controller a client slot (WCID), register it with Microsoft's firmware, and answer. xone ignores a repeat request from a controller that already has a slot. gipdongle answers it again, logs it, and starts a fresh session. It also logs a data frame whose slot does not match its sender, then handles it by sender address. Both were added after one run in which a controller connected but never sent a GIP packet; neither has happened since.
    - **Pairing request** (a Microsoft-specific management frame): answer it, then end pairing.
    - **Client lost** (event `0x0e`) or **disassociation:** free the slot. A disassociation counts only if it comes from that controller's address.
-   - **Congestion report** (client command `0x0E`) from a connected controller: logged as `CONGESTION reported by` and counted in the summary (see [Channels](#channels)).
+   - **Congestion report** (client command `0x0E`) from a connected controller: logged as `CONGESTION reported by` and counted in the summary. Three over their limits within 30 s move the radio to another channel (see [Channels](#channels)).
+   - **Channel move answer** (client command `0x04`): logged as `channel move accepted by`; the new channel is saved for the next start.
    - **Nonsense:** a frame from a group address can't be real, since no real sender has one, so it is dropped and counted. If 100 or more arrive in 5 s, the log says `RADIO: the adapter is passing on nonsense`, and gipui starts the driver again, which resets the chip. A working radio has none. The summary's `impossible:` count is how many arrived in all.
    - **QoS data from a client:** one or more GIP packets, handled as the next section describes.
    - **Data from a controller with no slot:** it was connected when the driver last stopped without turning it off. The chip still acknowledges its frames, so it would never notice by itself. It is told it is not connected (a disassociation with 802.11's reason 7, at most once a second), so it associates again.
@@ -89,7 +90,7 @@ The other gipdongle commands need no administrator rights of their own; only the
 
 ### Channels
 
-**One channel per start: a quiet one, remembered.** The radio picks its channel at start and never changes it while running. The channel where a controller last connects is saved in `%ProgramData%\XboxControllerCustom\radio-channel.txt`, shared by gipui and gipdongle. At start the driver measures how busy each 5 GHz channel is, then:
+**A quiet channel, remembered.** The radio picks its channel at start, and while running moves only when controllers report congestion (see [Moving while running](#moving-while-running)). The channel where a controller last connects is saved in `%ProgramData%\XboxControllerCustom\radio-channel.txt`, shared by gipui and gipdongle. At start the driver measures how busy each 5 GHz channel is, then:
 - **stays on the saved channel**, since controllers come back there fastest, unless another 5 GHz channel is at least 1 percentage point quieter: then it moves there, and the controllers follow;
 - **without a saved channel**, takes the quietest 5 GHz channel;
 - **never picks 2.4 GHz** (1, 6, 11): Wi-Fi and Bluetooth crowd it, 15–31% busy here.
@@ -121,16 +122,41 @@ The log shows the measurement and the choice:
   - `cmmParserXboxMgmtRspFrame_Normal` takes 16 bytes for `0x0e`;
   - `cmmFillDrgnRspStatistics` stores the six values. When a delay reaches its limit, it calls `cmCheckContDelayForChnlChange`;
   - that keeps a moving average of how often this happens. Above a threshold, and not too soon after the last change, it picks a new channel (`cmSelectChannelFromFutureList`) and moves the controllers there (`cmStartChnlChange`).
-- **This driver** logs and counts them; it moves channel only at start.
+- **This driver** logs and counts them, and moves channel when they pile up (below).
 
-**Not done yet: moving while running.** Moving without telling the controllers costs each of them about 7 s. Microsoft's driver moves with controllers connected, and its `cmStartChnlChange` shows how:
-- **To each connected controller** it sends client command `0x03` (CHANGE_CHAN_REQ, in xone's list but never sent by xone), 18 bytes after `70 03`:
-  - the radio's 64-bit timer now (read from registers `0x111c` and `0x1120`, likely the beacon clock, in microseconds);
-  - the new channel (1 byte);
-  - the timer value at which to switch, 200 ms ahead;
+#### Moving while running
+
+Controllers stay connected through a move: they are told the new channel and a moment to switch, and the adapter switches at the same moment.
+
+**When.** Three over-limit congestion reports within 30 s, from any controller, and at least 30 s since the last move or the start.
+- **Microsoft's own rule** (`cmCheckContDelayForChnlChange`) wouldn't fire here:
+  - each over-limit report scores min(1, 64 ms ÷ the time since the last one);
+  - it moves once the moving average (the first 32 reports averaged, then weighted 31/32 to the old) passes 0.5, at least 10 s apart.
+- **That needs reports about every 64 ms.** This controller has never sent them faster than about every 100 ms, and only in short bursts. Microsoft's driver may ask for more (`Stat-Frame-Cont Req`); this one doesn't.
+
+**Where.** A 5 GHz channel other than the current one, preferring, in order:
+1. one in a block (36–48, 149–161, 165) that no channel was left from for congestion in the last 10 minutes;
+2. one outside the current channel's block, since one Wi-Fi network can span a block;
+3. the quietest at the start survey.
+
+**How,** from Microsoft's `cmStartChnlChange`:
+- **To each controller,** client command `0x03` (CHANGE_CHAN_REQ), 18 bytes after `70 03`:
+  - the beacon clock now (TSF, 64-bit microseconds, registers `0x111c` and `0x1120`);
+  - the new channel;
+  - the clock time to switch at, 200 ms ahead;
   - `00`.
-- **Then** it switches the adapter (`rlmSwitchChannelCCI`).
-- **Not yet known:** the controller's answer, and whether the adapter switches at once or at the given time. None of this has been tried here.
+- **The controller answers** at once with client command `0x04` (CHANGE_CHAN_RESP): `70 04`, status (0), the channel, and the switch time's low 32 bits.
+- **The adapter** gets the firmware's usual channel switch command with Microsoft's timed-switch fields, which xone leaves empty: byte 7 = `0x02`, bytes 8–11 the clock now (low 32 bits), bytes 12–15 the delay in microseconds. The chip reports event `0x0F` at the switch.
+- **The beacon** names the new channel 300 ms after the request.
+
+**In the log:** `MOVING from channel 44 to 153 (3 congestion reports in 30 s)`, then `channel move accepted by …`. The summary counts the moves.
+
+**Checked on 2026-12-14** with the 1697 lying still, 6 moves:
+- 3 sent by a test program, and 3 through the driver's own code, two of them set off by fake congestion reports;
+- every one was accepted within 12 ms, with no client lost and no reconnection, and the controller's input carried on on the new channel;
+- a move without telling it costs about 7 s.
+
+**Not yet seen:** a move set off by real congestion in play, several controllers at once, and the headset jack's audio during a move.
 
 **Why not xone's hopping.** While pairing with no controller connected, xone moves to the next channel every 2 s, so that controllers waiting on another channel are found. But a controller comes back to the adapter on the channel where it last connected, so the hopping leaves controllers on different channels from one start to the next. On 2026-12-10:
 - **The cause:** an earlier pairing scan had left the controller on channel 40. The radio's own pick is channel 36 at every start (36 and 40 tie on EFUSE power, and the first wins).

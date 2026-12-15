@@ -148,6 +148,7 @@ constexpr uint32_t kXifsTimeCfg = 0x1100, kBkoffSlotCfg = 0x1104, kChTimeCfg = 0
 // Channel timers in microseconds, cleared when read (CH_TIME_CFG 0x015f): busy counts the air as
 // busy (CCA, NAV, EIFS) and every frame sent or received; idle is the rest.
 constexpr uint32_t kChIdle = 0x1130, kChBusy = 0x1134;
+constexpr uint32_t kTsfLow = 0x111c, kTsfHigh = 0x1120;  // the beacon clock (TSF), microseconds
 constexpr uint32_t kBeaconTimeCfg = 0x1114;
 // BEACON_TX | TBTT_EN | SYNC_MODE (AP) | TIMER_EN | interval 0x640
 constexpr uint32_t kBeaconTimeOn = (1u << 20) | (1u << 19) | (3u << 17) | (1u << 16) | 0x0640;
@@ -220,10 +221,15 @@ constexpr uint8_t kClientPairReq = 0x01, kClientPairResp = 0x02, kClientEnableEn
 // them and, when one is at or over its limit, runs cmCheckContDelayForChnlChange to move channel.
 constexpr uint8_t kClientContentionDelay = 0x0e;
 constexpr size_t kContentionDelayLen = 2 + 16;
+// Moving channel with controllers connected, as Microsoft's cmStartChnlChange does: CHANGE_CHAN_REQ to
+// each, with the beacon clock now, the new channel and the clock time to switch at; the controller
+// answers CHANGE_CHAN_RESP (status, channel, that time's low 32 bits).
+constexpr uint8_t kClientChangeChanReq = 0x03, kClientChangeChanResp = 0x04;
+constexpr uint32_t kMoveDelayUs = 200000;  // Microsoft's
 
 // MCU events (port CPU_RX)
 constexpr uint32_t kEvtButton = 0x04, kEvtChannels = 0x0a, kEvtPacketRx = 0x0c, kEvtCoredump = 0x0d,
-                   kEvtClientLost = 0x0e;
+                   kEvtClientLost = 0x0e, kEvtSwitchDone = 0x0f;  // 0x0f: at a timed switch (MoveChannel)
 
 // Sending GIP over the radio (xone_dongle_prep_packet)
 constexpr uint16_t kFcFromDs = 0x0200;
@@ -809,6 +815,51 @@ inline int ChooseChannel(const Channel* ch, const double* busy, int n, int remem
     if (remembered < 0) return best;
     if (best < 0 || busy[remembered] < 0) return remembered;
     return busy[remembered] - busy[best] >= kQuieterBy ? best : remembered;
+}
+
+// Moving while running (see the README's Channels). Time to move: kCongestionReports over-limit
+// congestion reports within kCongestionWindowMs, and kMoveGapMs since the last move or the start.
+constexpr int kCongestionReports = 3;
+constexpr ULONGLONG kCongestionWindowMs = 30000, kMoveGapMs = 30000, kLeftForMs = 600000;
+inline bool TimeToMove(const std::deque<ULONGLONG>& overReports, ULONGLONG now, ULONGLONG lastMove) {
+    int recent = 0;
+    for (ULONGLONG t : overReports)
+        if (now - t < kCongestionWindowMs) ++recent;
+    return recent >= kCongestionReports && now - lastMove >= kMoveGapMs;
+}
+
+// The block of 5 GHz channels one Wi-Fi network may span: 36-48, 149-161, 165. -1 for 2.4 GHz.
+inline int ChannelBlock(uint8_t channel) {
+    if (channel < 36) return -1;
+    return channel <= 48 ? 0 : channel <= 161 ? 1 : 2;
+}
+
+// Where to move: a 5 GHz channel other than the current one, preferring, in order, one whose block
+// nothing was left from for congestion within kLeftForMs, one outside the current channel's block,
+// and the quietest at the start survey (busy below 0: not measured, last). If every block was left
+// from recently: a channel never left, else the one left longest ago. -1 if there is none.
+inline int ChooseMoveTarget(const Channel* ch, const double* busy, const ULONGLONG* leftAt, int n, int current,
+                            ULONGLONG now) {
+    auto recentlyLeft = [&](int block) {
+        for (int k = 0; k < n; ++k)
+            if (leftAt[k] && now - leftAt[k] < kLeftForMs && ChannelBlock(ch[k].index) == block) return true;
+        return false;
+    };
+    const int here = ChannelBlock(ch[current].index);
+    int best = -1;
+    double bestKey[3] = {};
+    for (int i = 0; i < n; ++i) {
+        if (ch[i].bandwidth == 0 || i == current) continue;
+        const int block = ChannelBlock(ch[i].index);
+        const bool recent = recentlyLeft(block);
+        const double quiet = busy[i] < 0 ? 1e9 : busy[i];
+        const double key[3] = {recent ? 1.0 : 0.0, recent ? double(leftAt[i]) : block == here ? 1.0 : 0.0, quiet};
+        if (best < 0 || std::lexicographical_compare(key, key + 3, bestKey, bestKey + 3)) {
+            best = i;
+            memcpy(bestKey, key, sizeof key);
+        }
+    }
+    return best;
 }
 
 const char* GipCommandName(uint8_t cmd) {
@@ -1744,6 +1795,10 @@ public:
         for (auto& kv : clients_) RumbleStep(kv.first, kv.second, now);
         if (jackTest_ || headphones_ || AudioActive()) JackTick();
         if (pairing_ && now >= pairingEnds_) TogglePairing(false);
+        if (beaconDue_ && now >= beaconDue_) {  // the move is done: the beacon names the new channel
+            beaconDue_ = 0;
+            if (!WriteBeacon(pairing_)) printf("  %s beacon for channel %u FAILED: %s\n", Now().c_str(), channels_[current_].index, Err().c_str());
+        }
         FollowPadDevice();
         NonsenseCheck(now);
         HearingCheck(now);
@@ -1822,7 +1877,8 @@ public:
         default:
             if (++otherEvents_[evt] <= 3)
                 printf("  %s EVENT: type 0x%02X %s (%zu bytes): %s\n", Now().c_str(), evt,
-                       evt == kEvtChannels ? "CHANNELS" : evt == kEvtCoredump ? "COREDUMP (firmware crash)" : "",
+                       evt == kEvtChannels ? "CHANNELS" : evt == kEvtCoredump ? "COREDUMP (firmware crash)"
+                       : evt == kEvtSwitchDone ? "SWITCH DONE (a timed channel switch)" : "",
                        len, Hex(body, len > 32 ? 32 : len).c_str());
         }
     }
@@ -1950,6 +2006,9 @@ public:
         if (lostEmpty_) printf("  client-lost reports for slots with no client: %d\n", lostEmpty_);
         if (congestion_)
             printf("  congestion reports from controllers: %d, %d of them over the limit\n", congestion_, congestionOver_);
+        if (moveAttempts_)
+            printf("  channel moves while running: %d of %d tried, accepted by controllers %d times\n", moves_,
+                   moveAttempts_, moveConfirms_);
         for (const auto& kv : otherEvents_) printf("  other events of type 0x%02X: %d\n", kv.first, kv.second);
     }
 
@@ -2117,11 +2176,18 @@ private:
                d_.Write(kMacSysCtrl, kMacSysEnableRx | kMacSysEnableTx);
     }
 
-    bool SwitchChannel(const Channel& c) {
+    // With delayUs, the firmware switches that long after tsfNow (the beacon clock's low 32 bits), as
+    // Microsoft's rlmSwitchChannelOperation_FwOffload asks it to; xone leaves bytes 6-15 empty.
+    bool SwitchChannel(const Channel& c, uint32_t tsfNow = 0, uint32_t delayUs = 0) {
         uint8_t msg[20] = {};
         msg[0] = c.index;
         msg[4] = 0x01;  // TX and RX stream 1 (le16 0x0101)
         msg[5] = 0x01;
+        if (delayUs) {
+            msg[7] = 0x02;  // timed switch
+            for (int i = 0; i < 4; ++i) msg[8 + i] = uint8_t(tsfNow >> (8 * i));
+            for (int i = 0; i < 4; ++i) msg[12 + i] = uint8_t(delayUs >> (8 * i));
+        }
         msg[16] = c.bandwidth;
         msg[17] = c.power;
         msg[18] = uint8_t(c.scan ? 1 : 0);
@@ -2222,6 +2288,8 @@ private:
                 printf(" %u=?", channels_[i].index);
         }
         printf("\n");
+        memcpy(surveyBusy_, busy, sizeof surveyBusy_);
+        lastMove_ = GetTickCount64();
         const int choice = ChooseChannel(channels_, busy, kNumChannels, remembered);
         const int next = choice >= 0 ? choice : pick_;
         const char* why = choice < 0 ? "the chip's own pick"
@@ -2346,6 +2414,90 @@ private:
         printf("  %s CONGESTION reported by %s: contention delays %u/%u %u/%u %u/%u%s\n", Now().c_str(),
                MacText(addr).c_str(), delay[0], limit[0], delay[1], limit[1], delay[2], limit[2],
                over ? ", over the limit" : "");
+        if (!over) return;
+        const ULONGLONG now = GetTickCount64();
+        overReports_.push_back(now);
+        while (!overReports_.empty() && now - overReports_.front() >= kCongestionWindowMs) overReports_.pop_front();
+        if (!TimeToMove(overReports_, now, lastMove_)) return;
+        const int to = ChooseMoveTarget(channels_, surveyBusy_, leftAt_, kNumChannels, current_, now);
+        if (to >= 0) MoveChannel(to, std::to_string(overReports_.size()) + " congestion reports in 30 s");
+    }
+
+    // The beacon clock (TSF), read low, high, low again in case the low half wrapped in between.
+    bool ReadTsf(uint64_t* tsf) {
+        uint32_t lo1 = 0, hi1 = 0, lo2 = 0, hi2 = 0;
+        if (!d_.Read(kTsfLow, &lo1) || !d_.Read(kTsfHigh, &hi1) || !d_.Read(kTsfLow, &lo2) || !d_.Read(kTsfHigh, &hi2))
+            return false;
+        *tsf = hi1 == hi2 || lo2 < lo1 ? (uint64_t(hi2) << 32) | lo2 : (uint64_t(hi1) << 32) | lo1;
+        return true;
+    }
+
+    // Moves the radio with the controllers connected: CHANGE_CHAN_REQ to each, then the firmware's timed
+    // switch to the same clock time, kMoveDelayUs ahead. The beacon follows in Tick. A controller that
+    // misses it loses the adapter and finds it on the new channel in about 7 s.
+    bool MoveChannel(int to, const std::string& why) {
+        const ULONGLONG now = GetTickCount64();
+        ++moveAttempts_;
+        lastMove_ = now;  // a failed attempt waits too
+        overReports_.clear();
+        const int from = current_;
+        uint64_t tsf = 0;
+        if (!ReadTsf(&tsf)) {
+            printf("  %s MOVE from channel %u to %u (%s) FAILED: the clock could not be read: %s\n", Now().c_str(),
+                   channels_[from].index, channels_[to].index, why.c_str(), Err().c_str());
+            return false;
+        }
+        const uint64_t at = tsf + kMoveDelayUs;
+        printf("  %s MOVING from channel %u to %u (%s): everyone switches in %u ms\n", Now().c_str(),
+               channels_[from].index, channels_[to].index, why.c_str(), kMoveDelayUs / 1000);
+        for (auto& kv : clients_)
+            if (!SendChangeChannel(kv.first, kv.second, tsf, channels_[to].index, at))
+                printf("  %s   telling wcid %u FAILED: %s\n", Now().c_str(), kv.first, Err().c_str());
+        uint64_t later = 0;
+        Channel c = channels_[to];
+        c.scan = false;
+        if (!ReadTsf(&later) || at <= later || !SwitchChannel(c, uint32_t(later), uint32_t(at - later))) {
+            printf("  %s   switching the radio FAILED: %s\n", Now().c_str(), Err().c_str());
+            return false;
+        }
+        current_ = to;
+        leftAt_[from] = now;
+        beaconDue_ = now + kMoveDelayUs / 1000 + 100;
+        ++moves_;
+        return true;
+    }
+
+    bool SendChangeChannel(uint8_t wcid, Client& c, uint64_t now, uint8_t channel, uint64_t at) {
+        uint8_t body[18] = {};
+        for (int i = 0; i < 8; ++i) body[i] = uint8_t(now >> (8 * i));
+        body[8] = channel;
+        for (int i = 0; i < 8; ++i) body[9 + i] = uint8_t(at >> (8 * i));
+        std::vector<uint8_t> p;
+        const uint8_t info[8] = {0x00, 0x00, 0x00, uint8_t(wcid - 1), 0x00, 0x00, 0x00, 0x00};
+        PutBytes(&p, info, sizeof info);
+        PutTxwi(&p, kTxwiFlagsMpduDensity4, kTxwiAckReq, uint8_t(wcid - 1), uint16_t(24 + 2 + sizeof body));
+        PutHeader(&p, kFcReserved, c.addr.data(), addr_.data(), addr_.data());
+        Put8(&p, kWlanReserved);
+        Put8(&p, kClientChangeChanReq);
+        PutBytes(&p, body, sizeof body);
+        return d_.SendCommand(0, p);
+    }
+
+    // CHANGE_CHAN_RESP: the controller accepts the move (status 0) to the channel named. It answers at
+    // once, before the switch; the chip's event 0x0F marks the switch itself.
+    void MoveConfirmed(const uint8_t* addr, const uint8_t* body, size_t len) {
+        const uint8_t status = body[2], channel = body[3];
+        const bool ok = status == 0 && channel == channels_[current_].index;
+        printf("  %s channel move %s by %s: channel %u, status %u\n", Now().c_str(), ok ? "accepted" : "NOT accepted",
+               MacText(addr).c_str(), channel, status);
+        (void)len;
+        if (!ok) return;
+        ++moveConfirms_;
+        if (savedChannel_ != channel) {
+            savedChannel_ = channel;
+            printf("  %s channel %u %s\n", Now().c_str(), channel,
+                   SaveChannel(channel) ? "remembered for the next start" : "could not be saved for the next start");
+        }
     }
 
     bool IsClient(const uint8_t* addr) const {
@@ -2478,6 +2630,10 @@ private:
             if (body[1] == kClientEnableEncryption && wcid) return EnableEncryption(wcid);
             if (body[1] == kClientContentionDelay && bodyLen >= kContentionDelayLen) {
                 if (IsClient(addr2)) CongestionReport(addr2, body + 2);
+                return;
+            }
+            if (body[1] == kClientChangeChanResp && bodyLen >= 4) {
+                if (IsClient(addr2)) MoveConfirmed(addr2, body, bodyLen);
                 return;
             }
             printf("  %s client command 0x%02X %s from %s (wcid %u): %s\n", Now().c_str(), body[1],
@@ -3827,6 +3983,11 @@ private:
     std::map<uint32_t, int> otherEvents_;
     int associations_ = 0, encrypted_ = 0, otherFrames_ = 0, truncated_ = 0, lostEmpty_ = 0;
     int congestion_ = 0, congestionOver_ = 0;  // see CongestionReport
+    std::deque<ULONGLONG> overReports_;         // over-limit congestion reports in the last kCongestionWindowMs
+    double surveyBusy_[kNumChannels] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};  // SurveyChannels
+    ULONGLONG leftAt_[kNumChannels] = {};       // when MoveChannel left each channel
+    ULONGLONG lastMove_ = 0, beaconDue_ = 0;
+    int moveAttempts_ = 0, moves_ = 0, moveConfirms_ = 0;
     // NonsenseCheck: frames from a group address, in all and in this window
     static constexpr ULONGLONG kNonsenseWindowMs = 5000;
     static constexpr int kNonsenseLimit = 100;
