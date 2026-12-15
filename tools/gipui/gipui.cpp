@@ -204,6 +204,11 @@ public:
 
     ~DriverHost() {
         RequestStop(false);
+        Join();
+    }
+
+    // Waits for a stopped driver's thread to end.
+    void Join() {
         if (thread_.joinable()) thread_.join();
     }
 
@@ -304,8 +309,8 @@ private:
     }
 
     void Run(Options o) {
-        // The virtual pad DLL uses COM. COM is deliberately never uninitialized on
-        // this thread: the DLL keeps COM objects alive after RemoveController.
+        // The virtual pad DLL uses COM, in the process's multithreaded
+        // apartment, which wWinMain keeps for as long as Oxide runs.
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         // A radio that passes on nonsense (Radio::RadioBroken) is started again,
         // which resets the chip; twice in a row at most.
@@ -3478,6 +3483,14 @@ void ShowMainTitle(bool drawn) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     if (OpenRunningOne()) return 0;
+    // Windows' virtual pad DLL connects once per process to XboxGipSvc, over
+    // COM, and the service keeps the pads' parent device for as long as that
+    // connection lives. The connection belongs to the multithreaded apartment,
+    // which ended with the driver thread on Stop: the parent device went with
+    // it, and pads made after Start had none, so games saw nothing
+    // (2026-12-14). Holding the apartment keeps the connection.
+    CO_MTA_USAGE_COOKIE mta = nullptr;
+    CoIncrementMTAUsage(&mta);
     g_log.Start();
     printf("gipui: elevated=%s\n", gip::IsElevated() ? "yes" : "no");
     KeepProcessResponsive();  // it drives the controllers even when minimized
@@ -3574,5 +3587,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     UnregisterClassW(L"gipui-log", inst);
     UnregisterClassW(L"gipui", inst);
     if (stuck) TerminateProcess(GetCurrentProcess(), 1);  // skips joining the stuck thread
+    // The virtual pad DLL is unloaded while COM still runs, so that its cleanup
+    // can close the connection to XboxGipSvc. Left to the end of the process,
+    // that cleanup crashed on every quit (2026-12-14).
+    g_driver.Join();
+    while (HMODULE m = GetModuleHandleW(L"xboxgipsynthetic.dll"))
+        if (!FreeLibrary(m)) break;
+    CoDecrementMTAUsage(mta);
     return 0;
 }

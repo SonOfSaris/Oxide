@@ -68,6 +68,8 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 - **Keep:** keeps the slot's virtual pad while its controller is off, so games keep its player number.
 - **Unplug:** takes the controller out of the slot.
 - **Recreate pads in slot order:** removes every pad and creates them again in slot order, so XInput's player numbers follow the slots.
+- **Pads after Stop and Start:** Windows' pad library talks to its service over COM, and the pads' parent device lasts only as long as that connection. Oxide keeps COM running for as long as Oxide runs. Before, COM ended with the driver thread on Stop, the parent device went with it, and every pad made after Start was invisible to every game (14 December 2026). On quitting, Oxide unloads that library while COM still runs; left to the end, its cleanup crashed on every quit since 5 December.
+  - **Not yet seen:** whether a clean quit also removes the parent device at once. A crashed Oxide's device stayed behind, and the next Oxide used it without trouble.
 - **An old pad in the way:** if a program still holds a pad from before, many games can't see the new ones. The driver notices and frees it, which takes a few seconds; the line above the slots says so. If it can't, the line turns into a warning and the log lists the programs to close ([why](../gipdongle/README.md#pads-only-some-games-see)).
 
 **Controllers:** a 2 × 2 grid of large live drawings. It holds the connected controllers first, then the remembered ones, which are dimmed. **Customize** opens a dialog with three tabs:
