@@ -153,7 +153,7 @@ Each stage ends with something you can see, feel or measure. Each stage can be u
   - Controllers are assigned to slots by radio address, by drag and drop in gipui or automatically to the first free slot.
   - A slot can keep its pad while its controller is off, so games keep its player number.
   - Pads can be re-created in slot order, so XInput's player numbers follow the slots.
-- **Input:** each GIP input report goes to `SendReport` byte for byte, after the controller's deadzones.
+- **Input:** each GIP input report goes to `SendReport` after the controller's deadzones, with the triggers scaled from 0–1023 to the pad's 0–65535.
 - **Rumble:** game rumble comes back through the pad's callback and goes over the radio, at most every 10 ms per controller.
 - **Played:** a two-player session in a game worked throughout, including random disconnects and reconnects. gipui matched each slot to its XInput player from the live state.
 - **Found:** removing and creating virtual pads quickly (about 20 of each in ten seconds) once left Windows' `CreateController` hanging for good. Swapping slots now keeps both pads, and gipui names a hung call and exits without waiting for it.

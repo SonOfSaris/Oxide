@@ -947,7 +947,8 @@ void PipeReader(WINUSB_INTERFACE_HANDLE usb, UCHAR pipe, ULONG bufLen, std::atom
 // ---------------------------------------------------------------------------
 // Stage 4: Windows' built-in virtual Xbox controller (xboxgipsynthetic.dll).
 // The exports and the callback's arguments were worked out in tools/gipvpad.
-// Its gamepad report is the GIP input report, byte for byte; game rumble comes
+// Its gamepad report is the GIP input report, except that it takes the
+// triggers as 0-65535 (see PadReport); game rumble comes
 // back through a callback as a GIP-style rumble payload.
 // ---------------------------------------------------------------------------
 
@@ -974,6 +975,23 @@ struct Synthetic {
         send = reinterpret_cast<SendFn>(proc("SyntheticController_SendReport"));
         registerCallback = reinterpret_cast<RegisterFn>(proc("SyntheticController_RegisterReportCallback"));
         return create && connect && disconnect && remove && send && registerCallback;
+    }
+};
+
+// The virtual pad's gamepad report for a GIP input report. The pad takes each
+// trigger as 0-65535, where a controller sends 0-1023: XInput passes on the
+// top 8 bits, so a trigger sent as it comes reached games as at most 3 of 255
+// (2026-12-14). The buttons and sticks are the same in both.
+struct PadReport {
+    uint8_t bytes[14];
+    explicit PadReport(const uint8_t* gip) {
+        memcpy(bytes, gip, sizeof bytes);
+        for (int at : {2, 4}) {
+            const uint32_t v = std::min<uint32_t>(gip::Rd16(gip + at), 1023);
+            const uint32_t wide = (v * 65535 + 511) / 1023;
+            bytes[at] = uint8_t(wide);
+            bytes[at + 1] = uint8_t(wide >> 8);
+        }
     }
 };
 
@@ -1196,7 +1214,7 @@ struct Slot {
     void* pad = nullptr;
     uint8_t wcid = 0;  // the connected controller feeding it, 0 if none
     int reportsSent = 0, reportsFailed = 0;
-    uint8_t lastReport[14] = {};  // what the pad was last sent (all zero is neutral)
+    uint8_t lastReport[14] = {};  // what the pad was last sent, as a GIP report (all zero is neutral)
 };
 
 // What the UI shows, copied out under the driver's lock.
@@ -3241,7 +3259,8 @@ private:
         HRESULT hr;
         {
             PadCall call("SendReport");
-            hr = synth_.send(s.pad, 0, s.lastReport, sizeof s.lastReport);
+            PadReport r(s.lastReport);
+            hr = synth_.send(s.pad, 0, r.bytes, sizeof r.bytes);
         }
         if (SUCCEEDED(hr))
             ++s.reportsSent;
@@ -3428,7 +3447,8 @@ private:
             HRESULT hr;
             {
                 PadCall call("SendReport");
-                hr = synth_.send(s->pad, 0, s->lastReport, sizeof s->lastReport);
+                PadReport r(s->lastReport);
+                hr = synth_.send(s->pad, 0, r.bytes, sizeof r.bytes);
             }
             LONGLONG after = QpcNow();
             if (SUCCEEDED(hr)) {

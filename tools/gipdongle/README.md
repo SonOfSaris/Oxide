@@ -280,7 +280,8 @@ While a headset plays, the log has a report every 10 s:
 - **Removing pads:** a slot's pad is removed when its controller leaves, unless the slot is kept. A kept slot holds its pad with a neutral report, so games keep its player number.
 - **Player order:** pads are created in slot order. `RebuildPads` re-creates them all in that order, so XInput's player numbers follow the slots (as long as nothing else holds an XInput player).
 
-**Input.** The GIP input report is the pad's gamepad report, byte for byte. The driver applies the controller's deadzones, then calls `SendReport`.
+**Input.** The GIP input report is the pad's gamepad report, except for the triggers. The driver applies the controller's deadzones, then calls `SendReport`.
+- **Triggers:** the pad takes them as 0–65535, where the controller sends 0–1023, so the driver scales them. XInput passes on their top 8 bits. Until 14 December 2026 they went through unscaled and reached games as at most 3 of 255, which games took as not pressed.
 
 **Rumble.** Game rumble arrives through the pad's report callback, on the DLL's thread.
 - **Sending it on:** the driver's thread sends it over the radio, to whichever controller feeds that pad now.

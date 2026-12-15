@@ -63,7 +63,7 @@ The DLL is undocumented. The signatures below come from [GipSyntheticEx](https:/
 - A and B alternated every 2 s.
 - The left stick circled.
 - The right stick read exactly (10000, −10000).
-- The triggers were scaled to XInput's 0–255.
+- The triggers came through as 0–3, not 0–255. The pad takes triggers as 0–65535 and XInput passes on the top 8 bits, so the 0–1023 sent here are nearly nothing. This was misread at the time as working; games found the triggers dead until the driver scaled them (2026-12-14).
 - No `SetTargetProcess` call was needed for this.
 
 **Reliable.** 808 reports were sent in 25 s with none failing (one every 16 ms).
