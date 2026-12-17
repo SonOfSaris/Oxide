@@ -807,6 +807,7 @@ void LoadConfig() {
             if (field == "name") cs.name = val;
             if (field == "rumble") cs.rumble = val == "1";
             if (field == "led") cs.ledBrightness = uint8_t(std::clamp(atoi(val.c_str()), 0, 50));
+            if (field == "ledbattery") cs.ledFollowsBattery = val == "1";
             if (field == "headphones") cs.headphones = val == "1";
             if (field == "hpvolume") cs.headphoneVolume = uint8_t(std::clamp(atoi(val.c_str()), 0, 100));
             if (field == "sidetone") cs.sidetone = uint8_t(std::clamp(atoi(val.c_str()), 0, 100));
@@ -853,6 +854,7 @@ void SaveConfig() {
             fprintf(f, "pad.%s.name=%s\npad.%s.rumble=%d\npad.%s.led=%u\n", m.c_str(), s->second.name.c_str(), m.c_str(),
                     s->second.rumble ? 1 : 0, m.c_str(), s->second.ledBrightness);
             const ControllerSettings& d = s->second;
+            fprintf(f, "pad.%s.ledbattery=%d\n", m.c_str(), d.ledFollowsBattery ? 1 : 0);
             fprintf(f, "pad.%s.deadzones=%u,%u,%u,%u,%u,%u,%u,%u\n", m.c_str(), d.stickInner[0], d.stickOuter[0],
                     d.stickInner[1], d.stickOuter[1], d.triggerInner[0], d.triggerOuter[0], d.triggerInner[1],
                     d.triggerOuter[1]);
@@ -2229,12 +2231,21 @@ void DrawGeneral(const Mac& m, const ControllerView* c) {
         s.rumble = rumble;
         ApplySettings(m, s);
     }
-    int led = s.ledBrightness;
+    bool follow = s.ledFollowsBattery;
+    if (ImGui::Checkbox("Xbox button light shows the battery", &follow)) {
+        s.ledFollowsBattery = follow;
+        ApplySettings(m, s);
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Bright when full, dimmer as it runs down. Untick to set it yourself.");
+    // Following the battery, the slider shows what the light is now and can't be moved.
+    int led = LedBrightness(s, c ? c->status : -1);
+    ImGui::BeginDisabled(s.ledFollowsBattery);
     ImGui::SetNextItemWidth(-1);
     if (ImGui::SliderInt("##led", &led, 0, 50, "Xbox button light %d")) {
         s.ledBrightness = uint8_t(led);
         ApplySettings(m, s);
     }
+    ImGui::EndDisabled();
     ImGui::SeparatorText("Headphones");
     DrawHeadphoneSettings(m, s, c);
     ImGui::SeparatorText("Colour");

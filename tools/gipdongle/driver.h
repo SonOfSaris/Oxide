@@ -1248,7 +1248,8 @@ struct Client {
 struct ControllerSettings {
     std::string name;            // a nickname; empty shows the model
     bool rumble = true;          // pass game rumble on to the controller
-    uint8_t ledBrightness = 20;  // guide button LED, 0-50 (xone's default is 20)
+    bool ledFollowsBattery = true;  // the guide button LED shows the battery level (LedBrightness)
+    uint8_t ledBrightness = 20;     // guide button LED, 0-50, when it doesn't (xone's default is 20)
     // Deadzones, in percent of full travel, applied before games see the
     // controller: inner (ignored around rest) and outer (full output reached
     // that far short of the end). [0] is left / LT, [1] right / RT. All 0
@@ -1262,6 +1263,22 @@ struct ControllerSettings {
     bool headphones = true;
     uint8_t headphoneVolume = 100, sidetone = 0;
 };
+
+// The guide button LED's brightness for each battery level (critical, low,
+// medium, full), doubling each step so that each looks different. Medium is
+// xone's 20.
+constexpr uint8_t kBatteryLed[4] = {5, 10, 20, 40};
+
+// The guide button LED's brightness for a controller with these settings and
+// this GIP status byte (-1 before the first one). Following the battery, it
+// uses the level, full with no batteries (powered by its cable) and medium
+// until the first report.
+inline uint8_t LedBrightness(const ControllerSettings& s, int status) {
+    if (!s.ledFollowsBattery) return s.ledBrightness;
+    if (status < 0) return kBatteryLed[2];
+    if (((status >> 2) & 3) == 0) return kBatteryLed[3];
+    return kBatteryLed[status & 3];
+}
 
 // A radial stick deadzone: nothing within `inner` percent of the centre, full
 // deflection from `outer` percent short of the edge, and a straight ramp in
@@ -1630,7 +1647,6 @@ public:
 
     void SetSettings(const Mac& addr, const ControllerSettings& s) {
         const ControllerSettings old = settings_[addr];
-        uint8_t oldLed = old.ledBrightness;
         settings_[addr] = s;
         if (s.headphones != old.headphones || s.headphoneVolume != old.headphoneVolume || s.sidetone != old.sidetone)
             for (auto& kv : clients_) {
@@ -1643,9 +1659,10 @@ public:
                     else if (j.audio == SubDevice::Audio::kStreaming) SendJackVolume(kv.first, kv.second, sub.first);
                 }
             }
-        if (s.ledBrightness == oldLed) return;
+        if (s.ledBrightness == old.ledBrightness && s.ledFollowsBattery == old.ledFollowsBattery) return;
         for (auto& kv : clients_)  // apply the LED now to a connected controller
-            if (kv.second.addr == addr && kv.second.identified) SendLed(kv.first, kv.second, s.ledBrightness);
+            if (kv.second.addr == addr && kv.second.identified)
+                SendLed(kv.first, kv.second, LedBrightness(s, kv.second.lastStatus));
     }
 
     const std::map<Mac, ControllerSettings>& AllSettings() const { return settings_; }
@@ -3457,6 +3474,12 @@ private:
         static const char* kLevel[] = {"critical", "low", "medium", "full"};
         printf("  %s GIP STATUS from wcid %u: battery %s, %s\n", Now().c_str(), wcid, kType[(s >> 2) & 3],
                kLevel[s & 3]);
+        const ControllerSettings& set = SettingsFor(c.addr);
+        if (c.identified && set.ledFollowsBattery) {
+            const uint8_t led = LedBrightness(set, s);
+            bool ok = SendLed(wcid, c, led);
+            printf("  %s -> Xbox button light %u, for the battery: %s\n", Now().c_str(), led, ok ? "sent" : Err().c_str());
+        }
     }
 
     // gip_handle_pkt_identify, then what xone's gamepad driver sends on probe:
@@ -3468,7 +3491,7 @@ private:
         PrintIdentify(d, len);
         const uint8_t on = kGipPowerOn;
         bool ok = SendGip(wcid, c, kGipPower, kGipOptInternal, &on, 1) &&
-                  SendLed(wcid, c, SettingsFor(c.addr).ledBrightness) && SendRumble(wcid, c, 0, 0, 0, 0);
+                  SendLed(wcid, c, LedBrightness(SettingsFor(c.addr), c.lastStatus)) && SendRumble(wcid, c, 0, 0, 0, 0);
         printf("  %s -> power on, guide LED on, rumble stop: %s\n", Now().c_str(), ok ? "sent" : Err().c_str());
         // What else it will tell us: its extended capabilities and its serial
         // number (xone asks for the serial number). Both replies are logged whole.

@@ -367,7 +367,11 @@ While a headset plays, the log has a report every 10 s:
 
 **Per-controller settings.** They are kept by radio address:
 - **Rumble:** whether game rumble is passed on.
-- **Light:** the Xbox button's brightness (GIP LED command, 0–50).
+- **Light:** the Xbox button's brightness (GIP LED command, 0–50). By default it follows the battery level from the controller's GIP status:
+  - critical 5, low 10, medium 20 (xone's fixed value), full 40, doubling each step so that each looks different;
+  - full with no batteries (powered by its cable), and medium until the first status report, which comes about a second after the identify;
+  - sent again whenever the level changes, logged as `-> Xbox button light 10, for the battery`;
+  - with following turned off, the brightness set by hand.
 - **Deadzones:** see [gipui](../gipui/README.md#deadzones).
 
 **Swapping slots creates and removes nothing.** Each slot keeps its pad, and only the controller feeding it changes. An earlier version removed and created both pads on every swap.
