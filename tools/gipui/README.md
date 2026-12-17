@@ -72,7 +72,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   - **Not yet seen:** whether a clean quit also removes the parent device at once. A crashed Oxide's device stayed behind, and the next Oxide used it without trouble.
 - **An old pad in the way:** if a program still holds a pad from before, many games can't see the new ones. The driver notices and frees it, which takes a few seconds; the line above the slots says so. If it can't, the line turns into a warning and the log lists the programs to close ([why](../gipdongle/README.md#pads-only-some-games-see)).
 
-**Controllers:** a 2 × 2 grid of large live drawings. It holds the connected controllers first, then the remembered ones, which are dimmed. **Customize** opens a dialog with three tabs:
+**Controllers:** a 2 × 2 grid of large live drawings. It holds the connected controllers first, then the remembered ones, which are dimmed. **Customize** opens a dialog with four tabs:
 - **General:**
   - a nickname;
   - whether game rumble is passed on;
@@ -81,6 +81,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   - rumble tests and power off (or **Forget**, for a controller that is off);
   - **Headphones:** whether this controller's jack gets sound, its volume (the ceiling that Windows' volume turns down from) and sidetone, and what the jack is doing.
 - **Deadzones:** inner and outer deadzones for each stick and trigger (below).
+- **Desktop:** what the controller does while no game is using it ([below](#desktop-controls)): whether it works the desktop (on by default), and the pointer's speed.
 - **Details:**
   - model and USB ID;
   - firmware;
@@ -191,6 +192,26 @@ The driver applies them before the virtual pad, so every game gets them. The con
 **All zeros** passes input through untouched.
 
 **Live preview:** the Deadzones tab plots each stick (from above) and each trigger. It draws the raw position in grey and what games get in green.
+
+## Desktop controls
+
+While no game is using the controllers, each controller with **Work the desktop when no game is using it** ticked works the mouse:
+- **Right stick:** moves the pointer. Its speed grows with the square of how far the stick is pushed past a 15% deadzone (or the stick's own inner deadzone, if larger), so small pushes are fine. At **Pointer speed** 50, the stick pushed all the way moves it 1,500 pixels a second.
+- **Left stick:** up scrolls up, down scrolls down, in whole wheel notches (some programs ignore less than one): one at once, then faster the further it's pushed, up to 12 a second. Sideways does nothing.
+- **RT or A:** left click; hold to drag. A trigger clicks past 300 of 1023 and lets go below 200.
+- **LT or X:** right click.
+
+**Which program counts as a game.** It is the program in front, if it has a virtual pad open. Oxide looks at its open handles once a second, and at once when another window comes to the front:
+- **Pads:** the "Xbox Virtual Game Controller" devices and the devices Windows makes under them. XInput and DirectInput open these.
+- **`\Device\XboxGIP`,** Windows' Xbox controller driver: Windows.Gaming.Input reads the pads through it instead. Chrome, Edge and the apps built on them (Electron, this includes the Claude app) open it too as soon as a pad exists, whether or not anything reads it. So it counts only for a program that doesn't run as several processes of its own program file, as those do and games don't.
+- **In front only:** Steam holds the pads whenever it runs, so a program in the background never counts. Steam's own window in front does count. Oxide never counts, as it reads XInput to draw the controllers.
+- **Not tried:** games using GameInput, Windows' newest input API. It has a Windows service of its own (GameInputSvc), so such a game may hold neither and go unseen.
+- **Locked programs:** a program that can't be looked into, as anti-cheat protects some games, counts as a game.
+- **Cost:** a busy program takes about 4 ms to look into. The first look takes longer, up to about 300 ms: a handle that another thread is waiting on (a pipe, mostly) can't be named, and each one found is skipped from then on.
+
+The virtual pads get every input either way. The log says when the controls turn on and off, and which program counted as a game.
+
+**Checked (2026-12-16)** with a pad present, against the running programs: test readers using Windows.Gaming.Input and XInput, and Steam, count as games; Chrome, the Claude app and Explorer don't.
 
 ## Swapping slots
 

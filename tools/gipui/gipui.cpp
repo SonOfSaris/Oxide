@@ -29,6 +29,7 @@
 #include "../gipbind/adapter.h"
 #include "../gipbind/run.h"
 #include "../gipdongle/driver.h"
+#include "gamewatch.h"
 
 #include <d3d11.h>
 #include <dwmapi.h>
@@ -366,7 +367,10 @@ private:
             Message m;
             RaisedThread raised;  // inputs and sound ahead of a busy game
             while (!stop_) {
-                bool got = inbox_.Pop(&m, radio.AudioPending() ? 1 : radio.RumblePending() ? 2 : 20);
+                bool got = inbox_.Pop(&m, radio.AudioPending()     ? 1
+                                          : radio.RumblePending()  ? 2
+                                          : radio.PointerPending() ? kPointerTickMs
+                                                                   : 20);
                 std::deque<std::function<void(Radio&)>> cmds;
                 {
                     std::lock_guard<std::mutex> lock(cmdMu_);
@@ -421,6 +425,8 @@ private:
 };
 
 DriverHost g_driver;
+// Whether a game is using the controllers, for the desktop controls.
+gamewatch::Watch g_watch;
 
 // ---------------------------------------------------------------------------
 // Themes: colour schemes after the major consoles. They borrow each console's
@@ -811,6 +817,8 @@ void LoadConfig() {
             if (field == "headphones") cs.headphones = val == "1";
             if (field == "hpvolume") cs.headphoneVolume = uint8_t(std::clamp(atoi(val.c_str()), 0, 100));
             if (field == "sidetone") cs.sidetone = uint8_t(std::clamp(atoi(val.c_str()), 0, 100));
+            if (field == "desktop") cs.desktop = val == "1";
+            if (field == "pointer") cs.pointerSpeed = uint8_t(std::clamp(atoi(val.c_str()), 1, 100));
             if (field == "model") g_config.models[m] = val;
             if (field == "color") g_config.colors[m] = uint32_t(strtoul(val.c_str(), nullptr, 16)) & 0xFFFFFF;
             if (field == "deadzones") {  // left stick, right stick, LT, RT: inner and outer each
@@ -855,6 +863,7 @@ void SaveConfig() {
                     s->second.rumble ? 1 : 0, m.c_str(), s->second.ledBrightness);
             const ControllerSettings& d = s->second;
             fprintf(f, "pad.%s.ledbattery=%d\n", m.c_str(), d.ledFollowsBattery ? 1 : 0);
+            fprintf(f, "pad.%s.desktop=%d\npad.%s.pointer=%u\n", m.c_str(), d.desktop ? 1 : 0, m.c_str(), d.pointerSpeed);
             fprintf(f, "pad.%s.deadzones=%u,%u,%u,%u,%u,%u,%u,%u\n", m.c_str(), d.stickInner[0], d.stickOuter[0],
                     d.stickInner[1], d.stickOuter[1], d.triggerInner[0], d.triggerOuter[0], d.triggerInner[1],
                     d.triggerOuter[1]);
@@ -2431,6 +2440,42 @@ void DrawFacts(const Mac& m, const ControllerView* c) {
     ImGui::EndTable();
 }
 
+// The Desktop tab: what the controller does while no game is using it.
+void DrawDesktop(const Mac& m) {
+    ControllerSettings s = g_config.settings[m];
+    bool on = s.desktop;
+    if (ImGui::Checkbox("Work the desktop when no game is using it", &on)) {
+        s.desktop = on;
+        ApplySettings(m, s);
+    }
+    ImGui::BeginDisabled(!s.desktop);
+    int speed = s.pointerSpeed;
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::SliderInt("##pointer", &speed, 1, 100, "Pointer speed %d")) {
+        s.pointerSpeed = uint8_t(speed);
+        ApplySettings(m, s);
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("How fast the pointer goes with the stick pushed all the way");
+    if (ImGui::BeginTable("desktopcontrols", 2, ImGuiTableFlags_SizingFixedFit)) {
+        static const char* kControls[][2] = {
+            {"Right stick", "moves the pointer, slowly near the middle"},
+            {"Left stick", "up and down scrolls"},
+            {"RT or A", "left click (hold to drag)"},
+            {"LT or X", "right click"},
+        };
+        for (const auto& row : kControls) {
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(row[0]);
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", row[1]);
+        }
+        ImGui::EndTable();
+    }
+    ImGui::EndDisabled();
+    ImGui::Spacing();
+    ImGui::TextWrapped("A game counts as using it while it's the program in front and has a controller open.");
+}
+
 void DrawCustomize(const std::vector<ControllerView>& cs) {
     if (g_ui.customizeOpen) {
         ImGui::OpenPopup("###customize");
@@ -2481,6 +2526,10 @@ void DrawCustomize(const std::vector<ControllerView>& cs) {
             }
             if (ImGui::BeginTabItem("Deadzones")) {
                 DrawDeadzones(m, c);
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Desktop")) {
+                DrawDesktop(m);
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Details")) {
@@ -3506,6 +3555,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     printf("gipui: elevated=%s\n", gip::IsElevated() ? "yes" : "no");
     KeepProcessResponsive();  // it drives the controllers even when minimized
     LoadConfig();
+    g_watch.Start([](bool desktop) { g_driver.Post([desktop](Radio& r) { r.SetDesktop(desktop); }); });
 
     ImGui_ImplWin32_EnableDpiAwareness();
     WNDCLASSEXW wc = {sizeof wc, CS_CLASSDC, WndProc, 0, 0, inst, AppIcon(inst, false),
@@ -3580,6 +3630,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         UpdateTrayIcon();
     }
 
+    g_watch.Stop();
     g_driver.RequestStop(false);
     // A call into Windows' virtual pad DLL that never returns leaves the driver
     // thread unable to stop. Give it 5 s, then leave without it rather than

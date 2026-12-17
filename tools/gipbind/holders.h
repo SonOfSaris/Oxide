@@ -73,12 +73,12 @@ public:
         CloseHandle(go_);
         CloseHandle(done_);
     }
-    bool Read(HANDLE h, std::wstring* out) {
+    bool Read(HANDLE h, std::wstring* out, DWORD timeoutMs = 200) {
         if (!thread_) thread_ = CreateThread(nullptr, 0, Run, this, 0, nullptr);
         if (!thread_) return false;
         target_ = h;
         SetEvent(go_);
-        if (WaitForSingleObject(done_, 200) != WAIT_OBJECT_0) {
+        if (WaitForSingleObject(done_, timeoutMs) != WAIT_OBJECT_0) {
             Kill();
             return false;
         }

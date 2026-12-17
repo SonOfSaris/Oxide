@@ -1242,6 +1242,14 @@ struct Client {
     // Stage 4: the virtual slot whose pad this controller feeds, or -1
     int slot = -1;
     LONGLONG lastRumbleQpc = 0;  // xone sends rumble at most every 10 ms (a firmware bug)
+    // Desktop controls (SetDesktop): the triggers past the click line, the
+    // buttons Windows was told are down, the pointer's fraction of a pixel
+    // and the wheel's fraction of a notch still to go, which way it scrolls
+    // (0 not), and when either last went.
+    bool ltClick = false, rtClick = false, leftDown = false, rightDown = false;
+    double pointerX = 0, pointerY = 0, scroll = 0;
+    int scrollDir = 0;
+    LONGLONG pointerQpc = 0;
 };
 
 // Per-controller settings, kept by radio address across connections.
@@ -1262,6 +1270,92 @@ struct ControllerSettings {
     // applied to the recording, turns it down from there. 100, as xone sets it.
     bool headphones = true;
     uint8_t headphoneVolume = 100, sidetone = 0;
+    // Desktop controls, while no game is using the controllers (SetDesktop):
+    // the right stick moves the pointer, RT or A left-clicks, LT or X
+    // right-clicks. The pointer's top speed is pointerSpeed x kPointerPxPerS.
+    bool desktop = true;
+    uint8_t pointerSpeed = 50;  // 1-100
+};
+
+// Desktop controls (ControllerSettings::desktop). The pointer's speed grows
+// with the square of how far the right stick is pushed past its deadzone
+// (this one, or the stick's own inner deadzone if larger), for fine control
+// near the middle: at 50 the top speed is 1,500 pixels a second. The left
+// stick scrolls the same way, up and down only, in whole wheel notches (some
+// programs ignore less than one). A trigger clicks past kClickPress and lets
+// go below kClickRelease, so a trigger resting near the line doesn't chatter.
+#pragma comment(lib, "user32.lib")
+constexpr double kPointerDeadzone = 0.15;  // of the stick's travel
+constexpr double kPointerPxPerS = 30.0;
+constexpr uint16_t kClickPress = 300, kClickRelease = 200;  // of 1023
+constexpr uint16_t kGipButtonA = 0x0010, kGipButtonX = 0x0040;
+constexpr DWORD kPointerTickMs = 8;  // how often the pointer moves while the stick is pushed
+constexpr double kScrollNotchesPerS = 12.0;  // the left stick pushed all the way
+
+// The pointer's speed in pixels a second along each axis, for a right stick
+// position. Screen y grows downwards, the stick's upwards.
+inline void PointerVelocity(int16_t x, int16_t y, int speed, int innerDeadzone, double* vx, double* vy) {
+    *vx = *vy = 0;
+    const double fx = x / 32767.0, fy = y / 32767.0, mag = sqrt(fx * fx + fy * fy);
+    const double dz = std::max(kPointerDeadzone, innerDeadzone / 100.0);
+    if (mag <= dz || dz >= 1) return;
+    const double t = (std::min(mag, 1.0) - dz) / (1 - dz), v = t * t * speed * kPointerPxPerS;
+    *vx = fx / mag * v;
+    *vy = -fy / mag * v;
+}
+
+// The scroll speed in wheel notches a second for a left stick position, up
+// positive. Sideways doesn't count.
+inline double ScrollRate(int16_t y, int innerDeadzone) {
+    const double fy = y / 32767.0, dz = std::max(kPointerDeadzone, innerDeadzone / 100.0);
+    if (fabs(fy) <= dz || dz >= 1) return 0;
+    const double t = (std::min(fabs(fy), 1.0) - dz) / (1 - dz);
+    return (fy > 0 ? 1 : -1) * t * t * kScrollNotchesPerS;
+}
+
+// Where desktop controls go: Windows' input, or a test's record.
+struct PointerOutput {
+    virtual ~PointerOutput() = default;
+    virtual void Move(int dx, int dy) = 0;  // pixels
+    virtual void Button(bool right, bool down) = 0;
+    virtual void Wheel(int notches) = 0;  // up positive
+};
+
+// Windows' input, as from a mouse. Moves are absolute, to the pixel, so that
+// Windows' pointer acceleration ("Enhance pointer precision") leaves the
+// speed curve alone.
+struct SendInputPointer : PointerOutput {
+    void Move(int dx, int dy) override {
+        POINT p;
+        if (!GetCursorPos(&p)) return;
+        const int left = GetSystemMetrics(SM_XVIRTUALSCREEN), top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int w = GetSystemMetrics(SM_CXVIRTUALSCREEN), h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (w <= 0 || h <= 0) return;
+        const int x = std::clamp(int(p.x) + dx, left, left + w - 1), y = std::clamp(int(p.y) + dy, top, top + h - 1);
+        INPUT in = {};
+        in.type = INPUT_MOUSE;
+        in.mi.dx = LONG(AbsoluteCoord(x - left, w));
+        in.mi.dy = LONG(AbsoluteCoord(y - top, h));
+        in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        SendInput(1, &in, sizeof in);
+    }
+    void Button(bool right, bool down) override {
+        INPUT in = {};
+        in.type = INPUT_MOUSE;
+        in.mi.dwFlags = right ? (down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP)
+                              : (down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP);
+        SendInput(1, &in, sizeof in);
+    }
+    void Wheel(int notches) override {
+        INPUT in = {};
+        in.type = INPUT_MOUSE;
+        in.mi.mouseData = DWORD(notches * WHEEL_DELTA);
+        in.mi.dwFlags = MOUSEEVENTF_WHEEL;
+        SendInput(1, &in, sizeof in);
+    }
+    // SendInput's 0-65535 for a pixel, aimed at its middle: Windows takes
+    // the pixel as the coordinate times the size, over 65536, rounded down.
+    static int64_t AbsoluteCoord(int pixel, int size) { return (int64_t(pixel) * 65536 + 32768) / size; }
 };
 
 // The guide button LED's brightness for each battery level (critical, low,
@@ -1659,6 +1753,8 @@ public:
                     else if (j.audio == SubDevice::Audio::kStreaming) SendJackVolume(kv.first, kv.second, sub.first);
                 }
             }
+        for (auto& kv : clients_)  // desktop controls turned off: let go of anything held
+            if (kv.second.addr == addr) DesktopButtons(kv.second);
         if (s.ledBrightness == old.ledBrightness && s.ledFollowsBattery == old.ledFollowsBattery) return;
         for (auto& kv : clients_)  // apply the LED now to a connected controller
             if (kv.second.addr == addr && kv.second.identified)
@@ -1809,7 +1905,11 @@ public:
     // on (InitChannels) and stays there.
     void Tick() {
         ULONGLONG now = GetTickCount64();
-        for (auto& kv : clients_) RumbleStep(kv.first, kv.second, now);
+        const LONGLONG nowQpc = QpcNow();
+        for (auto& kv : clients_) {
+            RumbleStep(kv.first, kv.second, now);
+            DesktopPointer(kv.second, nowQpc);
+        }
         if (jackTest_ || headphones_ || AudioActive()) JackTick();
         if (pairing_ && now >= pairingEnds_) TogglePairing(false);
         if (beaconDue_ && now >= beaconDue_) {  // the move is done: the beacon names the new channel
@@ -1863,6 +1963,80 @@ public:
         if (!deaf_) return;
         deaf_ = false;
         printf("  %s RADIO: receiving again\n", Now().c_str());
+    }
+
+    // gipui (GameWatch): whether no game is using the controllers. While none
+    // is, controllers whose settings allow it work the desktop.
+    void SetDesktop(bool on) {
+        if (on == desktop_) return;
+        desktop_ = on;
+        printf("  %s desktop controls %s\n", Now().c_str(),
+               on ? "on: no game is using the controllers" : "off: a game is using the controllers");
+        for (auto& kv : clients_) DesktopButtons(kv.second);  // lets go of anything held
+    }
+
+    bool DesktopActive(const Client& c) { return desktop_ && c.identified && SettingsFor(c.addr).desktop; }
+
+    // Desktop clicks from the latest input: RT or A is the left button, LT or
+    // X the right. Windows hears only changes, and every button is let go
+    // once desktop controls end for this controller (or with `allowed` false,
+    // as it leaves).
+    void DesktopButtons(Client& c, bool allowed = true) {
+        const uint16_t b = gip::Rd16(c.input), lt = gip::Rd16(c.input + 2), rt = gip::Rd16(c.input + 4);
+        c.ltClick = lt >= (c.ltClick ? kClickRelease : kClickPress);
+        c.rtClick = rt >= (c.rtClick ? kClickRelease : kClickPress);
+        const bool on = allowed && DesktopActive(c);
+        const bool left = on && ((b & kGipButtonA) || c.rtClick), right = on && ((b & kGipButtonX) || c.ltClick);
+        if (left != c.leftDown) pointer_->Button(false, left);
+        if (right != c.rightDown) pointer_->Button(true, right);
+        c.leftDown = left;
+        c.rightDown = right;
+    }
+
+    // Moves the pointer and scrolls for the time since they last went (at
+    // most 50 ms, as after a pause the sticks' positions are old news),
+    // keeping fractions of a pixel and of a notch for next time. A scroll
+    // starts with a notch at once, so a short push always scrolls.
+    void DesktopPointer(Client& c, LONGLONG nowQpc) {
+        double vx = 0, vy = 0, vs = 0;
+        if (DesktopActive(c)) {
+            const ControllerSettings& s = SettingsFor(c.addr);
+            PointerVelocity(int16_t(gip::Rd16(c.input + 10)), int16_t(gip::Rd16(c.input + 12)), s.pointerSpeed,
+                            s.stickInner[1], &vx, &vy);
+            vs = ScrollRate(int16_t(gip::Rd16(c.input + 8)), s.stickInner[0]);
+        }
+        if (!vx && !vy && !vs) {
+            c.pointerQpc = 0;
+            c.pointerX = c.pointerY = c.scroll = 0;
+            c.scrollDir = 0;
+            return;
+        }
+        const double dt = c.pointerQpc ? std::min(QpcToUs(nowQpc - c.pointerQpc) / 1e6, 0.05) : kPointerTickMs / 1000.0;
+        c.pointerQpc = nowQpc;
+        c.pointerX += vx * dt;
+        c.pointerY += vy * dt;
+        const int dx = int(c.pointerX), dy = int(c.pointerY);  // whole pixels, towards zero
+        c.pointerX -= dx;
+        c.pointerY -= dy;
+        if (dx || dy) pointer_->Move(dx, dy);
+        const int dir = vs > 0 ? 1 : vs < 0 ? -1 : 0;
+        if (dir != c.scrollDir) {  // starts, stops or turns round
+            c.scrollDir = dir;
+            c.scroll = dir;
+        } else {
+            c.scroll += vs * dt;
+        }
+        const int notches = int(c.scroll);
+        c.scroll -= notches;
+        if (notches) pointer_->Wheel(notches);
+    }
+
+    // The driver's loop comes round every kPointerTickMs while a pointer moves
+    // or the wheel turns.
+    bool PointerPending() const {
+        for (const auto& kv : clients_)
+            if (kv.second.pointerQpc) return true;
+        return false;
     }
 
     // xone_dongle_process_message
@@ -2551,6 +2725,7 @@ private:
         auto it = clients_.find(wcid);
         if (it == clients_.end()) return;
         printf("  %s client %s (wcid %u) removed\n", Now().c_str(), MacText(it->second.addr.data()).c_str(), wcid);
+        DesktopButtons(it->second, false);  // any button it holds down on the desktop is let go
         DetachClient(wcid, it->second);
         clients_.erase(it);
         static const uint8_t kZero[32] = {};
@@ -3892,6 +4067,7 @@ private:
             inputGapsUs_.push_back(QpcToUs(rxQpc_ - c.lastInputQpc));
         c.lastInputQpc = rxQpc_;
         memcpy(c.input, d, sizeof c.input);
+        DesktopButtons(c);
         Slot* s = c.slot >= 0 ? &slots_[size_t(c.slot)] : nullptr;
         if (s && s->pad) {  // Stage 4: the report goes to the slot's virtual pad, with the controller's deadzones
             LONGLONG before = QpcNow();
@@ -3994,6 +4170,9 @@ private:
     std::future<paddevice::State> padTask_;
     std::array<Slot, kSlots> slots_ = {};
     std::map<Mac, ControllerSettings> settings_;  // by radio address
+    // desktop controls: on while gipui sees no game using the controllers
+    bool desktop_ = false;
+    std::unique_ptr<PointerOutput> pointer_ = std::make_unique<SendInputPointer>();
     LONGLONG rxQpc_ = 0;
     std::vector<double> inputGapsUs_, inputLatencyUs_, sendReportUs_, rumbleLatencyUs_;
     int rumblesForwarded_ = 0, padsCreated_ = 0;

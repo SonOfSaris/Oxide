@@ -372,6 +372,10 @@ While a headset plays, the log has a report every 10 s:
   - full with no batteries (powered by its cable), and medium until the first status report, which comes about a second after the identify;
   - sent again whenever the level changes, logged as `-> Xbox button light 10, for the battery`;
   - with following turned off, the brightness set by hand.
+- **Desktop controls:** while gipui sees no game using the controllers (`SetDesktop`), the right stick moves the pointer, the left stick scrolls, and RT or A, LT or X click ([gipui](../gipui/README.md#desktop-controls)).
+  - **Moves:** sent as absolute positions, to the pixel, so Windows' pointer acceleration leaves the speed curve alone. The loop comes round every 8 ms while the pointer moves or the wheel turns.
+  - **Clicks:** Windows hears only changes. A button held down is let go when the controls turn off, the setting is unticked, or the controller leaves.
+  - **gipdongle on its own:** the controls stay off.
 - **Deadzones:** see [gipui](../gipui/README.md#deadzones).
 
 **Swapping slots creates and removes nothing.** Each slot keeps its pad, and only the controller feeding it changes. An earlier version removed and created both pads on every swap.
