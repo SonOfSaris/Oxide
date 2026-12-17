@@ -372,6 +372,12 @@ While a headset plays, the log has a report every 10 s:
   - full with no batteries (powered by its cable), and medium until the first status report, which comes about a second after the identify;
   - sent again whenever the level changes, logged as `-> Xbox button light 10, for the battery`;
   - with following turned off, the brightness set by hand.
+- **Idle power-off:** minutes without use before the driver turns the controller off (GIP power off), 15 by default, or never.
+  - **The controller's own timer:** left alone, a controller turns itself off after about 15 minutes, under this driver as under Windows.
+  - **Keeping it awake:** GIP's Set Device State value 0x03, "full power", "resets idle user timer to prevent wireless devices from turning off" ([MS-GIPUSB](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gipusb/e7c90904-5e21-426e-b9ad-d82adeee0dbc) 3.1.5.5.5). The driver sends it every minute, logging the first as `-> keep awake (full power, every 60 s)`.
+  - **Use:** a button, the Xbox button, a stick moved 3000 of 32767 (about 9%) or a trigger 64 of 1023 (about 6%) from where it was when last used. A drifting stick at rest stays inside that.
+  - **The power-off:** logged as `unused for 15 min: power off`. Changing the setting starts the count again.
+  - **Checked** on 2026-12-16 with the 1697 controller set to 30 minutes: twice it stayed on through 30 minutes without use, well past its own 15, until the driver turned it off.
 - **Desktop controls:** while gipui sees no game using the controllers (`SetDesktop`), the right stick moves the pointer, the left stick scrolls, and RT or A, LT or X click ([gipui](../gipui/README.md#desktop-controls)).
   - **Moves:** sent as absolute positions, to the pixel, so Windows' pointer acceleration leaves the speed curve alone. The loop comes round every 8 ms while the pointer moves or the wheel turns.
   - **Clicks:** Windows hears only changes. A button held down is let go when the controls turn off, the setting is unticked, or the controller leaves.

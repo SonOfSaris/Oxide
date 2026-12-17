@@ -817,6 +817,7 @@ void LoadConfig() {
             if (field == "headphones") cs.headphones = val == "1";
             if (field == "hpvolume") cs.headphoneVolume = uint8_t(std::clamp(atoi(val.c_str()), 0, 100));
             if (field == "sidetone") cs.sidetone = uint8_t(std::clamp(atoi(val.c_str()), 0, 100));
+            if (field == "idleoff") cs.idleOffMinutes = uint8_t(std::clamp(atoi(val.c_str()), 0, 240));
             if (field == "desktop") cs.desktop = val == "1";
             if (field == "pointer") cs.pointerSpeed = uint8_t(std::clamp(atoi(val.c_str()), 1, 100));
             if (field == "model") g_config.models[m] = val;
@@ -863,6 +864,7 @@ void SaveConfig() {
                     s->second.rumble ? 1 : 0, m.c_str(), s->second.ledBrightness);
             const ControllerSettings& d = s->second;
             fprintf(f, "pad.%s.ledbattery=%d\n", m.c_str(), d.ledFollowsBattery ? 1 : 0);
+            fprintf(f, "pad.%s.idleoff=%u\n", m.c_str(), d.idleOffMinutes);
             fprintf(f, "pad.%s.desktop=%d\npad.%s.pointer=%u\n", m.c_str(), d.desktop ? 1 : 0, m.c_str(), d.pointerSpeed);
             fprintf(f, "pad.%s.deadzones=%u,%u,%u,%u,%u,%u,%u,%u\n", m.c_str(), d.stickInner[0], d.stickOuter[0],
                     d.stickInner[1], d.stickOuter[1], d.triggerInner[0], d.triggerOuter[0], d.triggerInner[1],
@@ -2224,6 +2226,14 @@ void DrawHeadphoneSettings(const Mac& m, ControllerSettings& s, const Controller
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("How much of your own mic you hear (headsets with a mic)");
 }
 
+// The idle power-off choice, as the General tab's list shows it.
+std::string IdleOffText(unsigned minutes) {
+    if (!minutes) return "Stays on when idle";
+    if (minutes % 60 == 0)
+        return "Turns off after " + std::to_string(minutes / 60) + (minutes == 60 ? " hour idle" : " hours idle");
+    return "Turns off after " + std::to_string(minutes) + " minutes idle";
+}
+
 void DrawGeneral(const Mac& m, const ControllerView* c) {
     ControllerSettings s = g_config.settings[m];
     ImGui::TextUnformatted("Nickname");
@@ -2255,6 +2265,20 @@ void DrawGeneral(const Mac& m, const ControllerView* c) {
         ApplySettings(m, s);
     }
     ImGui::EndDisabled();
+    static const uint8_t kIdleChoices[] = {5, 10, 15, 30, 60, 0};
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::BeginCombo("##idleoff", IdleOffText(s.idleOffMinutes).c_str())) {
+        for (uint8_t v : kIdleChoices) {
+            if (ImGui::Selectable(IdleOffText(v).c_str(), v == s.idleOffMinutes)) {
+                s.idleOffMinutes = v;
+                ApplySettings(m, s);
+            }
+            if (v == s.idleOffMinutes) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Idle means no buttons pressed and no stick or trigger moved. A drifting stick doesn't count.");
     ImGui::SeparatorText("Headphones");
     DrawHeadphoneSettings(m, s, c);
     ImGui::SeparatorText("Colour");

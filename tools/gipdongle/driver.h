@@ -256,7 +256,7 @@ constexpr uint8_t kJackTestVolume = 30;
 // repeats the subcommand, then a status byte (0 = OK), then the data.
 constexpr uint8_t kGipExtCapabilities = 0x00, kGipExtSerialNumber = 0x04;
 constexpr uint8_t kGipOptAcknowledge = 0x10, kGipOptInternal = 0x20, kGipOptChunkStart = 0x40, kGipOptChunk = 0x80;
-constexpr uint8_t kGipPowerOn = 0x00, kGipPowerSleep = 0x01, kGipPowerOff = 0x04;
+constexpr uint8_t kGipPowerOn = 0x00, kGipPowerSleep = 0x01, kGipPowerFull = 0x03, kGipPowerOff = 0x04;
 constexpr uint8_t kGipLedOn = 0x01;
 
 constexpr int kMaxClients = 16;  // WCIDs 1..16
@@ -1243,6 +1243,13 @@ struct Client {
     // Stage 4: the virtual slot whose pad this controller feeds, or -1
     int slot = -1;
     LONGLONG lastRumbleQpc = 0;  // xone sends rumble at most every 10 ms (a firmware bug)
+    // Idle power-off (IdleCheck): when it was last used, the input then, when
+    // it was last kept awake, and whether it has been turned off for idling.
+    ULONGLONG activeAt = 0, keptAwakeAt = 0;
+    uint16_t activeButtons = 0, activeLt = 0, activeRt = 0;
+    int16_t activeSticks[4] = {};
+    int keptAwake = 0;
+    bool idleOff = false;
     // Desktop controls (SetDesktop): the triggers past the click line, the
     // buttons Windows was told are down, the pointer's fraction of a pixel
     // and the wheel's fraction of a notch still to go, which way it scrolls
@@ -1271,12 +1278,26 @@ struct ControllerSettings {
     // applied to the recording, turns it down from there. 100, as xone sets it.
     bool headphones = true;
     uint8_t headphoneVolume = 100, sidetone = 0;
+    // Minutes without use before the driver turns it off, 0 for never. 15 is
+    // about what the controller does on its own.
+    uint8_t idleOffMinutes = 15;
     // Desktop controls, while no game is using the controllers (SetDesktop):
     // the right stick moves the pointer, RT or A left-clicks, LT or X
     // right-clicks. The pointer's top speed is pointerSpeed x kPointerPxPerS.
     bool desktop = true;
     uint8_t pointerSpeed = 50;  // 1-100
 };
+
+// Idle power-off. A controller turns itself off after about 15 minutes
+// without use. GIP's Set Device State "full power" (MS-GIPUSB 3.1.5.5.5)
+// "resets idle user timer to prevent wireless devices from turning off", so
+// the driver sends it every minute, and turns the controller off itself once
+// it has gone unused for as long as its settings say. Use is a button, the
+// Xbox button, or a stick or trigger moved this far from where it was last
+// used (a drifting stick at rest stays well inside this).
+constexpr ULONGLONG kKeepAwakeMs = 60000;
+constexpr int kIdleStickMove = 3000;   // of 32767, about 9%
+constexpr int kIdleTriggerMove = 64;   // of 1023, about 6%
 
 // Desktop controls (ControllerSettings::desktop). The pointer's speed grows
 // with the square of how far the right stick is pushed past its deadzone
@@ -1756,6 +1777,12 @@ public:
             }
         for (auto& kv : clients_)  // desktop controls turned off: let go of anything held
             if (kv.second.addr == addr) DesktopButtons(kv.second);
+        if (s.idleOffMinutes != old.idleOffMinutes)  // the new time counts from now
+            for (auto& kv : clients_)
+                if (kv.second.addr == addr) {
+                    kv.second.activeAt = GetTickCount64();
+                    kv.second.idleOff = false;
+                }
         if (s.ledBrightness == old.ledBrightness && s.ledFollowsBattery == old.ledFollowsBattery) return;
         for (auto& kv : clients_)  // apply the LED now to a connected controller
             if (kv.second.addr == addr && kv.second.identified)
@@ -1909,6 +1936,7 @@ public:
         const LONGLONG nowQpc = QpcNow();
         for (auto& kv : clients_) {
             RumbleStep(kv.first, kv.second, now);
+            IdleCheck(kv.first, kv.second, now);
             DesktopPointer(kv.second, nowQpc);
         }
         if (jackTest_ || headphones_ || AudioActive()) JackTick();
@@ -1964,6 +1992,36 @@ public:
         if (!deaf_) return;
         deaf_ = false;
         printf("  %s RADIO: receiving again\n", Now().c_str());
+    }
+
+    // Idle power-off (see kKeepAwakeMs): every minute, "full power" keeps the
+    // controller's own timer from running out; past its settings' time
+    // unused, the driver turns it off.
+    void IdleCheck(uint8_t wcid, Client& c, ULONGLONG now) {
+        if (!c.identified || c.idleOff) return;
+        const unsigned minutes = SettingsFor(c.addr).idleOffMinutes;
+        if (minutes && now >= c.activeAt && now - c.activeAt >= minutes * 60000ULL) {
+            c.idleOff = true;
+            const uint8_t off = kGipPowerOff;
+            bool ok = SendGip(wcid, c, kGipPower, kGipOptInternal, &off, 1);
+            printf("  %s unused for %u min: power off -> wcid %u: %s\n", Now().c_str(), minutes, wcid,
+                   ok ? "sent" : Err().c_str());
+            return;
+        }
+        if (now - c.keptAwakeAt < kKeepAwakeMs) return;
+        c.keptAwakeAt = now;
+        const uint8_t full = kGipPowerFull;
+        bool ok = SendGip(wcid, c, kGipPower, kGipOptInternal, &full, 1);
+        if (++c.keptAwake == 1 || !ok)  // the first, then only failures
+            printf("  %s -> keep awake (full power, every %d s) -> wcid %u: %s\n", Now().c_str(),
+                   int(kKeepAwakeMs / 1000), wcid, ok ? "sent" : Err().c_str());
+    }
+
+    // Use, for the idle power-off: the time it counts from starts again.
+    void Used(Client& c) {
+        c.activeAt = GetTickCount64();
+        if (c.idleOff) printf("  %s used again after the idle power off\n", Now().c_str());
+        c.idleOff = false;
     }
 
     // gipui (GameWatch): whether no game is using the controllers. While none
@@ -2586,7 +2644,7 @@ private:
         }
         Client c;
         c.addr = mac;
-        c.connectedAt = GetTickCount64();
+        c.connectedAt = c.activeAt = c.keptAwakeAt = GetTickCount64();
         clients_[uint8_t(wcid)] = c;
         if (!again) ++associations_;
     }
@@ -3145,6 +3203,7 @@ private:
             case kGipVirtualKey:
                 if (len >= 2) {
                     c.guide = d[0] != 0;
+                    Used(c);
                     printf("  %s XBOX BUTTON %s (key 0x%02X)\n", Now().c_str(), d[0] ? "down" : "up", d[1]);
                 }
                 return;
@@ -4096,6 +4155,17 @@ private:
         uint16_t b = gip::Rd16(d), lt = gip::Rd16(d + 2), rt = gip::Rd16(d + 4);
         int16_t v[4];
         for (int i = 0; i < 4; ++i) v[i] = int16_t(gip::Rd16(d + 6 + 2 * i));
+        // idle power-off: does this count as use?
+        bool used = b != c.activeButtons || abs(int(lt) - int(c.activeLt)) >= kIdleTriggerMove ||
+                    abs(int(rt) - int(c.activeRt)) >= kIdleTriggerMove;
+        for (int i = 0; i < 4; ++i) used = used || abs(int(v[i]) - int(c.activeSticks[i])) >= kIdleStickMove;
+        if (used) {
+            Used(c);
+            c.activeButtons = b;
+            c.activeLt = lt;
+            c.activeRt = rt;
+            memcpy(c.activeSticks, v, sizeof c.activeSticks);
+        }
         // motor check: are both triggers part-way in?
         c.lastLt = lt;
         c.lastRt = rt;

@@ -77,6 +77,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   - a nickname;
   - whether game rumble is passed on;
   - the Xbox button's light: by default it shows the battery, bright when full and dimmer as it runs down, and the slider shows the brightness it is using. Untick **Xbox button light shows the battery** to set the brightness yourself with the slider;
+  - how long it stays on when idle: off after 5, 10, 15 (the default, about what the controller does on its own), 30 or 60 minutes without use, or never. A drifting stick doesn't count as use ([how](../gipdongle/README.md#the-bridge-stage-4));
   - the body colour;
   - rumble tests and power off (or **Forget**, for a controller that is off);
   - **Headphones:** whether this controller's jack gets sound, its volume (the ceiling that Windows' volume turns down from) and sidetone, and what the jack is doing.
