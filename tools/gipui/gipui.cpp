@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // gipui: the app named Oxide on screen, a window for our own Xbox Wireless
 // Adapter driver. (gipui is its working name, kept by the exe, this source and

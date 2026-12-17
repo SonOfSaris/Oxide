@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 // gamewatch.h: whether a game is using the controllers, for the desktop
 // controls (gipdongle's Radio::SetDesktop).
 //

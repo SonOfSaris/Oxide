@@ -164,7 +164,7 @@ The official limit is 8 controllers per adapter (4 with chat headsets, 2 with st
   - **Resolved:** Windows' built-in virtual controller (`xboxgipsynthetic.dll`) works on this PC. See the section on it below.
 - **Reverting.** Switching the adapter to WinUSB disables Microsoft's stack for it. To undo it, reinstall the original driver in Device Manager. Keep a note of `oem41.inf`.
 - **Channel handling.** xone never changes channel once controllers are connected. A port may handle Wi-Fi interference worse than Microsoft's driver.
-- **Licensing.** xone and xow are **GPL-2.0**. Porting their code makes this project GPL-2.0 too.
+- **Licensing.** xone's code is **GPL-2.0-or-later**. Porting it keeps this project under the GPL: it is GPL-3.0-only, which xone's "or later" allows.
   - The adapter firmware is Microsoft's. Load it from the local driver store and never redistribute it.
 - **Online games.** Macros and turbo functions may break the terms of service of competitive online games.
 

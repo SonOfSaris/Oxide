@@ -11,7 +11,7 @@ gipdongle talks to the Xbox Wireless Adapter's chip (045E:02E6, MediaTek MT7612U
 - **`gipdongle.cpp`:** the command line.
 - **[gipui](../gipui/README.md):** a window that runs the same driver.
 
-The code is ported from [xone](https://github.com/dlundqvist/xone) (GPL-2.0):
+The code is ported from [xone](https://github.com/dlundqvist/xone) (GPL-2.0-or-later):
 - **From `transport/mt76.c`:** register access, EFUSE reads, MCU command framing, the firmware upload and the radio init.
 - **From `transport/dongle.c`:** event, frame and client handling, and how GIP packets travel over the radio.
 - **From `bus/protocol.c` and `driver/gamepad.c`:** the GIP session.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 // run.h: runs gipbind, from the calling program's own folder.
 #pragma once
 

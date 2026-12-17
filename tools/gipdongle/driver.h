@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The driver core for the Xbox Wireless Adapter (045E:02E6, MediaTek MT7612U)
 // over WinUSB, shared by the gipdongle command-line tool and the gipui app:
@@ -12,6 +12,7 @@
 // bus/protocol.c and driver/gamepad.c:
 //   Copyright (C) 2021 Severin von Wnuck-Lipinski <severinvonw@outlook.de>
 //   https://github.com/dlundqvist/xone (GPL-2.0-or-later)
+//   Modified for this project, starting 2026-12-07; see the git history.
 // See tools/gipdongle/README.md.
 
 #pragma once

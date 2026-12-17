@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The GIP security handshake that authenticates a controller to the host and
 // produces the session key for the radio link. Ported from xone's
@@ -6,6 +6,7 @@
 // Windows CNG (bcrypt):
 //   Copyright (C) 2023 Severin von Wnuck-Lipinski <severinvonw@outlook.de>
 //   https://github.com/dlundqvist/xone (GPL-2.0-or-later)
+//   Modified for this project, starting 2026-12-08; see the git history.
 //
 // Two versions, both shaped like TLS 1.2:
 //   v1: client hello, certificate (RSA-2048 key), host secret (a random

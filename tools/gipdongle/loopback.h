@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Sound for the controllers' headset jacks: records what Windows plays on one
 // output device (WASAPI loopback, no administrator rights needed) and keeps

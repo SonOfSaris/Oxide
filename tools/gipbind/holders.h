@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 // holders.h: which processes hold handles to given device objects.
 //
 // Windows only says "an open handle" when it refuses to stop a device. This

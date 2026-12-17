@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 #
 # The draft drawings of each theme console's controller port: the dashed outline
 # Oxide draws for an empty slot, plus the inner details (pins, tongues, bezels,

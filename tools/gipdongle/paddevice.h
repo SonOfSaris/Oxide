@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 // paddevice.h: whether games that use XInput, DirectInput or Raw Input can see
 // Windows' virtual Xbox controllers.
 //

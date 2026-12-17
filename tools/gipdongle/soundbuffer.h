@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The sound between its recording and the controllers' headset jacks: one
 // writer (the recording thread) and one reader per jack.

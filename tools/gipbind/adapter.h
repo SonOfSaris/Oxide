@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 // adapter.h: finds the Xbox Wireless Adapter (045E:02E6) and says which driver
 // it is on. It only reads what Windows knows about the device, so it needs no
 // admin rights and never disturbs a driver that is using the adapter.

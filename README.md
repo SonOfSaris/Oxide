@@ -1,4 +1,10 @@
-# XboxControllerCustom
+# Oxide
+
+Oxide is a Windows app for Xbox One controllers on the Xbox Wireless Adapter (045E:02E6). It runs the adapter with its own driver, over WinUSB, in place of Microsoft's, and hands each controller to games as one of Windows' built-in virtual Xbox controllers. It shows every controller live, lets you drag controllers into the slots games see, and keeps settings per controller: name, colour, deadzones, the Xbox button's light, and desktop controls for when no game is using them. See [tools/gipui](tools/gipui/README.md); `gipui` is its working name.
+
+A personal project, tested on Windows 10 with the 045E:02E6 adapter. It is not made by or affiliated with Microsoft; Xbox is a trademark of Microsoft.
+
+## The project
 
 Low-level control of Xbox One controllers and the Xbox Wireless Adapter on Windows: visibility into the protocol, remote power-off, and Windows' built-in virtual controllers. The goal is an own user-mode driver for the adapter, so that slots, macros and power are under our control without hiding devices.
 
@@ -26,8 +32,8 @@ All tools build with `tools\build.bat` (Visual Studio 2019+ with C++) into `buil
 
 ## License
 
-GPL-2.0; see [LICENSE](LICENSE). The project ports code from [xone](https://github.com/dlundqvist/xone), which is also GPL-2.0.
+GPL-3.0-only; see [LICENSE](LICENSE). The adapter driver ports code from [xone](https://github.com/dlundqvist/xone), which is GPL-2.0-or-later and so allows GPL-3.0.
 
-gipui draws its window with [Dear ImGui](https://github.com/ocornut/imgui) (MIT), vendored in [third_party](third_party/README.md) with its license.
+Oxide draws its window with [Dear ImGui](https://github.com/ocornut/imgui) (MIT), vendored in [third_party](third_party/README.md) with its license.
 
 **Not included:** the adapter firmware (`FW_ACC_00U.bin`). It belongs to Microsoft, and the tools load it from the local Windows driver store at runtime.

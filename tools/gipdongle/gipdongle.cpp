@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // gipdongle: Stage 1 of our own driver for the Xbox Wireless Adapter
 // (045E:02E6, MediaTek MT76x2U). Talks to the adapter's chip through WinUSB
@@ -16,6 +16,7 @@
 // bus/protocol.c and driver/gamepad.c:
 //   Copyright (C) 2021 Severin von Wnuck-Lipinski <severinvonw@outlook.de>
 //   https://github.com/dlundqvist/xone (GPL-2.0-or-later)
+//   Modified for this project, starting 2026-12-06; see the git history.
 //
 //   gipdongle info                  chip ID, MAC, firmware state (read-only)
 //   gipdongle reset                 reset the chip's MCU (Linux mt76's vendor reset)

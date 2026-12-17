@@ -45,9 +45,9 @@ The reference is [xone](https://github.com/dlundqvist/xone), the Linux kernel dr
 ## Decisions to make before Stage 1
 
 1. **License.**
-   - Porting xone's code makes this project GPL-2.0. That is fine for personal use; it matters only if you distribute it.
+   - Porting xone's code puts this project under the GPL (GPL-3.0-only since 2026-12-17; xone's "or later" allows that). That is fine for personal use; it matters only if you distribute it.
    - The alternative is a clean-room version from the MS-GIPUSB spec plus our own captures. That is much slower, and the radio layer has no public spec.
-   - **Recommendation:** accept GPL-2.0.
+   - **Recommendation:** accept the GPL.
 2. **Version control.**
    - The folder is not a git repository yet.
    - The port is large enough to need history and the ability to roll back.
