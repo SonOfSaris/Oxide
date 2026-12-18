@@ -1,9 +1,14 @@
 // Client side of the gipsvc helper's named pipe.
 //
 // Protocol: the client sends one request line ("status", "list", "off all",
-// "off <device id>", "policy", "policy sleep on|off") as a single pipe
-// message. The helper answers with one message: a first line "ok" or
+// "off <device id>", "policy", "policy sleep on|off", "guard") as a single
+// pipe message. The helper answers with one message: a first line "ok" or
 // "error <reason>", then plain-text lines.
+//
+// "guard" is for Oxide, run as administrator: the helper watches the program
+// that asked, and when it ends, however it ends, puts the adapter back on
+// Microsoft's driver. The answer can take a while if it is still putting the
+// adapter back after the last program it watched.
 #pragma once
 
 #include "gip.h"

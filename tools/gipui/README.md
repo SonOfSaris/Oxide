@@ -20,6 +20,14 @@ build\gipui.exe
 - creating Windows' virtual controllers;
 - switching the adapter's driver, which Oxide does by running `gipbind` from the same folder.
 
+**It takes the adapter over while it runs.** When Oxide starts, it moves the adapter from Microsoft's driver to WinUSB and starts our driver, with no button to press. When it ends, Microsoft's driver comes back. This holds however Oxide ends: closed, Alt+F4, **Quit** in the tray, ended in Task Manager, crashed, or closed by a shutdown.
+- **Who puts it back:** the [helper service](../gipsvc/README.md#giving-the-adapter-back-when-oxide-ends), not Oxide. Oxide asks it first, and it then watches Oxide's process, so nothing in Oxide has to run at the end. Task Manager ends a process without letting it run anything.
+- **Without the service,** or with one older than this, Oxide leaves the adapter alone and says so in the Adapter row. Its buttons still work. Install the service from an elevated terminal: `build\gipsvc.exe install`.
+- **Plugging the adapter in** while Oxide runs takes it over too.
+- **Stop**, **Stop and turn controllers off** or **Back to Microsoft's driver** end the taking over until Oxide starts again or **Start** is pressed. Microsoft's driver still comes back when Oxide ends.
+- **If the switch fails** (a game holding a controller can refuse to let go), Oxide leaves the adapter on Microsoft's driver and the log says why.
+- **Close to tray** still only hides the window: the driver runs on. **Quit** in the tray ends Oxide.
+
 Settings are kept in `%ProgramData%\XboxControllerCustom\gipui.ini`.
 
 **Why there.** They used to be in `%LOCALAPPDATA%\XboxControllerCustom\gipui.ini`. Windows gives a program started from a packaged (Store-style) app that app's private copy of `AppData`, so Oxide found different settings depending on what had started it. `%ProgramData%` is the same folder for every caller.
@@ -46,7 +54,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 
 **Top bar:** three rows on the left, then the headphones' block, then the logo.
 - **Adapter:** which driver the adapter is on, with buttons to switch between WinUSB and Microsoft's driver.
-  Oxide looks once a second while its window is open, so plugging the adapter in, pulling it out or changing its driver elsewhere shows up by itself.
+  Oxide looks once a second, so plugging the adapter in, pulling it out or changing its driver elsewhere shows up by itself. Hovering over **Adapter** says that Microsoft's driver comes back when Oxide closes. **not taken over by itself** beside the buttons means the helper service can't promise that; hovering over it says why.
 - **Our driver:**
   - **Start**, **Stop**, and **Stop and turn controllers off**.
   - **A radio that passes on nonsense** ([why](../gipdongle/README.md#starting-the-firmware-demo-and-radio)) makes the driver start again by itself, which resets the adapter's chip, if no controller is connected. If that fails twice in a row, the driver stops and says to unplug the adapter and plug it back in, rather than looking ready while no controller can connect.

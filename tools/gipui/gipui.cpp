@@ -7,7 +7,9 @@
 //   - along the top: which driver the adapter is on, switching between WinUSB
 //     and Microsoft's driver (through gipbind), starting and stopping ours,
 //     and pairing; then the headphones' controls in a block of their own, and
-//     the logo and the name in the corner;
+//     the logo and the name in the corner. It takes the adapter over by
+//     itself while it runs, and the helper service (tools/gipsvc) gives it
+//     back to Microsoft's driver when Oxide ends, however it ends;
 //   - a row of virtual slots, each one of Windows' built-in virtual Xbox
 //     controllers, showing what games see from it (its live XInput state) and
 //     the controller plugged into it. Drag between slots to swap;
@@ -26,6 +28,7 @@
 // Its icon is gipui.ico, linked in through gipui.rc and made from logo.svg.
 // Drawn with Dear ImGui (MIT, third_party/imgui). See tools/gipui/README.md.
 
+#include "../common/helper.h"
 #include "../gipbind/adapter.h"
 #include "../gipbind/run.h"
 #include "../gipdongle/driver.h"
@@ -129,10 +132,11 @@ struct AdapterStatus {
     const char* mode = "";
 };
 
-// Looks at the adapter once a second for as long as the window shows it, so
-// plugging it in, pulling it out or changing its driver elsewhere shows up by
-// itself. It has a thread of its own because Windows can hold such a question
-// up while it installs a device, and the window must not wait for that.
+// Looks at the adapter once a second for as long as something asks (the window
+// and TakeOverStep, which asks in the tray too), so plugging it in, pulling it
+// out or changing its driver elsewhere shows up by itself. It has a thread of
+// its own because Windows can hold such a question up while it installs a
+// device, and the window must not wait for that.
 class AdapterWatch {
 public:
     void Start() {
@@ -2796,13 +2800,104 @@ bool PairButton(bool pairing) {
     return clicked;
 }
 
+void StartDriver() {
+    DriverHost::Options o;
+    o.slots = g_config.slots;
+    o.settings = g_config.settings;
+    o.headphones = g_config.headphones;
+    o.headphonesDevice = g_config.headphonesDevice;
+    o.headphonesCopy = g_config.headphonesCopy;
+    g_driver.Start(o);
+}
+
+// ---------------------------------------------------------------------------
+// Taking the adapter over while Oxide runs
+//
+// The helper service (tools/gipsvc) puts the adapter back on Microsoft's driver
+// when Oxide ends, however it ends: closed, ended in Task Manager, crashed, or
+// closed by a shutdown. It holds a handle to Oxide's process for that, so
+// nothing in Oxide has to run. Once it has said it will ("guard"), Oxide moves
+// the adapter to WinUSB and starts our driver by itself: when it starts, and
+// again whenever the adapter is plugged in. Without the service it leaves the
+// adapter alone, and its buttons still work.
+// ---------------------------------------------------------------------------
+
+enum class GuardState { kAsking, kHeld, kRefused };
+std::atomic<GuardState> g_guard{GuardState::kAsking};
+std::string g_guardWhy;  // why not, written before kRefused is stored
+
+void AskForGuard() {
+    std::thread([] {
+        std::string response;
+        DWORD err = 0;
+        const bool answered = helper::Request("guard", &response, &err);
+        if (answered && response.rfind("ok\n", 0) == 0) {
+            printf("Helper service: %s", response.c_str() + 3);
+            g_guard = GuardState::kHeld;
+            return;
+        }
+        if (!answered)
+            g_guardWhy = "the helper service is not running (" + gip::ErrorText(err) + ")";
+        else if (response.rfind("error unknown request", 0) == 0)
+            g_guardWhy = "the helper service is out of date";
+        else
+            g_guardWhy = "the helper service said: " + response.substr(response.rfind("error ", 0) == 0 ? 6 : 0);
+        while (!g_guardWhy.empty() && g_guardWhy.back() == '\n') g_guardWhy.pop_back();
+        printf("Not taking the adapter over: %s. Install the service from an elevated terminal: gipsvc install\n",
+               g_guardWhy.c_str());
+        g_guard = GuardState::kRefused;
+    }).detach();
+}
+
+struct TakeOver {
+    bool off = false;        // the user stopped it, or chose Microsoft's driver
+    bool tried = false;      // the adapter, since it was plugged in, has had its try
+    bool switching = false;  // gipbind winusb is running for it
+};
+TakeOver g_takeOver;
+
+// Called every time round the main loop, in the tray too.
+void TakeOverStep() {
+    TakeOver& t = g_takeOver;
+    if (g_guard != GuardState::kHeld || t.off || g_toolBusy) return;
+    const AdapterStatus a = g_adapter.Get();  // after the busy check: gipbind's last look is in
+    if (!a.known) return;
+    if (!a.present) {
+        t.tried = t.switching = false;
+        return;
+    }
+    const bool stopped = g_driver.state() == DriverHost::State::kStopped;
+    if (t.switching) {  // gipbind winusb has finished
+        t.switching = false;
+        if (a.onWinUsb && stopped) {
+            StartDriver();
+        } else if (!a.onWinUsb) {
+            printf("Oxide could not take the adapter over (see above). Its buttons still work.\n");
+            t.off = true;
+        }
+        return;
+    }
+    if (t.tried || !stopped) return;
+    t.tried = true;
+    if (a.onWinUsb) {
+        StartDriver();
+    } else {
+        printf("Taking the adapter over from Microsoft's driver; it goes back when Oxide closes.\n");
+        t.switching = true;
+        GipbindAsync(L"winusb");
+    }
+}
+
 // The top bar. From the left: three rows for the adapter, our driver and the
 // radio's figures; the headphones' block; the logo. The block is the tallest,
 // by its frame, so the rows and the logo start level with the block's own rows.
 void DrawTopBar(const RadioView& rv, bool running) {
     const AdapterStatus a = g_adapter.Get();
     const DriverHost::State st = g_driver.state();
-    const bool busy = g_toolBusy.load(), stopped = st == DriverHost::State::kStopped;
+    // Until the helper service answers, it may still be putting the adapter
+    // back after the last Oxide, so the buttons that touch the adapter wait.
+    const bool busy = g_toolBusy.load() || g_guard == GuardState::kAsking;
+    const bool stopped = st == DriverHost::State::kStopped;
     const ImVec4 warn = Vec(T().warn);
     const ImGuiStyle& style = ImGui::GetStyle();
     const ImVec2 start = ImGui::GetCursorPos();
@@ -2821,6 +2916,9 @@ void DrawTopBar(const RadioView& rv, bool running) {
 
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("Adapter");
+    if (ImGui::IsItemHovered() && g_guard == GuardState::kHeld)
+        ImGui::SetTooltip("Oxide moves the adapter to our driver while it runs. When it closes, however it closes\n"
+                          "(Task Manager and shutdowns too), the helper service puts Microsoft's driver back.");
     ImGui::SameLine(labelW);
     if (!a.known)
         ImGui::TextDisabled("checking...");
@@ -2832,13 +2930,30 @@ void DrawTopBar(const RadioView& rv, bool running) {
         ImGui::Text("%s, running: %s", a.mode, a.started ? "yes" : "no");
     ImGui::SameLine();
     ImGui::BeginDisabled(busy || !stopped || !a.present);
-    if (ImGui::Button("Use our driver (WinUSB)")) GipbindAsync(L"winusb");
+    if (ImGui::Button("Use our driver (WinUSB)")) {
+        g_takeOver.off = false;
+        g_takeOver.tried = true;
+        GipbindAsync(L"winusb");
+    }
     ImGui::SameLine();
-    if (ImGui::Button("Back to Microsoft's driver")) GipbindAsync(L"microsoft");
+    if (ImGui::Button("Back to Microsoft's driver")) {
+        g_takeOver.off = true;  // until Oxide starts again, or Start
+        GipbindAsync(L"microsoft");
+    }
     ImGui::EndDisabled();
     if (busy) {
         ImGui::SameLine();
-        ImGui::TextDisabled("gipbind is working...");
+        ImGui::TextDisabled(g_guard == GuardState::kAsking ? "asking the helper service..."
+                            : g_takeOver.switching         ? "taking the adapter over..."
+                                                           : "gipbind is working...");
+    } else if (g_guard == GuardState::kRefused) {
+        ImGui::SameLine();
+        ImGui::TextColored(warn, "not taken over by itself");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Oxide moves the adapter to our driver when it starts, once the helper service has\n"
+                              "said it will put Microsoft's driver back when Oxide closes. But %s.\n"
+                              "Install it from an elevated terminal: gipsvc install",
+                              g_guardWhy.c_str());
     }
 
     ImGui::AlignTextToFramePadding();
@@ -2863,13 +2978,9 @@ void DrawTopBar(const RadioView& rv, bool running) {
     ImGui::SameLine();
     ImGui::BeginDisabled(!stopped || busy || !a.onWinUsb);
     if (ImGui::Button("Start")) {
-        DriverHost::Options o;
-        o.slots = g_config.slots;
-        o.settings = g_config.settings;
-        o.headphones = g_config.headphones;
-        o.headphonesDevice = g_config.headphonesDevice;
-        o.headphonesCopy = g_config.headphonesCopy;
-        g_driver.Start(o);
+        g_takeOver.off = false;
+        g_takeOver.tried = true;
+        StartDriver();
     }
     ImGui::EndDisabled();
     if (stopped && a.known && a.present && !a.onWinUsb) {
@@ -2878,9 +2989,15 @@ void DrawTopBar(const RadioView& rv, bool running) {
     }
     ImGui::SameLine();
     ImGui::BeginDisabled(st != DriverHost::State::kRunning);
-    if (ImGui::Button("Stop")) g_driver.RequestStop(false);
+    if (ImGui::Button("Stop")) {
+        g_takeOver.off = true;  // until Oxide starts again, or Start
+        g_driver.RequestStop(false);
+    }
     ImGui::SameLine();
-    if (ImGui::Button("Stop and turn controllers off")) g_driver.RequestStop(true);
+    if (ImGui::Button("Stop and turn controllers off")) {
+        g_takeOver.off = true;
+        g_driver.RequestStop(true);
+    }
     ImGui::SameLine();
     if (PairButton(rv.pairing)) {
         const bool on = !rv.pairing;
@@ -3618,6 +3735,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_main.ctx = CreateUiContext(hwnd);
 
     g_adapter.Start();
+    AskForGuard();
 
     bool done = false;
     while (!done) {
@@ -3628,6 +3746,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             if (msg.message == WM_QUIT) done = true;
         }
         if (done) break;
+        TakeOverStep();
         g_log.Take(&g_ui.log, &g_ui.logSeen);
         if (g_ui.log.size() > 5000) g_ui.log.erase(g_ui.log.begin(), g_ui.log.begin() + long(g_ui.log.size() - 5000));
 

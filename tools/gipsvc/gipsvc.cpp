@@ -1,37 +1,49 @@
 // gipsvc: background helper that turns Xbox controllers off on request, so
-// normal programs can do it without a UAC prompt, and (policy permitting)
-// turns them all off when the PC goes to sleep.
+// normal programs can do it without a UAC prompt, (policy permitting) turns
+// them all off when the PC goes to sleep, and puts the adapter back on
+// Microsoft's driver when Oxide ends.
 //
 // Runs as the Windows service "XboxGipHelper" under LocalService, or under
 // LocalSystem only if LocalService cannot reach the driver. It answers
 // one-line requests on \\.\pipe\XboxGipHelper (protocol in common/helper.h):
-//   status                  account, driver path, policy, recent actions
+//   status                  account, driver path, policy, guard, recent actions
 //   list                    connected controllers
 //   off [all|<id>]          turn controllers off
 //   policy [sleep on|off]   show or set "turn controllers off on sleep"
+//   guard                   (administrators) when the asking program ends, put
+//                           the adapter back on Microsoft's driver
 // Only local interactive users and administrators may open the pipe. The
-// policy lives in the service's Parameters registry key (OffOnSleep, default 1).
+// policy lives in the service's Parameters registry key (OffOnSleep, default 1),
+// and so does the guard (GuardPid, GuardStarted) until the adapter is back.
 //
 // From an elevated terminal:
-//   gipsvc install [--system]   copy to Program Files, register, start
-//   gipsvc uninstall            stop, unregister, remove the copy
+//   gipsvc install [--system]   copy it and gipbind to Program Files, register, start
+//   gipsvc uninstall            stop, unregister, remove the copies
 // See tools/gipsvc/README.md.
 
 #include "../common/gip.h"
 #include "../common/helper.h"
+#include "../gipbind/adapter.h"
+#include "../gipbind/run.h"
 
+#include <fcntl.h>
+#include <io.h>
 #include <sddl.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <thread>
 
 namespace {
 
 constexpr wchar_t kDisplayName[] = L"Xbox Controller Helper (XboxControllerCustom)";
 constexpr wchar_t kDescription[] =
-    L"Turns Xbox controllers off on request from local programs. Part of XboxControllerCustom.";
-constexpr char kVersion[] = "0.1";
+    L"Turns Xbox controllers off on request from local programs, and gives the Xbox Wireless Adapter back to "
+    L"Microsoft's driver when Oxide ends. Part of XboxControllerCustom.";
+constexpr char kVersion[] = "0.2";
 
 // Interactive users get read/write; SYSTEM and Administrators get full access.
 // Nobody else, and remote clients are rejected at creation time too.
@@ -64,10 +76,40 @@ std::string Now() {
     return b;
 }
 
+// Keeps a line for `status`, and writes it to the log (ServiceMain points
+// stdout at gipsvc.log, beside the service's program).
 void Remember(const std::string& line) {
     std::lock_guard<std::mutex> lock(g_recentMu);
     g_recent.push_back(Now() + "  " + line);
     while (g_recent.size() > 20) g_recent.pop_front();
+    printf("%s\n", g_recent.back().c_str());
+}
+
+// The service's own folder, with a trailing backslash: Program Files, where
+// only administrators can change what it runs.
+std::wstring OwnFolder() {
+    wchar_t self[MAX_PATH];
+    const std::wstring path(self, GetModuleFileNameW(nullptr, self, MAX_PATH));
+    return path.substr(0, path.find_last_of(L'\\') + 1);
+}
+
+// The service's output goes to gipsvc.log in its own folder, where only
+// administrators can change it. It starts afresh once past 1 MB. Others can
+// read it meanwhile: _wfreopen_s would have opened it for the service alone.
+void OpenLog() {
+    const std::wstring path = OwnFolder() + L"gipsvc.log";
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a) &&
+        (a.nFileSizeHigh || a.nFileSizeLow > 1024 * 1024))
+        DeleteFileW(path.c_str());
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    FILE* f = nullptr;
+    freopen_s(&f, "NUL", "w", stdout);  // a service starts without a usable stdout
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_APPEND | _O_TEXT);
+    if (fd < 0 || _dup2(fd, _fileno(stdout)) != 0) return;
+    setvbuf(stdout, nullptr, _IONBF, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -216,6 +258,243 @@ void OnSuspend() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The adapter guard: Microsoft's driver comes back when Oxide ends
+//
+// Oxide takes the Xbox Wireless Adapter for our own driver while it runs. It
+// asks for the guard first, and the service then holds a handle to Oxide's
+// process. When that process ends, however it ends (closed, ended in Task
+// Manager, crashed, or closed by a shutdown), the service runs gipbind
+// microsoft from its own folder. Nothing in Oxide has to run for that.
+//
+// The guard is kept in the registry until the adapter is back. If the service
+// stops first (a shutdown, a power cut), it puts the adapter back when it next
+// starts, unless the same Oxide is still running.
+// ---------------------------------------------------------------------------
+
+constexpr int kHandBackTries = 3;         // then wait for the service's next start
+constexpr DWORD kPreshutdownMs = 60000;  // how long a shutdown waits for a hand-back under way
+
+struct Guard {
+    std::mutex mu;
+    std::condition_variable idle;  // a hand-back run ended
+    HANDLE process = nullptr;      // the program watched, until it ends
+    DWORD pid = 0;
+    std::string name;
+    bool owed = false;     // it has ended, and the adapter is not back yet
+    bool running = false;  // gipbind microsoft is running
+    int failures = 0;      // since it ended
+};
+
+Guard g_guard;
+HANDLE g_guardChanged = nullptr;  // wakes the hand-back thread
+
+void SaveGuard(DWORD pid, ULONGLONG started) {
+    HKEY key;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, ParamsKey().c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
+                        nullptr) != ERROR_SUCCESS)
+        return;
+    RegSetValueExW(key, L"GuardPid", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&pid), sizeof pid);
+    RegSetValueExW(key, L"GuardStarted", 0, REG_QWORD, reinterpret_cast<const BYTE*>(&started), sizeof started);
+    RegCloseKey(key);
+}
+
+void ClearGuard() {
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, ParamsKey().c_str(), 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
+    RegDeleteValueW(key, L"GuardPid");
+    RegDeleteValueW(key, L"GuardStarted");
+    RegCloseKey(key);
+}
+
+bool LoadGuard(DWORD* pid, ULONGLONG* started) {
+    DWORD size = sizeof *pid;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, ParamsKey().c_str(), L"GuardPid", RRF_RT_REG_DWORD, nullptr, pid, &size) !=
+        ERROR_SUCCESS)
+        return false;
+    size = sizeof *started;
+    *started = 0;
+    RegGetValueW(HKEY_LOCAL_MACHINE, ParamsKey().c_str(), L"GuardStarted", RRF_RT_REG_QWORD, nullptr, started, &size);
+    return true;
+}
+
+// When the process started: with its id, it names one process for good.
+ULONGLONG StartTime(HANDLE process) {
+    FILETIME created, exited, kernel, user;
+    if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) return 0;
+    return (ULONGLONG(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+}
+
+std::string ProcessName(HANDLE process) {
+    wchar_t path[MAX_PATH];
+    DWORD n = MAX_PATH;
+    if (!QueryFullProcessImageNameW(process, 0, path, &n)) return "?";
+    const wchar_t* slash = wcsrchr(path, L'\\');
+    char name[MAX_PATH];
+    snprintf(name, sizeof name, "%ls", slash ? slash + 1 : path);
+    return name;
+}
+
+bool RunsElevated(HANDLE process) {
+    HANDLE token;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return false;
+    TOKEN_ELEVATION e = {};
+    DWORD n = 0;
+    const bool elevated = GetTokenInformation(token, TokenElevation, &e, sizeof e, &n) && e.TokenIsElevated;
+    CloseHandle(token);
+    return elevated;
+}
+
+std::string PidText(const Guard& g) { return "pid " + std::to_string(g.pid) + " (" + g.name + ")"; }
+
+// Service start: carries on with a guard the registry still holds.
+void LoadGuardAtStart() {
+    DWORD pid = 0;
+    ULONGLONG started = 0;
+    if (!LoadGuard(&pid, &started)) return;
+    std::lock_guard<std::mutex> lock(g_guard.mu);
+    g_guard.pid = pid;
+    HANDLE p = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (p && StartTime(p) == started && WaitForSingleObject(p, 0) == WAIT_TIMEOUT) {
+        g_guard.process = p;
+        g_guard.name = ProcessName(p);
+        Remember("guard: still watching " + PidText(g_guard));
+        return;
+    }
+    if (p) CloseHandle(p);
+    g_guard.name = "gone";
+    g_guard.owed = true;
+    Remember("guard: " + PidText(g_guard) + " ended while the service was stopped; putting the adapter back");
+}
+
+// The "guard" request. The program asking is the one at the other end of the
+// pipe, so it cannot name another.
+std::string TakeGuard(HANDLE pipe) {
+    ULONG pid = 0;
+    if (!GetNamedPipeClientProcessId(pipe, &pid))
+        return "error cannot tell which program asked: " + gip::ErrorText(GetLastError()) + "\n";
+    HANDLE p = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) return "error cannot open the program that asked: " + gip::ErrorText(GetLastError()) + "\n";
+    if (!RunsElevated(p)) {
+        CloseHandle(p);
+        return "error only a program running as administrator can have the guard\n";
+    }
+    std::unique_lock<std::mutex> lock(g_guard.mu);
+    if (g_guard.process && WaitForSingleObject(g_guard.process, 0) == WAIT_TIMEOUT) {
+        CloseHandle(p);
+        if (g_guard.pid == pid) return "ok\nalready watching this program\n";
+        return "error " + PidText(g_guard) + " has the guard\n";
+    }
+    // A hand-back under way finishes first, so the program finds the adapter
+    // on Microsoft's driver rather than half way there.
+    if (!g_guard.idle.wait_for(lock, std::chrono::minutes(2), [] { return !g_guard.running; })) {
+        CloseHandle(p);
+        return "error still putting the adapter back after the last program\n";
+    }
+    if (g_guard.owed) Remember("guard: " + PidText(g_guard) + "'s hand-back is no longer needed");
+    if (g_guard.process) CloseHandle(g_guard.process);  // ended, not yet seen by the hand-back thread
+    g_guard.process = p;
+    g_guard.pid = pid;
+    g_guard.name = ProcessName(p);
+    g_guard.owed = false;
+    g_guard.failures = 0;
+    SaveGuard(pid, StartTime(p));
+    Remember("guard: watching " + PidText(g_guard));
+    lock.unlock();
+    SetEvent(g_guardChanged);
+    return "ok\nwatching pid " + std::to_string(pid) +
+           ": when it ends, the adapter goes back to Microsoft's driver\n";
+}
+
+std::string GuardText() {
+    std::lock_guard<std::mutex> lock(g_guard.mu);
+    if (g_guard.process) return "watching " + PidText(g_guard);
+    if (g_guard.running) return "putting the adapter back after " + PidText(g_guard);
+    if (g_guard.owed && g_guard.failures >= kHandBackTries)
+        return "gave up putting the adapter back; tries again when the service starts";
+    if (g_guard.owed) return "putting the adapter back after " + PidText(g_guard) + " (waiting for the adapter)";
+    return "none";
+}
+
+// The adapter is back when it runs on Microsoft's driver with no problem.
+bool AdapterHome(const adapter::State& s) {
+    return _wcsicmp(s.service.c_str(), adapter::kMicrosoftService) == 0 && s.started && !s.problem;
+}
+
+// Waits for the watched program to end, then puts the adapter back. If the
+// adapter is not plugged in, it looks again every 5 s; if gipbind fails, it
+// tries again after 10 s, three times in all. It finishes a run under way
+// before it stops, so a stop or a shutdown never cuts a driver change short.
+void HandBackThread() {
+    DWORD timeout = INFINITE;
+    for (;;) {
+        HANDLE waits[3] = {g_stopEvent, g_guardChanged, nullptr};
+        DWORD count = 2;
+        {
+            // A handle of its own to wait on: TakeGuard may close the shared one.
+            std::lock_guard<std::mutex> lock(g_guard.mu);
+            if (g_guard.process && DuplicateHandle(GetCurrentProcess(), g_guard.process, GetCurrentProcess(),
+                                                   &waits[2], SYNCHRONIZE, FALSE, 0))
+                ++count;
+        }
+        const DWORD woke = WaitForMultipleObjects(count, waits, FALSE, timeout);
+        if (waits[2]) CloseHandle(waits[2]);
+        if (woke == WAIT_OBJECT_0) return;
+        timeout = INFINITE;
+        {
+            std::lock_guard<std::mutex> lock(g_guard.mu);
+            if (g_guard.process && WaitForSingleObject(g_guard.process, 0) == WAIT_OBJECT_0) {
+                DWORD code = 0;
+                GetExitCodeProcess(g_guard.process, &code);
+                char text[32];
+                snprintf(text, sizeof text, "0x%lX", code);
+                Remember("guard: " + PidText(g_guard) + " ended (exit code " + text +
+                         "); putting the adapter back on Microsoft's driver");
+                CloseHandle(g_guard.process);
+                g_guard.process = nullptr;
+                g_guard.owed = true;
+                g_guard.failures = 0;
+            }
+            if (!g_guard.owed || g_guard.process || g_guard.failures >= kHandBackTries) continue;
+        }
+        const adapter::State s = adapter::Look();
+        std::unique_lock<std::mutex> lock(g_guard.mu);
+        if (!g_guard.owed || g_guard.process) continue;  // a new guard came meanwhile
+        if (!s.present) {
+            timeout = 5000;
+            continue;
+        }
+        if (AdapterHome(s)) {
+            Remember("guard: the adapter is on Microsoft's driver");
+            g_guard.owed = false;
+            ClearGuard();
+            continue;
+        }
+        g_guard.running = true;
+        lock.unlock();
+        printf("%s  > gipbind microsoft\n", Now().c_str());
+        DWORD code = 1;
+        const bool ran = RunGipbind(L"microsoft", &code);
+        lock.lock();
+        g_guard.running = false;
+        if (ran && code == 0) {
+            Remember("guard: the adapter is back on Microsoft's driver");
+            g_guard.owed = false;
+            ClearGuard();
+        } else if (++g_guard.failures < kHandBackTries) {
+            Remember("guard: gipbind microsoft " + (ran ? "failed (exit code " + std::to_string(code) + ")"
+                                                         : std::string("could not run")) +
+                     "; trying again in 10 s");
+            timeout = 10000;
+        } else {
+            Remember("guard: gipbind microsoft failed " + std::to_string(kHandBackTries) +
+                     " times; trying again when the service next starts");
+        }
+        lock.unlock();
+        g_guard.idle.notify_all();
+    }
+}
+
 std::string Handle(const std::string& request) {
     std::string cmd = request, arg;
     size_t sp = request.find(' ');
@@ -234,6 +513,10 @@ std::string Handle(const std::string& request) {
              "\n";
         s += "control-path: " + std::string(ControlPath(g_probe)) + "\n";
         s += "turn controllers off on sleep: " + std::string(OnOff(g_offOnSleep.load())) + "\n";
+        s += "adapter guard: " + GuardText() + "\n";
+        char log[MAX_PATH + 8];
+        snprintf(log, sizeof log, "log: %lsgipsvc.log\n", OwnFolder().c_str());
+        s += log;
         s += "recent:\n";
         std::lock_guard<std::mutex> lock(g_recentMu);
         for (const auto& r : g_recent) s += "  " + r + "\n";
@@ -295,7 +578,7 @@ std::string Handle(const std::string& request) {
         return (allOk ? "ok\n" : "error not every controller turned off\n") + body;
     }
 
-    return "error unknown request (status, list, off [all|<id>], policy [sleep on|off])\n";
+    return "error unknown request (status, list, off [all|<id>], policy [sleep on|off], guard)\n";
 }
 
 // ---------------------------------------------------------------------------
@@ -322,7 +605,7 @@ void ServeClient(HANDLE pipe) {
     for (char c : request)
         if (c < 0x20 || c > 0x7E) return;
 
-    std::string response = Handle(request);
+    std::string response = request == "guard" ? TakeGuard(pipe) : Handle(request);
     PipeIo(pipe, true, response.data(), DWORD(response.size()), 5000, &n);
     char ignored[16];
     PipeIo(pipe, false, ignored, sizeof ignored, 2000, &n);  // wait (bounded) for the client to close
@@ -380,15 +663,19 @@ void SetState(DWORD state) {
     SERVICE_STATUS s = {};
     s.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     s.dwCurrentState = state;
-    s.dwControlsAccepted =
-        state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT : 0;
-    s.dwWaitHint = state == SERVICE_STOP_PENDING ? 10000 : 0;
+    // Preshutdown comes before the shutdown proper, while drivers can still
+    // change, and Windows waits for it (kPreshutdownMs, set at install).
+    s.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN |
+                                                          SERVICE_ACCEPT_PRESHUTDOWN | SERVICE_ACCEPT_POWEREVENT
+                                                    : 0;
+    s.dwWaitHint = state == SERVICE_STOP_PENDING ? 60000 : 0;  // a hand-back under way finishes first
     SetServiceStatus(g_statusHandle, &s);
 }
 
 DWORD WINAPI Control(DWORD code, DWORD eventType, LPVOID, LPVOID) {
     switch (code) {
     case SERVICE_CONTROL_STOP:
+    case SERVICE_CONTROL_PRESHUTDOWN:
     case SERVICE_CONTROL_SHUTDOWN:
         SetState(SERVICE_STOP_PENDING);
         SetEvent(g_stopEvent);
@@ -406,14 +693,20 @@ DWORD WINAPI Control(DWORD code, DWORD eventType, LPVOID, LPVOID) {
 void WINAPI ServiceMain(DWORD, LPWSTR*) {
     g_statusHandle = RegisterServiceCtrlHandlerExW(helper::kServiceName, Control, nullptr);
     if (!g_statusHandle) return;
+    OpenLog();
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_guardChanged = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_account = AccountName();
     g_probe = RunProbe();
     g_offOnSleep = LoadOffOnSleep();
     SetState(SERVICE_RUNNING);  // only now accept power events: they use the probe
     Remember("started as " + g_account + ", control path: " + ControlPath(g_probe) +
-             ", off on sleep: " + OnOff(g_offOnSleep.load()));
+             ", off on sleep: " + OnOff(g_offOnSleep.load()) + ", version " + kVersion);
+    LoadGuardAtStart();
+    std::thread handBack(HandBackThread);
     ServePipe();
+    handBack.join();
+    Remember("stopped");
     SetState(SERVICE_STOPPED);
 }
 
@@ -482,6 +775,17 @@ bool DeleteWithRetry(const std::wstring& path) {
     return false;
 }
 
+// Copies `from` over `to`, retrying while the old copy is still in use.
+bool CopyWithRetry(const std::wstring& from, const std::wstring& to) {
+    if (_wcsicmp(from.c_str(), to.c_str()) == 0) return true;
+    for (int i = 0; i < 20; ++i) {
+        if (CopyFileW(from.c_str(), to.c_str(), FALSE)) return true;
+        Sleep(250);
+    }
+    printf("Cannot copy %ls to %ls: %s\n", from.c_str(), to.c_str(), gip::ErrorText(GetLastError()).c_str());
+    return false;
+}
+
 int Install(bool forceSystem) {
     if (!gip::IsElevated()) {
         printf("Run this from an elevated terminal (Run as administrator).\n");
@@ -508,18 +812,15 @@ int Install(bool forceSystem) {
 
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(nullptr, self, MAX_PATH);
-    if (_wcsicmp(self, dest.c_str()) != 0) {
-        bool copied = false;
-        for (int i = 0; i < 20 && !copied; ++i) {
-            copied = CopyFileW(self, dest.c_str(), FALSE) != FALSE;
-            if (!copied) Sleep(250);
-        }
-        if (!copied) {
-            printf("Cannot copy to %ls: %s\n", dest.c_str(), gip::ErrorText(GetLastError()).c_str());
-            return 1;
-        }
-    }
+    if (!CopyWithRetry(self, dest)) return 1;
     printf("Binary: %ls\n", dest.c_str());
+    // The service puts the adapter back with gipbind from its own folder, never
+    // from a folder a normal user could change.
+    const bool bindCopied = CopyWithRetry(OwnFolder() + L"gipbind.exe", dir + L"\\gipbind.exe");
+    if (bindCopied)
+        printf("gipbind: %ls\\gipbind.exe\n", dir.c_str());
+    else
+        printf("Without it the service cannot put the adapter back on Microsoft's driver when Oxide ends.\n");
 
     std::wstring bin = L"\"" + dest + L"\" --service";
     const wchar_t* account = forceSystem ? L"LocalSystem" : L"NT AUTHORITY\\LocalService";
@@ -540,6 +841,9 @@ int Install(bool forceSystem) {
     }
     SERVICE_DESCRIPTIONW desc = {const_cast<LPWSTR>(kDescription)};
     ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
+    SERVICE_PRESHUTDOWN_INFO pre = {kPreshutdownMs};
+    if (!ChangeServiceConfig2W(svc, SERVICE_CONFIG_PRESHUTDOWN_INFO, &pre))
+        printf("Cannot set the shutdown wait: %s\n", gip::ErrorText(GetLastError()).c_str());
     printf("Service '%ls' registered (automatic start) as %ls.\n", helper::kServiceName, account);
 
     std::string status;
@@ -557,6 +861,7 @@ int Install(bool forceSystem) {
     }
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
+    ok = ok && bindCopied;
 
     if (ok) {
         size_t nl = status.find('\n');
@@ -595,22 +900,26 @@ int Uninstall() {
     CloseServiceHandle(scm);
 
     std::wstring dir = InstallDir();
-    if (DeleteWithRetry(dir + L"\\gipsvc.exe")) {
+    bool removed = true;
+    for (const wchar_t* file : {L"\\gipsvc.exe", L"\\gipbind.exe", L"\\gipsvc.log"}) {
+        if (DeleteWithRetry(dir + file)) continue;
+        printf("Could not delete %ls%ls; remove it by hand.\n", dir.c_str(), file);
+        removed = false;
+    }
+    if (removed) {
         RemoveDirectoryW(dir.c_str());
         printf("Removed %ls.\n", dir.c_str());
-    } else {
-        printf("Could not delete %ls\\gipsvc.exe; remove it by hand.\n", dir.c_str());
-        ok = false;
     }
-    return ok ? 0 : 1;
+    return ok && removed ? 0 : 1;
 }
 
 void Usage() {
     printf(
         "gipsvc: background helper that turns Xbox controllers off on request\n\n"
         "From an elevated terminal:\n"
-        "  gipsvc install [--system]   copy to Program Files, register and start the service\n"
-        "                              (LocalService; --system forces LocalSystem)\n"
+        "  gipsvc install [--system]   copy it and gipbind to Program Files, register and\n"
+        "                              start the service (LocalService; --system forces\n"
+        "                              LocalSystem)\n"
         "  gipsvc uninstall            stop and remove the service and its files\n\n"
         "Then, from any terminal: gipctl status | list | off [all|<id>] | policy [sleep on|off]\n");
 }
