@@ -84,7 +84,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   - **Not yet seen:** whether a clean quit also removes the parent device at once. A crashed Oxide's device stayed behind, and the next Oxide used it without trouble.
 - **An old pad in the way:** if a program still holds a pad from before, many games can't see the new ones. The driver notices and frees it, which takes a few seconds; the line above the slots says so. If it can't, the line turns into a warning and the log lists the programs to close ([why](../gipdongle/README.md#pads-only-some-games-see)).
 
-**Controllers:** a 2 × 2 grid of large live drawings. It holds the connected controllers first, then the remembered ones, which are dimmed. **Customize** opens a dialog with four tabs:
+**Controllers:** a 2 × 2 grid of large live drawings. It holds the connected controllers first, then the remembered ones, which are dimmed. The gear in a cell's top right corner opens **Customize**, a dialog with four tabs:
 - **General:**
   - a nickname;
   - whether game rumble is passed on;
@@ -103,12 +103,12 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   - slot;
   - how long it has been connected.
 
-**Battery.** A connected controller shows a small battery in its cell's top right corner, as full as the level it reports. **Customize** shows the same as a bar, under the drawing.
+**Battery.** A connected controller shows a small battery under its drawing, beside its nickname, as full as the level it reports. **Customize** shows the same as a bar.
 - **Four levels,** which is all a controller reports: critical (drawn at 5%), low (25%), medium (50%) and full.
 - **At critical the battery flashes red.** The controller can turn itself off within minutes ([measured](../gipdongle/README.md#battery-levels)).
 - **No battery is shown** for about a second after it connects, until its first report, or while it runs on its cable without batteries.
 
-**Headset icon.** A controller with a headset in its jack shows headphones beside its battery. The icon is lit while the headset plays.
+**Headset icon.** A controller with a headset in its jack shows headphones beside its gear. The icon is lit while the headset plays.
 
 **The drawing.** It is our own drawing of an Xbox One controller, with no logo and none of Microsoft's artwork. Its outline and the places of its controls were measured from a photograph of one.
 - **Sticks:** each cap sits centred in its dark ring at rest and moves with the stick. It lights when clicked.

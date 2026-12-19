@@ -2064,10 +2064,22 @@ void DrawHeadsetIcon(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
                       col, r * 0.12f);
 }
 
+// A gear, drawn: a ring with eight teeth.
+void DrawGearIcon(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
+    dl->AddCircle(c, r * 0.55f, col, 32, r * 0.36f);
+    for (int i = 0; i < 8; ++i) {
+        const float a = float(i) * 3.14159265f / 4, dx = cosf(a), dy = sinf(a);
+        auto at = [&](float out, float side) {
+            return ImVec2(c.x + (dx * out - dy * side) * r, c.y + (dy * out + dx * side) * r);
+        };
+        dl->AddQuadFilled(at(0.62f, -0.23f), at(1.0f, -0.16f), at(1.0f, 0.16f), at(0.62f, 0.23f), col);
+    }
+}
+
 // One cell of the controller grid: the controller as a large drawing in its
-// colour, which you drag onto a slot, with its nickname and a Customize button
-// under it. Its battery is in the top right corner, with a headset's icon
-// beside it. A remembered controller that is off is dimmed, with neither.
+// colour, which you drag onto a slot, with its nickname and battery under it.
+// In the top right corner a gear opens Customize, with a headset's icon beside
+// it. A remembered controller that is off is dimmed, with only the gear.
 void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
     const float u = U();
     const ImGuiStyle& st = ImGui::GetStyle();
@@ -2077,6 +2089,33 @@ void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
     ImGui::PushID(reinterpret_cast<const char*>(m.data()), reinterpret_cast<const char*>(m.data()) + m.size());
     ImGui::BeginChild("cell", size, ImGuiChildFlags_Borders,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    // The top right corner, from the right: the gear, then a headset in the jack.
+    // The gear comes before the drawing, so it gets the click where they overlap.
+    const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize(), start = ImGui::GetCursorPos();
+    const float iconR = 9 * u;
+    const ImVec2 gear(wp.x + ws.x - st.WindowPadding.x - 2 * u - iconR, wp.y + st.WindowPadding.y + iconR + 2 * u);
+    const float gearW = ImGui::GetFrameHeight();
+    ImGui::SetCursorScreenPos(ImVec2(std::floor(gear.x - gearW / 2), std::floor(gear.y - gearW / 2)));
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));  // a plain icon until the mouse is on it
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0);
+    if (ImGui::Button("###customize", ImVec2(gearW, gearW))) {
+        g_ui.customize = m;
+        g_ui.customizeOpen = true;
+    }
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+    DrawGearIcon(dl, gear, iconR, ImGui::IsItemHovered() ? TextCol() : MutedCol());
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Customize");
+    if (c && c->headset) {
+        const float r = iconR;
+        const ImVec2 ctr(gear.x - gearW / 2 - 6 * u - r, gear.y);
+        DrawHeadsetIcon(dl, ctr, r, c->headphonesPlaying ? LiveCol() : MutedCol());
+        if (ImGui::IsMouseHoveringRect(ImVec2(ctr.x - r, ctr.y - r), ImVec2(ctr.x + r, ctr.y + r)))
+            ImGui::SetTooltip(c->headphonesPlaying ? "Headset: playing" : "Headset plugged in, not playing");
+    }
+    ImGui::SetCursorPos(start);
+
     // The drawing and the row under it, centred in the cell.
     const ImVec2 inner = ImGui::GetContentRegionAvail();
     const float rowH = ImGui::GetFrameHeight();
@@ -2094,7 +2133,6 @@ void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
         ImGui::TextUnformatted(Title(m, c).c_str());
         ImGui::EndDragDropSource();
     }
-    ImDrawList* dl = ImGui::GetWindowDrawList();
     if (hovered) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         dl->AddRectFilled(ImVec2(p0.x - 6 * u, p0.y - 6 * u), ImVec2(p0.x + w + 6 * u, p0.y + h + 6 * u),
@@ -2103,44 +2141,31 @@ void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
             ImGui::SetTooltip("Drag onto a slot to plug it in");
     }
     DrawPadAt(dl, p0, state, w, live, color);
-    // The top right corner, from the right: the battery, then a headset in the jack.
-    const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
-    const float iconR = 9 * u, iconY = wp.y + st.WindowPadding.y + iconR + 2 * u;
-    float iconX = wp.x + ws.x - st.WindowPadding.x - 2 * u;  // the right edge of the next icon
-    const Battery battery = BatteryOf(c);
-    if (battery.present) {
-        const ImVec2 bs(28 * u, 14 * u), at(iconX - bs.x, iconY - bs.y / 2);
-        DrawBatteryIcon(dl, at, bs, battery);
-        if (ImGui::IsMouseHoveringRect(at, ImVec2(at.x + bs.x, at.y + bs.y)))
-            ImGui::SetTooltip(battery.level ? "%s" : "%s. It can turn itself off within minutes.", battery.text.c_str());
-        iconX = at.x - 8 * u;
-    }
-    if (c && c->headset) {
-        const float r = iconR;
-        const ImVec2 ctr(iconX - r, iconY);
-        DrawHeadsetIcon(dl, ctr, r, c->headphonesPlaying ? LiveCol() : MutedCol());
-        if (ImGui::IsMouseHoveringRect(ImVec2(ctr.x - r, ctr.y - r), ImVec2(ctr.x + r, ctr.y + r)))
-            ImGui::SetTooltip(c->headphonesPlaying ? "Headset: playing" : "Headset plugged in, not playing");
-    }
 
+    // The row under it: the nickname, then the battery.
     std::string name;
     auto s = g_config.settings.find(m);
     if (s != g_config.settings.end()) name = s->second.name;
     if (!c) name = name.empty() ? "Off" : name + " (off)";
-    const float bw = ImGui::CalcTextSize("Customize").x + st.FramePadding.x * 2;
-    const float nw = name.empty() ? 0 : ImGui::CalcTextSize(name.c_str()).x + st.ItemSpacing.x;
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (inner.x - nw - bw) / 2));
+    const Battery battery = BatteryOf(c);
+    const ImVec2 bs(battery.present ? 28 * u : 0, 14 * u);
+    const float nw = name.empty() ? 0 : ImGui::CalcTextSize(name.c_str()).x;
+    const float gap = name.empty() || !battery.present ? 0 : st.ItemSpacing.x;
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (inner.x - nw - gap - bs.x) / 2));
     if (!name.empty()) {
         ImGui::AlignTextToFramePadding();
         if (c)
             ImGui::TextUnformatted(name.c_str());
         else
             ImGui::TextDisabled("%s", name.c_str());
-        ImGui::SameLine();
+        ImGui::SameLine(0, gap);
     }
-    if (ImGui::Button("Customize")) {
-        g_ui.customize = m;
-        g_ui.customizeOpen = true;
+    if (battery.present) {
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(ImVec2(bs.x, rowH));
+        DrawBatteryIcon(dl, ImVec2(at.x, at.y + (rowH - bs.y) / 2), bs, battery);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip(battery.level ? "%s" : "%s. It can turn itself off within minutes.", battery.text.c_str());
     }
     ImGui::EndChild();
     ImGui::PopID();
@@ -2168,7 +2193,7 @@ void DrawControllers(const std::vector<ControllerView>& cs, bool running) {
     else if (cs.empty())
         ImGui::TextDisabled("No controllers connected. Turn one on, or press Pair to pair a new one.");
     else
-        ImGui::TextDisabled("Drag a controller onto a slot. Customize names it, sets its colour and shows its details.");
+        ImGui::TextDisabled("Drag a controller onto a slot. Its gear names it, sets its colour and shows its details.");
 
     // Connected controllers first, then the ones we remember.
     std::vector<std::pair<Mac, const ControllerView*>> list;
@@ -2738,7 +2763,7 @@ void DrawHeadphonesBlock(const RadioView& rv, bool running, ImVec2 size) {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("What Windows plays goes to every controller with headphones in its jack.\n"
                           "While one plays, Windows' output is the device picked here, and goes back after.\n"
-                          "Windows' volume keys set the headsets' volume; each controller's own is in Customize.");
+                          "Windows' volume keys set the headsets' volume; each controller's own is under its gear.");
     ImGui::SameLine(0, st.ItemSpacing.x * 2);
     if (ImGui::Checkbox(kCopyLabel, &g_config.headphonesCopy)) {
         SaveConfig();
