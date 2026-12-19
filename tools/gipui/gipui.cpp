@@ -2180,9 +2180,11 @@ void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
             ImGui::TextDisabled("%s", name.c_str());
         ImGui::SameLine(0, gap);
     }
+    // The row keeps its place with nothing in it: without a nickname, there is
+    // nothing until the first battery report, or on its cable without batteries.
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(bs.x, rowH));
     if (battery.present) {
-        const ImVec2 at = ImGui::GetCursorScreenPos();
-        ImGui::Dummy(ImVec2(bs.x, rowH));
         DrawBatteryIcon(dl, ImVec2(at.x, at.y + (rowH - bs.y) / 2), bs, battery);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip(battery.level ? "%s" : "%s. It can turn itself off within minutes.", battery.text.c_str());
