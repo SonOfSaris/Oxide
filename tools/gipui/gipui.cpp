@@ -2525,14 +2525,26 @@ void DrawCustomize(const std::vector<ControllerView>& cs) {
         const PadState p = c ? FromGip(c->input, c->guide) : PadState{};
         DrawPad(p, drawW, c && c->haveInput, ColorOf(m));
         if (c && c->status >= 0) {
-            static const char* kType[] = {"no batteries", "AA batteries", "battery kit", "unknown battery"};
+            // A controller reports one of four levels, no more. The bar shows
+            // what MS-GIPUSB (3.1.5.5.2.2.1) says they mean: under 2 hours left,
+            // about 25%, about half, and close to full. Critical can be the last
+            // minutes (tools/gipdongle/README.md, "Battery levels").
+            static const char* kType[] = {"", "AA batteries", "battery kit", "unknown battery"};
             static const char* kLevel[] = {"critical", "low", "medium", "full"};
-            const int level = c->status & 3;
-            char label[64];
-            snprintf(label, sizeof label, "%s: %s", kType[(c->status >> 2) & 3], kLevel[level]);
-            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, Vec(level == 0 ? T().warn : T().live));
-            ImGui::ProgressBar(float(level + 1) / 4.0f, ImVec2(-1, 0), label);
-            ImGui::PopStyleColor();
+            static const float kFill[] = {0.05f, 0.25f, 0.5f, 1.0f};
+            const int level = c->status & 3, type = (c->status >> 2) & 3;
+            if (type == 0) {  // on its cable, where the level always says critical
+                ImGui::TextDisabled("No batteries: powered by its cable");
+            } else {
+                char label[64];
+                snprintf(label, sizeof label, "%s: %s", kType[type], kLevel[level]);
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, Vec(level == 0 ? T().warn : T().live));
+                ImGui::ProgressBar(kFill[level], ImVec2(-1, 0), label);
+                ImGui::PopStyleColor();
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Controllers only report four levels: full, medium (about half), low (about a\n"
+                                      "quarter) and critical. At critical it can turn itself off within minutes.");
+            }
         } else if (c) {
             ImGui::TextDisabled("Battery: no report yet");
         }

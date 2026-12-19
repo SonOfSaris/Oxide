@@ -103,6 +103,8 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   - slot;
   - how long it has been connected.
 
+**Battery.** The bar in **Customize**, under the drawing, shows the level the controller reports. Controllers only report four: critical (drawn at 5%), low (25%), medium (50%) and full. At critical, a controller can turn itself off within minutes ([measured](../gipdongle/README.md#battery-levels)). On its cable without batteries, it has no level.
+
 **Headset icon.** A controller with a headset in its jack shows headphones in its cell's top right corner. The icon is lit while the headset plays.
 
 **The drawing.** It is our own drawing of an Xbox One controller, with no logo and none of Microsoft's artwork. Its outline and the places of its controls were measured from a photograph of one.

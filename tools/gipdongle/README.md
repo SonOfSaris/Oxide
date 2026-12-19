@@ -481,6 +481,26 @@ What remains is mostly outside the driver: how often the controller reports, the
 
 **Vibration did not show up in the input at 40%.** Neither controller sent a single input report during the 40% rumble test, although the motors ran. That led to the motor check below.
 
+## Battery levels
+
+**What a controller reports:** one of four levels in its status packet, with no voltage and no percentage. Microsoft's meanings ([MS-GIPUSB](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gipusb/2ff8f722-5fa3-45bb-9902-0a909cdca2bf) 3.1.5.5.2.2.1):
+
+| Level | Meaning | Bar in Oxide |
+|---|---|---|
+| 0, critical | less than 2 hours left | 5% |
+| 1, low | about 25% left | 25% |
+| 2, medium | about half | 50% |
+| 3, full | close to full | 100% |
+
+A controller on its cable without batteries always reports critical, so check the battery type first.
+
+**One set of AA batteries running out** in the original controller (02DD), 2026-12-19:
+- It connected at **low**, and went to **critical** 87 s later, during a game.
+- It turned itself off 8 min 27 s after that.
+- Turned on again, it reported critical from its first status packet, and stayed on for 36 s, then 12 s. Twice it left again before it had even identified itself.
+
+So critical does come before the end, but here by minutes, not by 2 hours. The set before it ended the same way, at critical (2026-12-06).
+
 ## Checking the rumble motors
 
 GIP has no "motor OK" report, so `--motor-check` looks for the vibration itself.
@@ -508,6 +528,6 @@ Each motor shows most strongly on the trigger on its own side.
 
 **Not yet confirmed:** a working right-trigger motor has not been measured with that trigger held part-way. That control run would show that the "not seen" above comes from the dead motor and not from the method.
 
-**Battery data does not help.** Every status packet was logged raw throughout the check:
+**Battery data does not help** (see [Battery levels](#battery-levels)). Every status packet was logged raw throughout the check:
 - **Rate:** they arrive about once a second for the first 10 s, then every 20 s.
 - **Contents:** byte 0 holds the "connected" bit, the battery type and a 2-bit level (critical, low, medium, full). One byte changed once and stayed changed, so it is a flag. There is no voltage or current, and nothing changed during any motor window.
