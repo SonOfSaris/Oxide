@@ -2042,9 +2042,7 @@ void DrawBatteryIcon(ImDrawList* dl, ImVec2 p, ImVec2 size, const Battery& b) {
     p = ImVec2(std::floor(p.x), std::floor(p.y));
     const ImVec2 q(p.x + std::floor(size.x) - tip, p.y + std::floor(size.y));
     const float round = std::min(T().rounding, 3.0f) * u;
-    // The outline is drawn around its middle. AddRect itself moves in by half a pixel, right for a 1 pixel line.
-    const float in = (line - 1) / 2;
-    dl->AddRect(ImVec2(p.x + in, p.y + in), ImVec2(q.x - in, q.y - in), edge, round, 0, line);
+    dl->AddRect(p, q, edge, round, line);  // ImGui draws the whole line inside the box
     const float h = std::floor((q.y - p.y) * 0.25f);
     dl->AddRectFilled(ImVec2(q.x, p.y + h), ImVec2(q.x + tip, q.y - h), edge, round, ImDrawFlags_RoundCornersRight);
     const float gap = line + std::max(1.0f, std::floor(u));
@@ -2064,22 +2062,44 @@ void DrawHeadsetIcon(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
                       col, r * 0.12f);
 }
 
-// A gear, drawn: a ring with eight teeth.
-void DrawGearIcon(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
-    dl->AddCircle(c, r * 0.55f, col, 32, r * 0.36f);
-    for (int i = 0; i < 8; ++i) {
-        const float a = float(i) * 3.14159265f / 4, dx = cosf(a), dy = sinf(a);
-        auto at = [&](float out, float side) {
-            return ImVec2(c.x + (dx * out - dy * side) * r, c.y + (dy * out + dx * side) * r);
-        };
-        dl->AddQuadFilled(at(0.62f, -0.23f), at(1.0f, -0.16f), at(1.0f, 0.16f), at(0.62f, 0.23f), col);
+// One gear. `root` (where the teeth start) and `hole` are fractions of its
+// outer radius r, and `base` and `tip` the teeth's widths there and at their
+// ends, of the room each has. One tooth points in the direction `toward`.
+struct Gear {
+    int teeth;
+    float root, hole, base, tip;
+};
+void DrawGear(ImDrawList* dl, ImVec2 c, float r, const Gear& g, float toward, ImU32 col) {
+    const float step = 2 * 3.14159265f / float(g.teeth);
+    auto at = [&](float out, float angle) { return ImVec2(c.x + out * r * cosf(angle), c.y + out * r * sinf(angle)); };
+    dl->AddCircle(c, g.root * r, col, 48, (g.root - g.hole) * r);  // ImGui draws the whole line inside the radius
+    const float in = (g.root + g.hole) / 2;  // the teeth start inside the ring, so that no seam shows
+    for (int i = 0; i < g.teeth; ++i) {
+        const float a = toward + float(i) * step, b = g.base * step / 2, t = g.tip * step / 2;
+        const ImVec2 tooth[] = {at(in, a - b), at(g.root, a - b), at(1, a - t), at(1, a + t), at(g.root, a + b), at(in, a + b)};
+        dl->AddConvexPolyFilled(tooth, IM_ARRAYSIZE(tooth), col);
     }
+}
+
+// Customize's icon: two gears in mesh, a big one bottom left and a small one
+// top right, in a square of half-size r. One tooth of the small gear points
+// into a gap between two of the big one's.
+void DrawGearsIcon(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
+    const Gear big = {8, 0.75f, 0.33f, 0.64f, 0.42f}, little = {6, 0.70f, 0.30f, 0.62f, 0.40f};
+    const float bigR = 0.69f * r, littleR = 0.47f * r;
+    const float up = -3.14159265f / 4;  // the way from the big gear to the small one
+    // Apart by the big gear's teeth, the small one's body, and a little air.
+    const float off = (bigR + little.root * littleR + 0.10f * r) * cosf(up);
+    const float half = (bigR + off + littleR) / 2;
+    const ImVec2 b(c.x - half + bigR, c.y + half - bigR), l(b.x + off, b.y - off);
+    DrawGear(dl, b, bigR, big, up + 3.14159265f / float(big.teeth), col);
+    DrawGear(dl, l, littleR, little, up + 3.14159265f, col);
 }
 
 // One cell of the controller grid: the controller as a large drawing in its
 // colour, which you drag onto a slot, with its nickname and battery under it.
-// In the top right corner a gear opens Customize, with a headset's icon beside
-// it. A remembered controller that is off is dimmed, with only the gear.
+// In the top right corner two gears open Customize, with a headset's icon beside
+// them. A remembered controller that is off is dimmed, with only the gears.
 void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
     const float u = U();
     const ImGuiStyle& st = ImGui::GetStyle();
@@ -2090,8 +2110,8 @@ void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
     ImGui::BeginChild("cell", size, ImGuiChildFlags_Borders,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    // The top right corner, from the right: the gear, then a headset in the jack.
-    // The gear comes before the drawing, so it gets the click where they overlap.
+    // The top right corner, from the right: the gears, then a headset in the jack.
+    // The gears come before the drawing, so they get the click where they overlap.
     const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize(), start = ImGui::GetCursorPos();
     const float iconR = 9 * u;
     const ImVec2 gear(wp.x + ws.x - st.WindowPadding.x - 2 * u - iconR, wp.y + st.WindowPadding.y + iconR + 2 * u);
@@ -2105,7 +2125,7 @@ void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
     }
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
-    DrawGearIcon(dl, gear, iconR, ImGui::IsItemHovered() ? TextCol() : MutedCol());
+    DrawGearsIcon(dl, gear, 11 * u, ImGui::IsItemHovered() ? TextCol() : MutedCol());
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Customize");
     if (c && c->headset) {
         const float r = iconR;
@@ -2193,7 +2213,7 @@ void DrawControllers(const std::vector<ControllerView>& cs, bool running) {
     else if (cs.empty())
         ImGui::TextDisabled("No controllers connected. Turn one on, or press Pair to pair a new one.");
     else
-        ImGui::TextDisabled("Drag a controller onto a slot. Its gear names it, sets its colour and shows its details.");
+        ImGui::TextDisabled("Drag a controller onto a slot. Its gears name it, set its colour and show its details.");
 
     // Connected controllers first, then the ones we remember.
     std::vector<std::pair<Mac, const ControllerView*>> list;
@@ -2763,7 +2783,7 @@ void DrawHeadphonesBlock(const RadioView& rv, bool running, ImVec2 size) {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("What Windows plays goes to every controller with headphones in its jack.\n"
                           "While one plays, Windows' output is the device picked here, and goes back after.\n"
-                          "Windows' volume keys set the headsets' volume; each controller's own is under its gear.");
+                          "Windows' volume keys set the headsets' volume; each controller's own is under its gears.");
     ImGui::SameLine(0, st.ItemSpacing.x * 2);
     if (ImGui::Checkbox(kCopyLabel, &g_config.headphonesCopy)) {
         SaveConfig();
