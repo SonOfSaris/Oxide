@@ -1999,9 +1999,59 @@ void DrawSlots(const RadioView& rv, const std::array<SlotView, kSlots>& sv, bool
 
 // ---- the controllers -------------------------------------------------------
 
-// One cell of the controller grid: the controller as a large drawing in its
-// colour, which you drag onto a slot, with its nickname and a Customize button
-// under it. A remembered controller that is off is dimmed.
+// A controller's battery, from its GIP status byte. It reports one of four
+// levels, no more. `fill` is what MS-GIPUSB (3.1.5.5.2.2.1) says they mean:
+// under 2 hours left, about 25%, about half, and close to full. Critical can be
+// the last minutes (tools/gipdongle/README.md, "Battery levels").
+struct Battery {
+    bool known = false;    // it has reported
+    bool present = false;  // false on its cable without batteries, where the level always says critical
+    int level = 0;         // 0 critical, 1 low, 2 medium, 3 full
+    float fill = 0;
+    std::string text;  // "AA batteries: low"
+};
+
+Battery BatteryOf(const ControllerView* c) {
+    static const char* kType[] = {"", "AA batteries", "battery kit", "unknown battery"};
+    static const char* kLevel[] = {"critical", "low", "medium", "full"};
+    static const float kFill[] = {0.05f, 0.25f, 0.5f, 1.0f};
+    Battery b;
+    if (!c || c->status < 0) return b;
+    const int type = (c->status >> 2) & 3;
+    b.known = true;
+    b.present = type != 0;
+    b.level = c->status & 3;
+    b.fill = kFill[b.level];
+    b.text = std::string(kType[type]) + ": " + kLevel[b.level];
+    return b;
+}
+
+// Red at critical, in every theme; otherwise the theme's colour for working.
+uint32_t BatteryRgb(const Battery& b) { return b.level ? T().live : T().light ? 0xC8181E : 0xFF453A; }
+
+// How bright the battery is at critical: a pulse a little under once a second.
+float BatteryFlash() { return 0.58f + 0.42f * float(cos(ImGui::GetTime() * 2 * 3.14159265 / 1.1)); }
+
+// A small battery lying on its side, `size` with its tip: as full as its level,
+// and flashing red at critical.
+void DrawBatteryIcon(ImDrawList* dl, ImVec2 p, ImVec2 size, const Battery& b) {
+    const float u = U(), line = std::max(1.0f, std::floor(1.5f * u)), tip = std::max(2.0f, std::floor(2.5f * u));
+    const float a = b.level ? 1.0f : BatteryFlash();
+    const ImU32 fill = ImGui::GetColorU32(Vec(BatteryRgb(b), a));
+    const ImU32 edge = b.level ? MutedCol() : fill;
+    p = ImVec2(std::floor(p.x), std::floor(p.y));
+    const ImVec2 q(p.x + std::floor(size.x) - tip, p.y + std::floor(size.y));
+    const float round = std::min(T().rounding, 3.0f) * u;
+    // The outline is drawn around its middle. AddRect itself moves in by half a pixel, right for a 1 pixel line.
+    const float in = (line - 1) / 2;
+    dl->AddRect(ImVec2(p.x + in, p.y + in), ImVec2(q.x - in, q.y - in), edge, round, 0, line);
+    const float h = std::floor((q.y - p.y) * 0.25f);
+    dl->AddRectFilled(ImVec2(q.x, p.y + h), ImVec2(q.x + tip, q.y - h), edge, round, ImDrawFlags_RoundCornersRight);
+    const float gap = line + std::max(1.0f, std::floor(u));
+    const float room = q.x - p.x - gap * 2, w = std::max(std::floor(2.5f * u), std::floor(room * b.fill));
+    dl->AddRectFilled(ImVec2(p.x + gap, p.y + gap), ImVec2(p.x + gap + w, q.y - gap), fill, round * 0.4f);
+}
+
 // Headphones, drawn: a headband arc and two ear cups.
 void DrawHeadsetIcon(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
     const float t = std::max(1.5f, r * 0.18f);
@@ -2014,6 +2064,10 @@ void DrawHeadsetIcon(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
                       col, r * 0.12f);
 }
 
+// One cell of the controller grid: the controller as a large drawing in its
+// colour, which you drag onto a slot, with its nickname and a Customize button
+// under it. Its battery is in the top right corner, with a headset's icon
+// beside it. A remembered controller that is off is dimmed, with neither.
 void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
     const float u = U();
     const ImGuiStyle& st = ImGui::GetStyle();
@@ -2049,10 +2103,21 @@ void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
             ImGui::SetTooltip("Drag onto a slot to plug it in");
     }
     DrawPadAt(dl, p0, state, w, live, color);
-    if (c && c->headset) {  // a headset in the jack: an icon in the cell's top right corner
-        const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
-        const float r = 9 * u;
-        const ImVec2 ctr(wp.x + ws.x - st.WindowPadding.x - r - 2 * u, wp.y + st.WindowPadding.y + r + 2 * u);
+    // The top right corner, from the right: the battery, then a headset in the jack.
+    const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+    const float iconR = 9 * u, iconY = wp.y + st.WindowPadding.y + iconR + 2 * u;
+    float iconX = wp.x + ws.x - st.WindowPadding.x - 2 * u;  // the right edge of the next icon
+    const Battery battery = BatteryOf(c);
+    if (battery.present) {
+        const ImVec2 bs(28 * u, 14 * u), at(iconX - bs.x, iconY - bs.y / 2);
+        DrawBatteryIcon(dl, at, bs, battery);
+        if (ImGui::IsMouseHoveringRect(at, ImVec2(at.x + bs.x, at.y + bs.y)))
+            ImGui::SetTooltip(battery.level ? "%s" : "%s. It can turn itself off within minutes.", battery.text.c_str());
+        iconX = at.x - 8 * u;
+    }
+    if (c && c->headset) {
+        const float r = iconR;
+        const ImVec2 ctr(iconX - r, iconY);
         DrawHeadsetIcon(dl, ctr, r, c->headphonesPlaying ? LiveCol() : MutedCol());
         if (ImGui::IsMouseHoveringRect(ImVec2(ctr.x - r, ctr.y - r), ImVec2(ctr.x + r, ctr.y + r)))
             ImGui::SetTooltip(c->headphonesPlaying ? "Headset: playing" : "Headset plugged in, not playing");
@@ -2524,27 +2589,16 @@ void DrawCustomize(const std::vector<ControllerView>& cs) {
         ImGui::TableNextColumn();
         const PadState p = c ? FromGip(c->input, c->guide) : PadState{};
         DrawPad(p, drawW, c && c->haveInput, ColorOf(m));
-        if (c && c->status >= 0) {
-            // A controller reports one of four levels, no more. The bar shows
-            // what MS-GIPUSB (3.1.5.5.2.2.1) says they mean: under 2 hours left,
-            // about 25%, about half, and close to full. Critical can be the last
-            // minutes (tools/gipdongle/README.md, "Battery levels").
-            static const char* kType[] = {"", "AA batteries", "battery kit", "unknown battery"};
-            static const char* kLevel[] = {"critical", "low", "medium", "full"};
-            static const float kFill[] = {0.05f, 0.25f, 0.5f, 1.0f};
-            const int level = c->status & 3, type = (c->status >> 2) & 3;
-            if (type == 0) {  // on its cable, where the level always says critical
-                ImGui::TextDisabled("No batteries: powered by its cable");
-            } else {
-                char label[64];
-                snprintf(label, sizeof label, "%s: %s", kType[type], kLevel[level]);
-                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, Vec(level == 0 ? T().warn : T().live));
-                ImGui::ProgressBar(kFill[level], ImVec2(-1, 0), label);
-                ImGui::PopStyleColor();
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Controllers only report four levels: full, medium (about half), low (about a\n"
-                                      "quarter) and critical. At critical it can turn itself off within minutes.");
-            }
+        const Battery battery = BatteryOf(c);
+        if (battery.present) {
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, Vec(BatteryRgb(battery)));
+            ImGui::ProgressBar(battery.fill, ImVec2(-1, 0), battery.text.c_str());
+            ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Controllers only report four levels: full, medium (about half), low (about a\n"
+                                  "quarter) and critical. At critical it can turn itself off within minutes.");
+        } else if (battery.known) {
+            ImGui::TextDisabled("No batteries: powered by its cable");
         } else if (c) {
             ImGui::TextDisabled("Battery: no report yet");
         }
