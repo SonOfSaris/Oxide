@@ -237,7 +237,8 @@ int CmdRadio(int seconds, RumbleTest test, bool bridge, bool auth, bool jackTest
         };
         while (GetTickCount64() < end) {
             // Short waits while game rumble is held back by the 10 ms spacing.
-            if (inbox.Pop(&m, radio.AudioPending() ? 1 : radio.RumblePending() ? 2 : 100)) handle();
+            if (inbox.Pop(&m, radio.AudioPending() ? 1 : radio.RumblePending() ? 2 : radio.PadsPending() ? 5 : 100))
+                handle();
             radio.PumpRumble();
             radio.Tick();
         }

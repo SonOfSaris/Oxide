@@ -74,11 +74,12 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 **Virtual slots:** four cards. Each one is one of Windows' built-in virtual Xbox controllers.
 - **Virtual pads are always on** while the driver runs. A switch used to turn them off, which left the controllers connected but invisible to games; to keep one controller out of games, use **Unplug** on its slot. The old `bridge=` line in `gipui.ini` is ignored.
 - **A new controller takes the first free slot.** This used to be a checkbox (**Auto-assign**); it is always on now, and a controller can be dragged to another slot afterwards.
+- **Slot 1 is XInput player 1,** slot 2 is player 2, and so on, whichever controller is turned on first ([how](../gipdongle/README.md#the-bridge-stage-4)). A controller in slot 2 is player 2 even on its own, so for a game that only listens to player 1, put it in slot 1.
 - **What games see:** while a controller feeds the slot, the card draws the slot's live XInput state in the controller's colour. Otherwise it draws the dashed outline of an empty port: the controller port of the theme's console ([Themes](#themes)).
 - **Plugging in:** drag a controller onto a slot. Drag from one slot to another to swap them; games see no disconnect (see [Swapping slots](#swapping-slots)).
 - **Keep:** keeps the slot's virtual pad while its controller is off, so games keep its player number.
 - **Unplug:** takes the controller out of the slot.
-- **Recreate pads in slot order:** removes every pad and creates them again in slot order, so XInput's player numbers follow the slots.
+- **Recreate pads in slot order:** removes every pad and creates them again. It is only needed if another controller, one on a cable for example, had a slot's player number and is now gone.
 - **Pads after Stop and Start:** Windows' pad library talks to its service over COM, and the pads' parent device lasts only as long as that connection. Oxide keeps COM running for as long as Oxide runs. Before, COM ended with the driver thread on Stop, the parent device went with it, and every pad made after Start was invisible to every game (14 December 2026). On quitting, Oxide unloads that library while COM still runs; left to the end, its cleanup crashed on every quit since 5 December.
   - **Not yet seen:** whether a clean quit also removes the parent device at once. A crashed Oxide's device stayed behind, and the next Oxide used it without trouble.
 - **An old pad in the way:** if a program still holds a pad from before, many games can't see the new ones. The driver notices and frees it, which takes a few seconds; the line above the slots says so. If it can't, the line turns into a warning and the log lists the programs to close ([why](../gipdongle/README.md#pads-only-some-games-see)).
@@ -183,7 +184,7 @@ tools\build.bat
 
 ## Which XInput player a slot is
 
-Windows decides the XInput player of each virtual pad. Oxide works it out by comparing:
+The driver makes each slot's pad the XInput player of the same number. The slot cards show what Windows really gave it, which Oxide works out by comparing:
 - **What the driver last sent the slot's pad:** with deadzones applied.
 - **Every XInput player's state:** read on a thread of its own every 5 ms.
 

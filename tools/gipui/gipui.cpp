@@ -368,6 +368,7 @@ private:
             while (!stop_) {
                 bool got = inbox_.Pop(&m, radio.AudioPending()     ? 1
                                           : radio.RumblePending()  ? 2
+                                          : radio.PadsPending()    ? 5
                                           : radio.PointerPending() ? kPointerTickMs
                                                                    : 20);
                 std::deque<std::function<void(Radio&)>> cmds;
@@ -1981,8 +1982,8 @@ void DrawSlots(const RadioView& rv, const std::array<SlotView, kSlots>& sv, bool
     if (ImGui::Button(rebuild)) g_driver.Post([](Radio& r) { r.RebuildPads(); });
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("Each slot is one of Windows' virtual Xbox controllers. This removes them all and creates "
-                          "them again in slot order, so player numbers follow the slots.");
+        ImGui::SetTooltip("Slot 1 is player 1, slot 2 is player 2, and so on. This is only needed if another\n"
+                          "controller had a slot's number and is gone: it makes the virtual controllers again.");
 
     const float cw = (width - st.ItemSpacing.x * (kSlots - 1)) / kSlots;
     const float ch = st.WindowPadding.y * 2 + ImGui::GetTextLineHeightWithSpacing() +

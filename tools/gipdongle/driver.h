@@ -22,6 +22,7 @@
 #include "auth.h"
 #include "loopback.h"
 #include "paddevice.h"
+#include "players.h"
 
 #include <bcrypt.h>
 #include <objbase.h>
@@ -1438,14 +1439,17 @@ void ApplyDeadzones(uint8_t* r, const ControllerSettings& s) {
 }
 
 // A virtual slot: one of Windows' built-in virtual Xbox controllers, fed by the
-// controller assigned to it. Pads are created in slot order, so the slots map
-// onto XInput's player order as long as nothing else holds an XInput slot.
+// controller assigned to it. Slot N's pad is XInput player N, whichever
+// controller connects first, unless another controller has that number already
+// (see FollowPads).
 constexpr int kSlots = 4;
 struct Slot {
     bool assigned = false;
     Mac addr = {};         // the controller assigned to this slot
     bool reserve = false;  // keep the pad (neutral) while that controller is away
     void* pad = nullptr;
+    bool wantPad = false;  // it should get a pad: FollowPads makes it
+    int player = -1;       // the pad's XInput player, 0-3; -1 while not known
     uint8_t wcid = 0;  // the connected controller feeding it, 0 if none
     int reportsSent = 0, reportsFailed = 0;
     uint8_t lastReport[14] = {};  // what the pad was last sent, as a GIP report (all zero is neutral)
@@ -1622,6 +1626,7 @@ public:
                 slots_[size_t(i)].wcid = 0;
                 RemoveSlotPad(i);
             }
+            DropPlaceholders();
             bridge_ = false;
             printf("  %s virtual pads OFF\n", Now().c_str());
         }
@@ -1835,16 +1840,8 @@ public:
             const bool kept = s.assigned && s.reserve;
             if (s.wcid) {  // a controller feeds it: it needs a pad, sent its latest input now
                 EnsurePad(i);
-                auto it = clients_.find(s.wcid);
-                if (s.pad && it != clients_.end()) {
-                    memset(s.lastReport, 0, sizeof s.lastReport);
-                    if (it->second.inputs) {
-                        memcpy(s.lastReport, it->second.input, sizeof s.lastReport);
-                        ApplyDeadzones(s.lastReport, SettingsFor(it->second.addr));
-                    }
-                    SendToPad(s);
-                }
-            } else if (s.pad && !kept) {
+                SendLatest(s);
+            } else if (!kept) {
                 RemoveSlotPad(i);
             } else if (s.pad) {  // kept for a controller that is away: neutral
                 memset(s.lastReport, 0, sizeof s.lastReport);
@@ -1867,14 +1864,14 @@ public:
             RemoveSlotPad(slot);
     }
 
-    // Removes every pad and creates them again in slot order, so XInput's player
-    // order matches the slots.
+    // Removes every pad and creates them again, so that each gets its slot's
+    // player number if another controller had that number before.
     void RebuildPads() {
         if (!bridge_ || padDevice_ == PadDevice::kFreeing) return;  // freeing ends with a rebuild
         padFreeTried_ = false;
+        printf("  %s creating the virtual pads again, in slot order\n", Now().c_str());
         for (int i = 0; i < kSlots; ++i) RemoveSlotPad(i);
         CreateWantedPads();
-        printf("  %s virtual pads rebuilt in slot order\n", Now().c_str());
     }
 
     // Applied when the driver starts, before any controller connects.
@@ -1891,6 +1888,14 @@ public:
     bool RumblePending() const {
         std::lock_guard<std::mutex> lock(g_rumbleMu);
         return !g_rumble.empty();
+    }
+
+    // Pads are being made: the loop comes round often, so that each gets its
+    // player number, and the next one its turn, at once.
+    bool PadsPending() const {
+        bool pending = numbering_ || !placeholders_.empty();
+        for (const Slot& s : slots_) pending = pending || s.wantPad;
+        return pending;
     }
 
     // The jack's audio needs the loop to come round every few milliseconds.
@@ -1946,6 +1951,7 @@ public:
             if (!WriteBeacon(pairing_)) printf("  %s beacon for channel %u FAILED: %s\n", Now().c_str(), channels_[current_].index, Err().c_str());
         }
         FollowPadDevice();
+        FollowPads();
         NonsenseCheck(now);
         HearingCheck(now);
     }
@@ -2216,6 +2222,7 @@ public:
         }
         for (auto it = clients_.begin(); it != clients_.end();) RemoveClient((it++)->first);
         for (int i = 0; i < kSlots; ++i) RemoveSlotPad(i);  // reserved pads too
+        DropPlaceholders();
         TogglePairing(false);
         d_.SetLed(kLedOff);
         if (stopMac) StopMac();
@@ -3814,7 +3821,7 @@ private:
         c.slot = -1;
         if (s.wcid != wcid) return;
         s.wcid = 0;
-        if (s.reserve && s.pad) {
+        if (s.reserve && (s.pad || s.wantPad)) {
             memset(s.lastReport, 0, sizeof s.lastReport);
             SendToPad(s);
         } else {
@@ -3835,8 +3842,10 @@ private:
         RemoveSlotPad(slot);
     }
 
-    // A pad for every slot that has a controller, or is kept for one.
+    // A pad for every slot that has a controller, or is kept for one. Each
+    // gets a fresh chance at its player number.
     void CreateWantedPads() {
+        unnumbered_ = false;
         for (int i = 0; i < kSlots; ++i) {
             const Slot& s = slots_[size_t(i)];
             if (s.wcid || (s.assigned && s.reserve)) EnsurePad(i);
@@ -3888,6 +3897,7 @@ private:
         printf("  %s VIRTUAL PADS: a program still holds an old virtual pad, which hides the new ones from many "
                "games. Freeing it; the pads come back in a few seconds...\n", Now().c_str());
         for (int i = 0; i < kSlots; ++i) RemoveSlotPad(i);
+        DropPlaceholders();
         padCheckWanted_ = false;
         padFreeTried_ = true;
         padDevice_ = PadDevice::kFreeing;
@@ -3902,13 +3912,150 @@ private:
         });
     }
 
-    // One of Windows' built-in virtual Xbox controllers for the slot.
+    // Asks for the slot's virtual pad, if it has none. FollowPads makes it.
     void EnsurePad(int slot) {
         Slot& s = slots_[size_t(slot)];
         if (s.pad || !bridge_ || padDevice_ == PadDevice::kFreeing) return;
-        bool first = true;
-        for (const Slot& other : slots_) first = first && !other.pad;
-        printf("  %s creating the virtual pad for slot %d...\n", Now().c_str(), slot + 1);
+        if (!AnyPad()) unnumbered_ = false;  // a fresh start: try again
+        s.wantPad = true;
+    }
+
+    bool AnyPad() const {
+        bool any = !placeholders_.empty();
+        for (const Slot& s : slots_) any = any || s.pad;
+        return any;
+    }
+
+    // Makes the pads that are asked for, so that slot N's is XInput player N
+    // whichever controller connects first.
+    //
+    // Windows gives a new pad the lowest free player number, and the pad keeps
+    // that number for as long as it exists. So slot 2's pad needs player 1 to
+    // be taken when it is made: by slot 1's pad, or, if slot 1 has none, by a
+    // placeholder, a pad nobody feeds, which is removed again once slot 2's
+    // has its number. Player 1 is then free for slot 1's controller. If that
+    // one connects meanwhile, it gets the placeholder as its pad.
+    //
+    // The pads are made one at a time, each once XInput shows the one before.
+    // Looking can block while pads come and go, so that happens on another
+    // thread, and this thread never waits for it. If XInput doesn't show a pad
+    // (see FollowPadDevice), the rest are made without waiting.
+    void FollowPads() {
+        const ULONGLONG now = GetTickCount64();
+        bool looked = false;
+        unsigned inUse = 0;
+        if (playersTask_.valid()) {
+            if (playersTask_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                inUse = playersTask_.get();
+                looked = true;
+            } else if (now - lookedAt_ < kPlayerMs) {
+                return;
+            } else if (PadsPending() && !unnumbered_) {
+                printf("  %s XInput does not answer: making the virtual pads without their player numbers\n",
+                       Now().c_str());
+                unnumbered_ = true;
+            }
+        }
+        if (!bridge_ || padDevice_ == PadDevice::kFreeing) return;
+        int slot = 0;
+        while (slot < kSlots && !slots_[size_t(slot)].wantPad) ++slot;
+        if (unnumbered_ || padDevice_ == PadDevice::kBlocked) {
+            DropPlaceholders();
+            for (; slot < kSlots; ++slot)
+                if (slots_[size_t(slot)].wantPad) MakeSlotPad(slot);
+            return;
+        }
+        if (!numbering_ && slot == kSlots) {
+            DropPlaceholders();
+            return;
+        }
+        if (!looked) {
+            lookedAt_ = now;
+            playersTask_ = std::async(std::launch::async, players::InUse);
+            return;
+        }
+        if (numbering_) {  // has the pad just made shown up?
+            playersBefore_ &= inUse;  // another controller may have left meanwhile
+            const unsigned fresh = inUse & ~playersBefore_;
+            if (fresh) {
+                int player = 0;
+                while (!(fresh >> player & 1)) ++player;
+                SetPlayer(numbering_, player);
+                numbering_ = nullptr;
+            } else if (now >= settleBy_) {
+                printf("  %s XInput does not show the new virtual pad: making the rest without player numbers\n",
+                       Now().c_str());
+                unnumbered_ = true;
+            }
+            return;
+        }
+        leaving_ &= inUse;  // pads just removed still hold their numbers for a moment
+        if (leaving_ && now < settleBy_) return;
+        leaving_ = 0;
+        for (size_t i = 0; i < placeholders_.size(); ++i)
+            if (placeholders_[i].player == slot) {
+                Slot& s = slots_[size_t(slot)];
+                s.pad = placeholders_[i].pad;
+                s.player = slot;
+                placeholders_.erase(placeholders_.begin() + ptrdiff_t(i));
+                SlotPadReady(slot);
+                printf("  %s slot %d takes over the placeholder: XInput player %d\n", Now().c_str(), slot + 1, slot + 1);
+                return;
+            }
+        const unsigned lower = (1u << slot) - 1;
+        void* made = nullptr;
+        if ((inUse & lower) != lower && placeholders_.size() < kSlots - 1) {
+            printf("  %s a placeholder takes a lower player number, so that slot %d's pad gets its own...\n",
+                   Now().c_str(), slot + 1);
+            made = MakePad("the placeholder");
+            if (made)
+                placeholders_.push_back({made, -1});
+            else
+                unnumbered_ = true;
+        } else {
+            made = MakeSlotPad(slot);
+        }
+        if (made && inUse != players::kAll) {  // with every number taken, it gets none
+            numbering_ = made;
+            playersBefore_ = inUse;
+            settleBy_ = GetTickCount64() + kPlayerMs;
+        }
+    }
+
+    // The XInput player a pad turned out to be.
+    void SetPlayer(void* pad, int player) {
+        for (Placeholder& p : placeholders_)
+            if (p.pad == pad) p.player = player;
+        for (int i = 0; i < kSlots; ++i) {
+            if (slots_[size_t(i)].pad != pad) continue;
+            slots_[size_t(i)].player = player;
+            printf("  %s slot %d is XInput player %d%s\n", Now().c_str(), i + 1, player + 1,
+                   player == i ? "" : ": another controller had its number");
+        }
+    }
+
+    // Makes the slot's pad. It gets one try for each time it is asked for.
+    void* MakeSlotPad(int slot) {
+        Slot& s = slots_[size_t(slot)];
+        s.wantPad = false;
+        s.pad = MakePad(("the virtual pad for slot " + std::to_string(slot + 1)).c_str());
+        if (s.pad) SlotPadReady(slot);
+        return s.pad;
+    }
+
+    void SlotPadReady(int slot) {
+        Slot& s = slots_[size_t(slot)];
+        s.wantPad = false;
+        s.reportsSent = s.reportsFailed = 0;
+        ++padsCreated_;
+        SendLatest(s);
+    }
+
+    // One of Windows' built-in virtual Xbox controllers, connected; null if
+    // that failed.
+    void* MakePad(const char* what) {
+        const bool first = !AnyPad();
+        printf("  %s creating %s...\n", Now().c_str(), what);
         void* pad = nullptr;
         const ULONGLONG t0 = GetTickCount64();
         HRESULT hr;
@@ -3925,20 +4072,29 @@ private:
             hr = synth_.connect(pad);
         }
         if (FAILED(hr)) {
-            printf("  %s VIRTUAL PAD for slot %d FAILED: 0x%08lX %s\n", Now().c_str(), slot + 1,
-                   static_cast<unsigned long>(hr), gip::ErrorText(DWORD(hr)).c_str());
+            printf("  %s creating %s FAILED: 0x%08lX %s\n", Now().c_str(), what, static_cast<unsigned long>(hr),
+                   gip::ErrorText(DWORD(hr)).c_str());
             if (pad) {
                 PadCall call("RemoveController");
                 synth_.remove(pad);
             }
-            return;
+            return nullptr;
         }
-        s.pad = pad;
-        s.reportsSent = s.reportsFailed = 0;
-        ++padsCreated_;
-        printf("  %s VIRTUAL PAD for slot %d created and connected (%llu ms)\n", Now().c_str(), slot + 1,
-               GetTickCount64() - t0);
+        printf("  %s %s created and connected (%llu ms)\n", Now().c_str(), what, GetTickCount64() - t0);
         if (first) padCheckWanted_ = true;
+        return pad;
+    }
+
+    // Sends a slot's pad its controller's latest input, if it has both.
+    void SendLatest(Slot& s) {
+        auto it = clients_.find(s.wcid);
+        if (!s.pad || !s.wcid || it == clients_.end()) return;
+        memset(s.lastReport, 0, sizeof s.lastReport);
+        if (it->second.inputs) {
+            memcpy(s.lastReport, it->second.input, sizeof s.lastReport);
+            ApplyDeadzones(s.lastReport, SettingsFor(it->second.addr));
+        }
+        SendToPad(s);
     }
 
     // Sends a slot's pad its lastReport.
@@ -3956,27 +4112,59 @@ private:
             ++s.reportsFailed;
     }
 
+    // Takes the slot's pad away, or the wish for one. While a new pad waits for
+    // its number no pad may go, or the new one could take the number that
+    // frees, or take one after it was itself removed. So this one becomes a
+    // placeholder for that moment, and FollowPads then uses it or drops it.
     void RemoveSlotPad(int slot) {
         Slot& s = slots_[size_t(slot)];
+        s.wantPad = false;
         if (!s.pad) return;
+        printf("  %s slot %d: %d reports sent, %d failed\n", Now().c_str(), slot + 1, s.reportsSent, s.reportsFailed);
+        if (numbering_) {
+            memset(s.lastReport, 0, sizeof s.lastReport);
+            SendToPad(s);
+            placeholders_.push_back({s.pad, s.player});
+        } else {
+            RemovePad(s.pad, s.player, "the virtual pad for slot " + std::to_string(slot + 1));
+        }
+        s.pad = nullptr;
+        s.player = -1;
+        memset(s.lastReport, 0, sizeof s.lastReport);
+    }
+
+    void DropPlaceholders() {
+        numbering_ = nullptr;
+        for (const Placeholder& p : placeholders_) RemovePad(p.pad, p.player, "the placeholder");
+        placeholders_.clear();
+    }
+
+    void RemovePad(void* pad, int player, const std::string& what) {
         {
             std::lock_guard<std::mutex> lock(g_rumbleMu);
-            g_rumble.erase(s.pad);
+            g_rumble.erase(pad);
         }
-        printf("  %s removing the virtual pad for slot %d...\n", Now().c_str(), slot + 1);
+        printf("  %s removing %s...\n", Now().c_str(), what.c_str());
         const ULONGLONG t0 = GetTickCount64();
         {
             PadCall call("Disconnect");
-            synth_.disconnect(s.pad);
+            synth_.disconnect(pad);
         }
         {
             PadCall call("RemoveController");
-            synth_.remove(s.pad);
+            synth_.remove(pad);
         }
-        s.pad = nullptr;
-        memset(s.lastReport, 0, sizeof s.lastReport);
-        printf("  %s virtual pad for slot %d removed in %llu ms (%d reports sent, %d failed)\n", Now().c_str(), slot + 1,
-               GetTickCount64() - t0, s.reportsSent, s.reportsFailed);
+        printf("  %s %s removed in %llu ms\n", Now().c_str(), what.c_str(), GetTickCount64() - t0);
+        // The next pad waits until this one's number is free again. If that is
+        // not known, it can be any that none of our other pads has.
+        unsigned left = 1u << std::max(player, 0);
+        if (player < 0) {
+            left = players::kAll;
+            for (const Slot& s : slots_)
+                if (s.player >= 0) left &= ~(1u << s.player);
+        }
+        leaving_ |= left;
+        settleBy_ = GetTickCount64() + kPlayerMs;
     }
 
     bool SendRumble(uint8_t wcid, Client& c, uint8_t lt, uint8_t rt, uint8_t left, uint8_t right) {
@@ -4240,6 +4428,19 @@ private:
     bool padCheckWanted_ = false, padFreeTried_ = false;
     std::future<paddevice::State> padTask_;
     std::array<Slot, kSlots> slots_ = {};
+    // FollowPads: each pad's XInput player number
+    static constexpr ULONGLONG kPlayerMs = 3000;  // the longest wait for XInput to show a change
+    struct Placeholder {
+        void* pad;
+        int player;  // -1 while not known
+    };
+    std::vector<Placeholder> placeholders_;
+    void* numbering_ = nullptr;   // the pad just made, until XInput shows it
+    unsigned playersBefore_ = 0;  // the players in use just before it was made, as bits
+    unsigned leaving_ = 0;        // the players whose pads were just removed
+    ULONGLONG settleBy_ = 0, lookedAt_ = 0;
+    bool unnumbered_ = false;     // XInput doesn't show our pads: don't wait for it
+    std::future<unsigned> playersTask_;
     std::map<Mac, ControllerSettings> settings_;  // by radio address
     // desktop controls: on while gipui sees no game using the controllers
     bool desktop_ = false;

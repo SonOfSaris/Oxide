@@ -355,7 +355,15 @@ While a headset plays, the log has a report every 10 s:
 **How a controller gets a slot.** Once it has identified, it feeds the slot assigned to its address. With auto-assign on, a new controller takes the first unassigned slot instead.
 - **Creating pads:** a slot's pad is created when its controller arrives.
 - **Removing pads:** a slot's pad is removed when its controller leaves, unless the slot is kept. A kept slot holds its pad with a neutral report, so games keep its player number.
-- **Player order:** pads are created in slot order. `RebuildPads` re-creates them all in that order, so XInput's player numbers follow the slots (as long as nothing else holds an XInput player).
+
+**Slot 1 is XInput player 1, slot 2 is player 2, and so on,** whichever controller connects first (`FollowPads`).
+- **How Windows numbers pads:** a new pad gets the lowest free player number, and keeps it for as long as it exists.
+- **What went wrong before:** a pad was made as soon as its controller arrived. If slot 2's controller came first, its pad became player 1, and slot 1's then became player 2.
+- **Placeholders:** before slot 2's pad is made, player 1 has to be taken. If slot 1 has no pad, the driver makes a placeholder, a pad nobody feeds, and removes it as soon as slot 2's pad has its number. If slot 1's controller connects meanwhile, it gets the placeholder as its pad.
+- **One at a time:** each pad is made once XInput shows the one before, and no pad is removed while a new one waits for its number. XInput can block while pads come and go, so it is read on another thread.
+- **A slot 2 controller on its own is player 2,** with no player 1. A game that only listens to player 1 won't hear it; move it to slot 1.
+- **Another controller** (one on a cable, say) keeps the number it has. The slots then take the next free ones, and the log says so. `RebuildPads` makes them all again once it is gone.
+- **If XInput doesn't show a pad within 3 s,** the rest are made without waiting, as before.
 
 **Input.** The GIP input report is the pad's gamepad report, except for the triggers. The driver applies the controller's deadzones, then calls `SendReport`.
 - **Triggers:** the pad takes them as 0–65535, where the controller sends 0–1023, so the driver scales them. XInput passes on their top 8 bits. Until 14 December 2026 they went through unscaled and reached games as at most 3 of 255, which games took as not pressed.
