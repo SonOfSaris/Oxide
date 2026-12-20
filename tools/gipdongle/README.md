@@ -516,31 +516,45 @@ Controllers can have a Get Telemetry Data command (extended command `0x01`, [MS-
 
 **Why ask:** a value that follows the battery, such as its voltage, would show far more than four levels, and could tell rechargeable AAs from ordinary ones. None has turned up so far.
 
-**What came back** (2026-12-19): the 02DD gives 45 values and the 02EA 48. They are totals over the controller's whole life. These were found by pressing everything on the 02EA in turn, and checked against the input reports in the log:
+**What came back** (2026-12-19): the 02DD gives 45 values and the 02EA 48. They are totals over the controller's whole life. These were found by pressing everything in turn and running Oxide's rumble test, and checked against the input reports in the log:
 
 | Tag | Counts |
 |---|---|
 | `0001` | minutes switched on (5 in every 5 minutes, on both controllers) |
 | `0020`-`0023` | presses of A, B, X, Y |
 | `0024`-`0027` | D-pad up, right, down, left |
-| `0028`-`002A` | the Xbox button, View, Menu |
+| `0028`-`002B` | the Xbox button, View, Menu, the pair button |
 | `002C`-`002F` | L3, R3, LB, RB |
 | `0040`, `0041` | left trigger: released, pulled |
 | `0042`, `0043` | right trigger: released, pulled |
 | `0050` | left stick: back to the middle |
 | `0051`-`0054` | left stick: right, left, up, down |
 | `0055` | right stick: back to the middle |
-| `0056`-`0059` | right stick: right, left, up, down (right by the pattern only) |
+| `0056`-`0059` | right stick: right, left, up, down |
+| `0060`-`0063` | how often each motor ran: left, right, left trigger, right trigger |
+| `0064`-`0067` | how long each motor ran, in the same order |
 
-**Guesses, not checked yet:**
-- **`002B`:** the pairing button. It is at 71 and 34, against thousands for most of the others.
-- **`0060`-`0063` and `0064`-`0067`:** how often each of the four motors ran, and for how long. Divided, they give 48 to 113, which would fit milliseconds for each run.
+**The motor times' unit is open.** 600 ms at 40% added 242 to 252. That fits milliseconds scaled by strength, but also a plain timer that ticks about every 2.4 ms. A run at full strength would tell. They count what the motor was told to do: the 02DD's right trigger motor doesn't work, and its counters went up all the same.
 
-**Not known:** `0002`-`0007`, `0010`, `0011` and `0036`. `0005` goes up by a few every now and then, also while nobody touches the controller.
+**Guesses, from the two controllers' history and how the values behave:**
+
+| Tag | 02DD | 02EA | Likely |
+|---|---|---|---|
+| `0005` | 145,716 | 69,863 | **Times it saved these counters.** It went up by 1 just before the controller turned itself off, and was back at the old value after the restart, as if the save came first. When the 02EA left for pairing mode and came back, the 1 stayed. Between saves, time switched on gets lost with the power: the 02DD once came back with 6 minutes fewer. |
+| `0011` | 3 | 1,426 | **USB cable plugged in.** The 02EA was often on a cable, the 02DD rarely. |
+
+**Not known:**
+
+| Tag | 02DD | 02EA | What is known |
+|---|---|---|---|
+| `0002`, `0003` | 0, 0 | 12, 9 | |
+| `0004` | 0 | 0 | |
+| `0006`, `0007` | none | 0, 7 | only the 02EA has them |
+| `0010` | 47 | 265 | doesn't fit the headset jack, which was used more on the 02DD |
+| `0036` | none | 68 | not pairing mode: it stayed the same when the 02EA was paired again. Not Bluetooth use either: it was never used that way |
 
 **Worth knowing:**
 - **"Back to the middle" counts tiny moves.** The 02EA's right stick rests up to 8% off the middle. Pulling a trigger made it tremble, and `0055` went up by as much as 14 in a second.
-- **The last minute can get lost.** After a restart, the 02DD's `0001` and `0005` were each 1 lower than before. So it probably saves them only now and then.
 - **No voltage:** both controllers had eneloops and reported medium, so a voltage should be about the same on both. No value small enough to be one was.
 - **Not tested:** whether `0001` also counts under Microsoft's driver and on a console. If so, it can fill the gaps in the [battery profiles](#battery-profiles).
 

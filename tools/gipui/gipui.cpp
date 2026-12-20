@@ -2700,16 +2700,19 @@ std::string Grouped(uint64_t n) {
 // been checked.
 const char* CounterName(uint16_t tag) {
     static const char* kButtons[16] = {"A", "B", "X", "Y", "D-pad up", "D-pad right", "D-pad down", "D-pad left",
-                                       "Xbox button", "View", "Menu", "Pairing?", "L3", "R3", "LB", "RB"};
+                                       "Xbox button", "View", "Menu", "Pair button", "L3", "R3", "LB", "RB"};
     static const char* kTriggers[4] = {"LT released", "LT pulled", "RT released", "RT pulled"};
     static const char* kSticks[10] = {"L stick centre", "L stick right", "L stick left", "L stick up", "L stick down",
                                       "R stick centre", "R stick right", "R stick left", "R stick up", "R stick down"};
+    static const char* kMotors[8] = {"L motor runs", "R motor runs", "LT motor runs", "RT motor runs",
+                                     "L motor time", "R motor time", "LT motor time", "RT motor time"};
     if (tag == 0x01) return "Minutes on";
+    if (tag == 0x05) return "Times saved?";
+    if (tag == 0x11) return "USB cable?";
     if (tag >= 0x20 && tag <= 0x2F) return kButtons[tag - 0x20];
     if (tag >= 0x40 && tag <= 0x43) return kTriggers[tag - 0x40];
     if (tag >= 0x50 && tag <= 0x59) return kSticks[tag - 0x50];
-    if (tag >= 0x60 && tag <= 0x63) return "Rumbles?";
-    if (tag >= 0x64 && tag <= 0x67) return "Rumble time?";
+    if (tag >= 0x60 && tag <= 0x67) return kMotors[tag - 0x60];
     return "?";
 }
 
@@ -2717,7 +2720,7 @@ const char* CounterName(uint16_t tag) {
 uint64_t ButtonPresses(const telemetry::Records& r) {
     uint64_t n = 0;
     for (const auto& x : r)
-        if (x.first >= 0x20 && x.first <= 0x2F && x.first != 0x2B) n += x.second;
+        if (x.first >= 0x20 && x.first <= 0x2F) n += x.second;
     return n;
 }
 
