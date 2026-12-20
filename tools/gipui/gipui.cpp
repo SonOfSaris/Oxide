@@ -357,6 +357,7 @@ private:
         radio.SetRumbleTest(RumbleTest::kNone);
         radio.LoadSlots(o.slots);
         radio.LoadSettings(o.settings);
+        if (o.bridge) radio.OpenBatteryLog(BatteryLogFile());  // not in tests
         if (o.bridge) radio.SetBridge(true);
         if (o.headphones) radio.SetHeadphones(true, o.headphonesDevice, o.headphonesCopy);
         bool broken = false;
@@ -2001,22 +2002,38 @@ void DrawSlots(const RadioView& rv, const std::array<SlotView, kSlots>& sv, bool
 
 // ---- the controllers -------------------------------------------------------
 
-// A controller's battery, from its GIP status byte. It reports one of four
-// levels, no more. `fill` is what MS-GIPUSB (3.1.5.5.2.2.1) says they mean:
-// under 2 hours left, about 25%, about half, and close to full. Critical can be
-// the last minutes (tools/gipdongle/README.md, "Battery levels").
+// A controller's battery, from its GIP status byte and its battery profile
+// (tools/gipdongle/battery.h). It reports one of four levels, no more. Until the
+// profile has learned how long they last, `fill` is what MS-GIPUSB
+// (3.1.5.5.2.2.1) says they mean: under 2 hours left, about 25%, about half, and
+// close to full. Critical can be the last minutes (tools/gipdongle/README.md,
+// "Battery levels").
 struct Battery {
     bool known = false;    // it has reported
     bool present = false;  // false on its cable without batteries, where the level always says critical
     int level = 0;         // 0 critical, 1 low, 2 medium, 3 full
     float fill = 0;
-    std::string text;  // "AA batteries: low"
+    std::string text;  // "AA batteries: low", or "AA batteries: 70%, about 14 h left"
 };
 
+// How much longer, as roughly as it is known.
+std::string TimeLeft(double seconds) {
+    char b[48];
+    const double h = seconds / 3600;
+    if (h >= 3)
+        snprintf(b, sizeof b, "about %.0f h left", h);
+    else if (h >= 1.5)
+        snprintf(b, sizeof b, "about %g h left", std::round(h * 2) / 2);
+    else if (seconds >= 600)
+        snprintf(b, sizeof b, "about %.0f min left", std::round(seconds / 600) * 10);
+    else
+        return "a few minutes left";
+    return b;
+}
+
 Battery BatteryOf(const ControllerView* c) {
-    static const char* kType[] = {"", "AA batteries", "battery kit", "unknown battery"};
+    static const char* kType[] = {"", "AA batteries", "Battery kit", "Unknown battery"};
     static const char* kLevel[] = {"critical", "low", "medium", "full"};
-    static const float kFill[] = {0.05f, 0.25f, 0.5f, 1.0f};
     Battery b;
     if (!c || c->status < 0) return b;
     const int type = (c->status >> 2) & 3;
@@ -2024,9 +2041,18 @@ Battery BatteryOf(const ControllerView* c) {
     const ControllerSettings& set = s != g_config.settings.end() ? s->second : ControllerSettings{};
     b.known = true;
     b.present = type != 0;
-    b.level = BatteryLevel(set, c->status);
-    b.fill = kFill[b.level];
-    b.text = std::string(set.rechargeable && type == 1 ? "rechargeable AAs" : kType[type]) + ": " + kLevel[b.level];
+    const battery::Estimate& e = c->battery;
+    const bool nimh = type == 1 && (set.rechargeable || (e.known && e.rechargeable));
+    b.level = e.known ? e.level : BatteryLevel(set, c->status);
+    b.fill = float(e.known ? e.fill : battery::kLevelFill[b.level]);
+    b.text = std::string(nimh ? "Rechargeable AAs" : kType[type]) + ": ";
+    if (e.learned) {
+        const double percent = e.fill * 100;  // in fives, and in ones near the end
+        b.text += std::to_string(std::max(1, int(percent >= 10 ? std::round(percent / 5) * 5 : std::round(percent)))) + "%";
+    } else {
+        b.text += kLevel[b.level];
+    }
+    if (e.secondsLeft >= 0) b.text += ", " + TimeLeft(e.secondsLeft);
     return b;
 }
 
@@ -2307,6 +2333,39 @@ void DrawColorChoice(const Mac& m) {
 
 // The General tab: nickname, rumble, LED, colour, then tests (or Forget for a
 // controller that is off).
+// Under the battery bar: what Oxide knows about this set of batteries, and a
+// button to say that it is new. Oxide mostly sees that by itself (battery.h).
+void DrawBatteryLearning(const Mac& m, const battery::Estimate& e) {
+    if (!e.known) return;
+    std::string say;
+    if (e.checking)
+        say = "Charged, or only rested? Oxide knows after half an hour of use.";
+    else if (e.learned)
+        say = "Learned from " + (e.sets == 1 ? std::string("one earlier set") : std::to_string(e.sets) + " earlier sets") +
+              ". Used for " + Duration(ULONGLONG(e.secondsUsed * 1000)) + " since full.";
+    else if (e.fromStart)
+        say = "Used for " + Duration(ULONGLONG(e.secondsUsed * 1000)) + " since full. Once they have run down, Oxide can "
+              "tell how much is left.";
+    else
+        say = "Oxide is learning how long they last. It needs one set from full to empty.";
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", say.c_str());
+    ImGui::PopStyleColor();
+    if (ImGui::Button("New or fully charged")) ImGui::OpenPopup("newbatteries");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Tells Oxide that these batteries are full now. It mostly notices by itself.");
+    if (ImGui::BeginPopup("newbatteries")) {
+        ImGui::TextUnformatted("Count from full now?");
+        if (ImGui::Button("Yes, they are full")) {
+            g_driver.Post([m](Radio& r) { r.NewBatteries(m); });
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("No")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
+
 // The controller's headset jack: whether it gets sound, its volume and
 // sidetone, and what the jack is doing.
 void DrawHeadphoneSettings(const Mac& m, ControllerSettings& s, const ControllerView* c) {
@@ -2373,7 +2432,8 @@ void DrawGeneral(const Mac& m, const ControllerView* c) {
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Rechargeable AAs have a lower voltage, so a controller reports them as medium even when\n"
-                          "fully charged. Ticked, medium counts as full. It then shows full until they are low.");
+                          "fully charged. Ticked, medium counts as full. Oxide also notices by itself, once two\n"
+                          "sets in a row have started at medium.");
     bool follow = s.ledFollowsBattery;
     if (ImGui::Checkbox("Xbox button light shows the battery", &follow)) {
         s.ledFollowsBattery = follow;
@@ -2381,7 +2441,7 @@ void DrawGeneral(const Mac& m, const ControllerView* c) {
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Bright when full, dimmer as it runs down. Untick to set it yourself.");
     // Following the battery, the slider shows what the light is now and can't be moved.
-    int led = LedBrightness(s, c ? c->status : -1);
+    int led = LedBrightness(s, c ? c->status : -1, c && c->battery.rechargeable);
     ImGui::BeginDisabled(s.ledFollowsBattery);
     ImGui::SetNextItemWidth(-1);
     if (ImGui::SliderInt("##led", &led, 0, 50, "Xbox button light %d")) {
@@ -2650,12 +2710,17 @@ void DrawCustomize(const std::vector<ControllerView>& cs) {
         DrawPad(p, drawW, c && c->haveInput, ColorOf(m));
         const Battery battery = BatteryOf(c);
         if (battery.present) {
+            ImGui::BeginGroup();
+            ImGui::TextUnformatted(battery.text.c_str());
             ImGui::PushStyleColor(ImGuiCol_PlotHistogram, Vec(BatteryRgb(battery)));
-            ImGui::ProgressBar(battery.fill, ImVec2(-1, 0), battery.text.c_str());
+            ImGui::ProgressBar(battery.fill, ImVec2(-1, 8 * u), "");
             ImGui::PopStyleColor();
+            ImGui::EndGroup();
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Controllers only report four levels: full, medium (about half), low (about a\n"
-                                  "quarter) and critical. At critical it can turn itself off within minutes.");
+                                  "quarter) and critical. At critical it can turn itself off within minutes.\n"
+                                  "Oxide times how long each one lasts, and works out the rest from that.");
+            DrawBatteryLearning(m, c->battery);
         } else if (battery.known) {
             ImGui::TextDisabled("No batteries: powered by its cable");
         } else if (c) {

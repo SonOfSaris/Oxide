@@ -497,7 +497,7 @@ A controller on its cable without batteries always reports critical, so check th
 **Rechargeable AAs (NiMH) never get past medium.** Fully charged eneloops, straight into the original controller (02DD), reported medium (2026-12-19).
 - **Why:** they have about 1.2 V, against 1.5 V for ordinary AAs. The controller most likely goes by the voltage; Microsoft publishes no thresholds.
 - **The setting:** a controller can't tell which kind it has, so each one has a setting for it (`rechargeable`). With it, medium is taken as full (`BatteryLevel`). Low and critical are left as they are, and a battery kit is not affected.
-- **Not known yet:** how much charge is left when they first report low.
+- **Not known yet:** how much charge is left when they first report low. The [battery profile](#battery-profiles) will tell.
 
 **One set of AA batteries running out** in the original controller (02DD), 2026-12-19:
 - It connected at **low**, and went to **critical** 87 s later, during a game.
@@ -505,6 +505,38 @@ A controller on its cable without batteries always reports critical, so check th
 - Turned on again, it reported critical from its first status packet, and stayed on for 36 s, then 12 s. Twice it left again before it had even identified itself.
 
 So critical does come before the end, but here by minutes, not by 2 hours. The set before it ended the same way, at critical (2026-12-06).
+
+## Battery profiles
+
+A controller only reports four levels, but how long each one lasts can be learned. [battery.h](battery.h) does that for each controller and kind of battery (ordinary AAs, rechargeable AAs, a battery kit).
+
+**The log,** `%ProgramData%\XboxControllerCustom\battery-log.csv`:
+- **What it holds:** a line when a controller connects, leaves, changes level or is said to have new batteries, and every 5 minutes: how long it was in use at which level, how hard its motors worked, and how long its headset played. About 1 KB for each hour of use. It stays on this PC.
+- **It holds what happened, not what was concluded.** The profiles are worked out from it again at every start, so a better way of working them out also learns from everything before it. Rumble and headset are only written down so far.
+
+**When a set is new:**
+- **Only after the controller was off,** except for a battery kit, which charges in place.
+- **Two levels up or more:** new at once.
+- **One level up:** batteries recover a little while they rest, so it has to stay up for 30 minutes of use. If it falls back, the old set goes on.
+- **Full or part-used?** It only counts as full if it starts at the highest level that kind reaches. Ordinary AAs that start at medium are taken as part-used, and their length is not learned from.
+- **Rechargeable AAs are recognised** once two sets in a row have started at medium.
+- **The user can say so too** (`NewBatteries`).
+
+**What is left:** for each level, the median length of the last five sets that had it from beginning to end. What is left is the rest of this level plus the levels below it. Before there is one full set, only the level is shown.
+
+**Dips:** heavy rumble can pull the level down for a moment. A lower level counts after 2 minutes, and is taken back if the higher one returns for 10.
+
+**Tested on made-up batteries** with a known charge (2% of reports dipping, 5 minutes of recovery after each rest), after four sets:
+
+| Batteries | Sets all alike | Sets varying by 15% |
+|---|---|---|
+| Rechargeable AAs | off by 0.3 points on average | 3.3 |
+| Ordinary AAs | 0.1 | 1.2 |
+| Battery kit | 0.1 | 1.7 |
+
+**Limits:**
+- **Use without this driver is not seen,** such as on a console or under Microsoft's driver. A set used that way looks shorter than it was.
+- **Real batteries** have not been through it from full to empty yet.
 
 ## Checking the rumble motors
 

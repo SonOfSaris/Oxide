@@ -20,6 +20,7 @@
 #include "../common/gip.h"
 #include "../gipbind/run.h"
 #include "auth.h"
+#include "battery.h"
 #include "loopback.h"
 #include "paddevice.h"
 #include "players.h"
@@ -1244,6 +1245,8 @@ struct Client {
     // Stage 4: the virtual slot whose pad this controller feeds, or -1
     int slot = -1;
     LONGLONG lastRumbleQpc = 0;  // xone sends rumble at most every 10 ms (a firmware bug)
+    double rumble = 0;           // how hard the motors were last told to work, 0-1 (for battery.h)
+    int led = -1;                // the guide button LED's brightness as last sent, -1 before
     // Idle power-off (IdleCheck): when it was last used, the input then, when
     // it was last kept awake, and whether it has been turned off for idling.
     ULONGLONG activeAt = 0, keptAwakeAt = 0;
@@ -1385,11 +1388,12 @@ struct SendInputPointer : PointerOutput {
 // The battery level a GIP status byte means: 0 critical, 1 low, 2 medium, 3
 // full. The controller goes by the voltage of ordinary 1.5 V AAs. Rechargeable
 // ones (NiMH, such as eneloop) have about 1.2 V, so at best they report medium,
-// and a controller can't tell which kind it has. With `rechargeable` set,
-// medium is taken as full. A battery kit is not affected.
-inline int BatteryLevel(const ControllerSettings& s, int status) {
+// and a controller can't tell which kind it has. With `rechargeable` set, or
+// `learned` by its battery profile (battery.h), medium is taken as full. A
+// battery kit is not affected.
+inline int BatteryLevel(const ControllerSettings& s, int status, bool learned = false) {
     const int level = status & 3, type = (status >> 2) & 3;
-    return s.rechargeable && type == 1 && level == 2 ? 3 : level;
+    return (s.rechargeable || learned) && type == 1 && level == 2 ? 3 : level;
 }
 
 // The guide button LED's brightness for each battery level (critical, low,
@@ -1401,11 +1405,11 @@ constexpr uint8_t kBatteryLed[4] = {5, 10, 20, 40};
 // this GIP status byte (-1 before the first one). Following the battery, it
 // uses the level, full with no batteries (powered by its cable) and medium
 // until the first report.
-inline uint8_t LedBrightness(const ControllerSettings& s, int status) {
+inline uint8_t LedBrightness(const ControllerSettings& s, int status, bool learned = false) {
     if (!s.ledFollowsBattery) return s.ledBrightness;
     if (status < 0) return kBatteryLed[2];
     if (((status >> 2) & 3) == 0) return kBatteryLed[3];
-    return kBatteryLed[BatteryLevel(s, status)];
+    return kBatteryLed[BatteryLevel(s, status, learned)];
 }
 
 // A radial stick deadzone: nothing within `inner` percent of the centre, full
@@ -1473,6 +1477,7 @@ struct ControllerView {
     uint16_t vid = 0, pid = 0, fw[4] = {}, hw[4] = {};
     bool identified = false;
     int status = -1;  // the GIP status byte (battery), -1 if none yet
+    battery::Estimate battery;  // what its profile makes of it
     uint8_t input[14] = {};
     bool guide = false, haveInput = false;
     int inputs = 0, slot = -1;
@@ -1500,6 +1505,13 @@ inline std::wstring ChannelFile() {
     std::wstring dir = std::wstring(base) + L"\\XboxControllerCustom";
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir + L"\\radio-channel.txt";
+}
+
+// How long every controller was in use at each battery level (battery.h),
+// beside it. gipui and gipdongle share this one too.
+inline std::wstring BatteryLogFile() {
+    const std::wstring channel = ChannelFile();
+    return channel.substr(0, channel.rfind(L'\\') + 1) + L"battery-log.csv";
 }
 
 inline int LoadSavedChannel() {
@@ -1720,6 +1732,7 @@ public:
             memcpy(v.hw, c.hw, sizeof v.hw);
             v.identified = c.identified;
             v.status = c.lastStatus;
+            v.battery = batteries_.Get(c.addr);
             memcpy(v.input, c.input, sizeof v.input);
             v.guide = c.guide;
             v.haveInput = c.inputs > 0;
@@ -1804,7 +1817,7 @@ public:
             return;
         for (auto& kv : clients_)  // apply the LED now to a connected controller
             if (kv.second.addr == addr && kv.second.identified)
-                SendLed(kv.first, kv.second, LedBrightness(s, kv.second.lastStatus));
+                SendLed(kv.first, kv.second, BatteryLed(kv.second));
     }
 
     const std::map<Mac, ControllerSettings>& AllSettings() const { return settings_; }
@@ -1896,6 +1909,16 @@ public:
         }
     }
     void LoadSettings(const std::map<Mac, ControllerSettings>& s) { settings_ = s; }
+    // Learns from the battery log, and goes on writing it.
+    void OpenBatteryLog(const std::wstring& path) { batteries_.Open(path); }
+
+    // The user says a connected controller's batteries are new, or fully charged.
+    void NewBatteries(const Mac& addr) {
+        batteries_.New(addr, GetTickCount64());
+        printf("  %s BATTERY of %s: new or fully charged, says the user\n", Now().c_str(), MacText(addr.data()).c_str());
+        for (auto& kv : clients_)
+            if (kv.second.addr == addr) FollowBatteryLed(kv.first, kv.second);
+    }
     std::array<Slot, kSlots> Slots() const { return slots_; }
 
     bool RumblePending() const {
@@ -1956,6 +1979,13 @@ public:
             RumbleStep(kv.first, kv.second, now);
             IdleCheck(kv.first, kv.second, now);
             DesktopPointer(kv.second, nowQpc);
+            batteries_.Load(kv.second.addr, kv.second.rumble, JackPlays(kv.second),
+                            SettingsFor(kv.second.addr).rechargeable, now);
+        }
+        if (batteries_.WriteFailed() && !batteryLogFailed_) {
+            batteryLogFailed_ = true;
+            printf("  %s BATTERY: the battery log can't be written, so what is learned now is lost at the end\n",
+                   Now().c_str());
         }
         if (jackTest_ || headphones_ || AudioActive()) JackTick();
         if (pairing_ && now >= pairingEnds_) TogglePairing(false);
@@ -2806,6 +2836,7 @@ private:
         printf("  %s client %s (wcid %u) removed\n", Now().c_str(), MacText(it->second.addr.data()).c_str(), wcid);
         DesktopButtons(it->second, false);  // any button it holds down on the desktop is let go
         DetachClient(wcid, it->second);
+        batteries_.Left(it->second.addr, GetTickCount64());
         clients_.erase(it);
         static const uint8_t kZero[32] = {};
         const uint8_t data[4] = {uint8_t(wcid - 1), 0, 0, 0};
@@ -3723,7 +3754,11 @@ private:
             printf("  %s GIP STATUS: controller disconnecting\n", Now().c_str());
             return;
         }
-        if (s == c.lastStatus) return;
+        batteries_.Status(c.addr, s, SettingsFor(c.addr).rechargeable, GetTickCount64());
+        if (s == c.lastStatus) {
+            FollowBatteryLed(wcid, c);  // it may have learned meanwhile that medium is full
+            return;
+        }
         c.lastStatus = s;
         static const char* kType[] = {"none", "AA batteries", "battery kit", "unknown"};
         static const char* kLevel[] = {"critical", "low", "medium", "full"};
@@ -3731,7 +3766,7 @@ private:
                kLevel[s & 3]);
         const ControllerSettings& set = SettingsFor(c.addr);
         if (c.identified && set.ledFollowsBattery) {
-            const uint8_t led = LedBrightness(set, s);
+            const uint8_t led = BatteryLed(c);
             bool ok = SendLed(wcid, c, led);
             printf("  %s -> Xbox button light %u, for the battery: %s\n", Now().c_str(), led, ok ? "sent" : Err().c_str());
         }
@@ -3746,7 +3781,7 @@ private:
         PrintIdentify(d, len);
         const uint8_t on = kGipPowerOn;
         bool ok = SendGip(wcid, c, kGipPower, kGipOptInternal, &on, 1) &&
-                  SendLed(wcid, c, LedBrightness(SettingsFor(c.addr), c.lastStatus)) && SendRumble(wcid, c, 0, 0, 0, 0);
+                  SendLed(wcid, c, BatteryLed(c)) && SendRumble(wcid, c, 0, 0, 0, 0);
         printf("  %s -> power on, guide LED on, rumble stop: %s\n", Now().c_str(), ok ? "sent" : Err().c_str());
         // What else it will tell us: its extended capabilities and its serial
         // number (xone asks for the serial number). Both replies are logged whole.
@@ -3788,8 +3823,26 @@ private:
         }
     }
 
+    // The brightness for this controller's guide button LED now.
+    uint8_t BatteryLed(const Client& c) {
+        return LedBrightness(SettingsFor(c.addr), c.lastStatus, batteries_.Rechargeable(c.addr));
+    }
+    // Sends it if it has changed while the status byte has not.
+    void FollowBatteryLed(uint8_t wcid, Client& c) {
+        if (c.identified && SettingsFor(c.addr).ledFollowsBattery && c.led >= 0 && BatteryLed(c) != c.led)
+            SendLed(wcid, c, BatteryLed(c));
+    }
+
+    // Is its headset jack playing?
+    static bool JackPlays(const Client& c) {
+        for (const auto& sub : c.subs)
+            if (sub.second.audio == SubDevice::Audio::kStreaming) return true;
+        return false;
+    }
+
     // Guide button LED: mode on, brightness 0-50.
     bool SendLed(uint8_t wcid, Client& c, uint8_t brightness) {
+        c.led = brightness;
         const uint8_t led[3] = {0x00, kGipLedOn, brightness};
         return SendGip(wcid, c, kGipLed, kGipOptInternal, led, sizeof led);
     }
@@ -4181,6 +4234,7 @@ private:
     }
 
     bool SendRumble(uint8_t wcid, Client& c, uint8_t lt, uint8_t rt, uint8_t left, uint8_t right) {
+        c.rumble = (lt + rt + left + right) / 400.0;
         // xone: all four motors, magnitudes 0-100, duration 0xff and repeat 0xeb
         const uint8_t r[9] = {0x00, 0x0F, lt, rt, left, right, 0xff, 0x00, 0xeb};
         return SendGip(wcid, c, kGipRumble, 0, r, sizeof r);
@@ -4455,6 +4509,8 @@ private:
     bool unnumbered_ = false;     // XInput doesn't show our pads: don't wait for it
     std::future<unsigned> playersTask_;
     std::map<Mac, ControllerSettings> settings_;  // by radio address
+    battery::Book batteries_;
+    bool batteryLogFailed_ = false;
     // desktop controls: on while gipui sees no game using the controllers
     bool desktop_ = false;
     std::unique_ptr<PointerOutput> pointer_ = std::make_unique<SendInputPointer>();

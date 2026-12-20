@@ -88,7 +88,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 - **General:**
   - a nickname;
   - whether game rumble is passed on;
-  - **Rechargeable AAs:** tick it for NiMH cells such as eneloop. A controller reports those as medium even when fully charged ([why](../gipdongle/README.md#battery-levels)), so medium then counts as full, for the battery and the Xbox button's light;
+  - **Rechargeable AAs:** tick it for NiMH cells such as eneloop. A controller reports those as medium even when fully charged ([why](../gipdongle/README.md#battery-levels)), so medium then counts as full, for the battery and the Xbox button's light. Oxide also notices by itself, once two sets in a row have started at medium;
   - the Xbox button's light: by default it shows the battery, bright when full and dimmer as it runs down, and the slider shows the brightness it is using. Untick **Xbox button light shows the battery** to set the brightness yourself with the slider;
   - how long it stays on when idle: off after 5, 10, 15 (the default, about what the controller does on its own), 30 or 60 minutes without use, or never. A drifting stick doesn't count as use ([how](../gipdongle/README.md#the-bridge-stage-4));
   - the body colour;
@@ -106,7 +106,9 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 
 **Battery.** A connected controller shows a small battery under its drawing, beside its nickname, as full as the level it reports. **Customize** shows the same as a bar.
 - **Four levels,** which is all a controller reports: critical (drawn at 5%), low (25%), medium (50%) and full.
-- **Rechargeable AAs** show full until they are low: the controller reports nothing in between.
+- **Learned from use:** Oxide times how long each level lasts, for each controller and kind of battery. After one set from full to empty, it shows a percentage and about how long is left ([how](../gipdongle/README.md#battery-profiles)). Hover over the battery, or open **Customize**.
+- **New batteries:** Oxide mostly sees by itself that they were changed or charged. **New or fully charged** in **Customize** tells it, which helps most with the first set. If the level is only one step up, it may just be that they rested, so Oxide waits for half an hour of use before it decides.
+- **Rechargeable AAs** show full until they are low, or until Oxide has learned how long they last: the controller reports nothing in between.
 - **At critical the battery flashes red.** The controller can turn itself off within minutes ([measured](../gipdongle/README.md#battery-levels)).
 - **No battery is shown** for about a second after it connects, until its first report, or while it runs on its cable without batteries.
 
