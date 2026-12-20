@@ -514,7 +514,20 @@ So critical does come before the end, but here by minutes, not by 2 hours. The s
 
 Controllers can have a Get Telemetry Data command (extended command `0x01`, [MS-GIPUSB](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gipusb/528bc878-7a20-4c9e-999a-86d32d8fe0ed) 3.1.5.5.10.3.1). The answer is a list of numbered 32-bit values. Microsoft doesn't say what any of them mean. The original controller (02DD) lists the command among its capabilities.
 
-**The open question:** does one of the values follow the battery, such as its voltage? That would show far more than four levels, and could tell rechargeable AAs from ordinary ones.
+**Why ask:** a value that follows the battery, such as its voltage, would show far more than four levels, and could tell rechargeable AAs from ordinary ones. None has turned up so far.
+
+**What came back** (2026-12-19, four readings from each controller): the 02DD gave 45 values and the 02EA 48. They look like totals over the controller's whole life.
+
+| Tag | What it did | Likely meaning |
+|---|---|---|
+| `0001` | went up by exactly 1 in 1 minute, then by 5 in 5 minutes, twice, on both | minutes switched on |
+| `0020`-`002F` | 16 of them; went up by different amounts during play, `0020` among the most | presses, one counter for each button |
+| `0050`-`0057` | went up during play | not known |
+| `0005` | went up by 0 to 5 between readings | not known |
+| the rest | didn't change | not known |
+
+- **No voltage:** both controllers had eneloops and reported medium, so a voltage should be about the same on both. No value small enough to be one was.
+- **Not tested:** whether `0001` also counts under Microsoft's driver and on a console. If so, it can fill the gaps in the [battery profiles](#battery-profiles).
 
 **What Microsoft's driver does with it** (read from `xboxgip.sys`, 2026-12-19): it asks once each time a controller connects, right after the capabilities, if they list it. It looks at none of the values. It hands the bytes on whole, as a diagnostics event called `DeviceCounters`, in a field called `CountersBlob`. So they may be counters, such as how often something was used or went wrong, rather than measurements such as a voltage.
 
@@ -522,8 +535,6 @@ Controllers can have a Get Telemetry Data command (extended command `0x01`, [MS-
 - **It asks** 3 s after a controller has identified itself, a minute later, every 5 minutes after that, and when the battery level changes. A controller only sends telemetry when asked.
 - **It stops** if the controller says it doesn't support it, or leaves three questions unanswered.
 - **It logs every answer** to `%ProgramData%\XboxControllerCustom\telemetry-log.csv`, with the battery's status byte and how hard the motors work. The log stays on this PC. Oxide's own log shows the first answer, then only changes.
-
-**No answers have been recorded yet.**
 
 ## Battery profiles
 
