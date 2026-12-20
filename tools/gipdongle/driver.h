@@ -1265,6 +1265,7 @@ struct Client {
 struct ControllerSettings {
     std::string name;            // a nickname; empty shows the model
     bool rumble = true;          // pass game rumble on to the controller
+    bool rechargeable = false;   // its AAs are rechargeable (NiMH): see BatteryLevel
     bool ledFollowsBattery = true;  // the guide button LED shows the battery level (LedBrightness)
     uint8_t ledBrightness = 20;     // guide button LED, 0-50, when it doesn't (xone's default is 20)
     // Deadzones, in percent of full travel, applied before games see the
@@ -1381,6 +1382,16 @@ struct SendInputPointer : PointerOutput {
     static int64_t AbsoluteCoord(int pixel, int size) { return (int64_t(pixel) * 65536 + 32768) / size; }
 };
 
+// The battery level a GIP status byte means: 0 critical, 1 low, 2 medium, 3
+// full. The controller goes by the voltage of ordinary 1.5 V AAs. Rechargeable
+// ones (NiMH, such as eneloop) have about 1.2 V, so at best they report medium,
+// and a controller can't tell which kind it has. With `rechargeable` set,
+// medium is taken as full. A battery kit is not affected.
+inline int BatteryLevel(const ControllerSettings& s, int status) {
+    const int level = status & 3, type = (status >> 2) & 3;
+    return s.rechargeable && type == 1 && level == 2 ? 3 : level;
+}
+
 // The guide button LED's brightness for each battery level (critical, low,
 // medium, full), doubling each step so that each looks different. Medium is
 // xone's 20.
@@ -1394,7 +1405,7 @@ inline uint8_t LedBrightness(const ControllerSettings& s, int status) {
     if (!s.ledFollowsBattery) return s.ledBrightness;
     if (status < 0) return kBatteryLed[2];
     if (((status >> 2) & 3) == 0) return kBatteryLed[3];
-    return kBatteryLed[status & 3];
+    return kBatteryLed[BatteryLevel(s, status)];
 }
 
 // A radial stick deadzone: nothing within `inner` percent of the centre, full
@@ -1788,7 +1799,9 @@ public:
                     kv.second.activeAt = GetTickCount64();
                     kv.second.idleOff = false;
                 }
-        if (s.ledBrightness == old.ledBrightness && s.ledFollowsBattery == old.ledFollowsBattery) return;
+        if (s.ledBrightness == old.ledBrightness && s.ledFollowsBattery == old.ledFollowsBattery &&
+            s.rechargeable == old.rechargeable)
+            return;
         for (auto& kv : clients_)  // apply the LED now to a connected controller
             if (kv.second.addr == addr && kv.second.identified)
                 SendLed(kv.first, kv.second, LedBrightness(s, kv.second.lastStatus));

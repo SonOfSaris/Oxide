@@ -814,6 +814,7 @@ void LoadConfig() {
             if (field == "rumble") cs.rumble = val == "1";
             if (field == "led") cs.ledBrightness = uint8_t(std::clamp(atoi(val.c_str()), 0, 50));
             if (field == "ledbattery") cs.ledFollowsBattery = val == "1";
+            if (field == "rechargeable") cs.rechargeable = val == "1";
             if (field == "headphones") cs.headphones = val == "1";
             if (field == "hpvolume") cs.headphoneVolume = uint8_t(std::clamp(atoi(val.c_str()), 0, 100));
             if (field == "sidetone") cs.sidetone = uint8_t(std::clamp(atoi(val.c_str()), 0, 100));
@@ -864,6 +865,7 @@ void SaveConfig() {
                     s->second.rumble ? 1 : 0, m.c_str(), s->second.ledBrightness);
             const ControllerSettings& d = s->second;
             fprintf(f, "pad.%s.ledbattery=%d\n", m.c_str(), d.ledFollowsBattery ? 1 : 0);
+            fprintf(f, "pad.%s.rechargeable=%d\n", m.c_str(), d.rechargeable ? 1 : 0);
             fprintf(f, "pad.%s.idleoff=%u\n", m.c_str(), d.idleOffMinutes);
             fprintf(f, "pad.%s.desktop=%d\npad.%s.pointer=%u\n", m.c_str(), d.desktop ? 1 : 0, m.c_str(), d.pointerSpeed);
             fprintf(f, "pad.%s.deadzones=%u,%u,%u,%u,%u,%u,%u,%u\n", m.c_str(), d.stickInner[0], d.stickOuter[0],
@@ -2018,11 +2020,13 @@ Battery BatteryOf(const ControllerView* c) {
     Battery b;
     if (!c || c->status < 0) return b;
     const int type = (c->status >> 2) & 3;
+    const auto s = g_config.settings.find(c->addr);
+    const ControllerSettings& set = s != g_config.settings.end() ? s->second : ControllerSettings{};
     b.known = true;
     b.present = type != 0;
-    b.level = c->status & 3;
+    b.level = BatteryLevel(set, c->status);
     b.fill = kFill[b.level];
-    b.text = std::string(kType[type]) + ": " + kLevel[b.level];
+    b.text = std::string(set.rechargeable && type == 1 ? "rechargeable AAs" : kType[type]) + ": " + kLevel[b.level];
     return b;
 }
 
@@ -2362,6 +2366,14 @@ void DrawGeneral(const Mac& m, const ControllerView* c) {
         s.rumble = rumble;
         ApplySettings(m, s);
     }
+    bool rechargeable = s.rechargeable;
+    if (ImGui::Checkbox("Rechargeable AAs (NiMH, such as eneloop)", &rechargeable)) {
+        s.rechargeable = rechargeable;
+        ApplySettings(m, s);
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Rechargeable AAs have a lower voltage, so a controller reports them as medium even when\n"
+                          "fully charged. Ticked, medium counts as full. It then shows full until they are low.");
     bool follow = s.ledFollowsBattery;
     if (ImGui::Checkbox("Xbox button light shows the battery", &follow)) {
         s.ledFollowsBattery = follow;

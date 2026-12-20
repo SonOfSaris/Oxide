@@ -494,6 +494,11 @@ What remains is mostly outside the driver: how often the controller reports, the
 
 A controller on its cable without batteries always reports critical, so check the battery type first.
 
+**Rechargeable AAs (NiMH) never get past medium.** Fully charged eneloops, straight into the original controller (02DD), reported medium (2026-12-19).
+- **Why:** they have about 1.2 V, against 1.5 V for ordinary AAs. The controller most likely goes by the voltage; Microsoft publishes no thresholds.
+- **The setting:** a controller can't tell which kind it has, so each one has a setting for it (`rechargeable`). With it, medium is taken as full (`BatteryLevel`). Low and critical are left as they are, and a battery kit is not affected.
+- **Not known yet:** how much charge is left when they first report low.
+
 **One set of AA batteries running out** in the original controller (02DD), 2026-12-19:
 - It connected at **low**, and went to **critical** 87 s later, during a game.
 - It turned itself off 8 min 27 s after that.

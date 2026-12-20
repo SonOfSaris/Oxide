@@ -88,6 +88,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 - **General:**
   - a nickname;
   - whether game rumble is passed on;
+  - **Rechargeable AAs:** tick it for NiMH cells such as eneloop. A controller reports those as medium even when fully charged ([why](../gipdongle/README.md#battery-levels)), so medium then counts as full, for the battery and the Xbox button's light;
   - the Xbox button's light: by default it shows the battery, bright when full and dimmer as it runs down, and the slider shows the brightness it is using. Untick **Xbox button light shows the battery** to set the brightness yourself with the slider;
   - how long it stays on when idle: off after 5, 10, 15 (the default, about what the controller does on its own), 30 or 60 minutes without use, or never. A drifting stick doesn't count as use ([how](../gipdongle/README.md#the-bridge-stage-4));
   - the body colour;
@@ -105,6 +106,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 
 **Battery.** A connected controller shows a small battery under its drawing, beside its nickname, as full as the level it reports. **Customize** shows the same as a bar.
 - **Four levels,** which is all a controller reports: critical (drawn at 5%), low (25%), medium (50%) and full.
+- **Rechargeable AAs** show full until they are low: the controller reports nothing in between.
 - **At critical the battery flashes red.** The controller can turn itself off within minutes ([measured](../gipdongle/README.md#battery-levels)).
 - **No battery is shown** for about a second after it connects, until its first report, or while it runs on its cable without batteries.
 
