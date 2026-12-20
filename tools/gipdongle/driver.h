@@ -24,6 +24,7 @@
 #include "loopback.h"
 #include "paddevice.h"
 #include "players.h"
+#include "telemetry.h"
 
 #include <bcrypt.h>
 #include <objbase.h>
@@ -256,7 +257,10 @@ constexpr uint32_t kGipAudioIntervalMs = 8;
 constexpr uint8_t kJackTestVolume = 30;
 // Extended command subcommands (xone's gip_extended_command). The reply
 // repeats the subcommand, then a status byte (0 = OK), then the data.
-constexpr uint8_t kGipExtCapabilities = 0x00, kGipExtSerialNumber = 0x04;
+constexpr uint8_t kGipExtCapabilities = 0x00, kGipExtTelemetry = 0x01, kGipExtSerialNumber = 0x04;
+// When to ask for telemetry: first once it has settled, then a minute later,
+// then every 5 minutes, and at once when the battery level changes.
+constexpr ULONGLONG kTelemetryFirstMs = 3000, kTelemetrySecondMs = 60 * 1000, kTelemetryMs = 5 * 60 * 1000;
 constexpr uint8_t kGipOptAcknowledge = 0x10, kGipOptInternal = 0x20, kGipOptChunkStart = 0x40, kGipOptChunk = 0x80;
 constexpr uint8_t kGipPowerOn = 0x00, kGipPowerSleep = 0x01, kGipPowerFull = 0x03, kGipPowerOff = 0x04;
 constexpr uint8_t kGipLedOn = 0x01;
@@ -1247,6 +1251,13 @@ struct Client {
     LONGLONG lastRumbleQpc = 0;  // xone sends rumble at most every 10 ms (a firmware bug)
     double rumble = 0;           // how hard the motors were last told to work, 0-1 (for battery.h)
     int led = -1;                // the guide button LED's brightness as last sent, -1 before
+    // Telemetry (telemetry.h): whether it has none to give, when to ask next
+    // (0 before the first time), how often it was asked without an answer, and
+    // what it last said.
+    bool telemetryOff = false, telemetryTold = false;
+    ULONGLONG telemetryAt = 0;
+    int telemetryAsked = 0;
+    telemetry::Records telemetry;
     // Idle power-off (IdleCheck): when it was last used, the input then, when
     // it was last kept awake, and whether it has been turned off for idling.
     ULONGLONG activeAt = 0, keptAwakeAt = 0;
@@ -1512,6 +1523,12 @@ inline std::wstring ChannelFile() {
 inline std::wstring BatteryLogFile() {
     const std::wstring channel = ChannelFile();
     return channel.substr(0, channel.rfind(L'\\') + 1) + L"battery-log.csv";
+}
+
+// What the controllers give as telemetry (telemetry.h), beside those.
+inline std::wstring TelemetryLogFile() {
+    const std::wstring channel = ChannelFile();
+    return channel.substr(0, channel.rfind(L'\\') + 1) + L"telemetry-log.csv";
 }
 
 inline int LoadSavedChannel() {
@@ -1911,6 +1928,7 @@ public:
     void LoadSettings(const std::map<Mac, ControllerSettings>& s) { settings_ = s; }
     // Learns from the battery log, and goes on writing it.
     void OpenBatteryLog(const std::wstring& path) { batteries_.Open(path); }
+    void OpenTelemetryLog(const std::wstring& path) { telemetryLog_.Open(path); }
 
     // The user says a connected controller's batteries are new, or fully charged.
     void NewBatteries(const Mac& addr) {
@@ -1981,6 +1999,7 @@ public:
             DesktopPointer(kv.second, nowQpc);
             batteries_.Load(kv.second.addr, kv.second.rumble, JackPlays(kv.second),
                             SettingsFor(kv.second.addr).rechargeable, now);
+            AskTelemetry(kv.first, kv.second, now);
         }
         if (batteries_.WriteFailed() && !batteryLogFailed_) {
             batteryLogFailed_ = true;
@@ -3759,6 +3778,7 @@ private:
             FollowBatteryLed(wcid, c);  // it may have learned meanwhile that medium is full
             return;
         }
+        if (c.telemetryAt) c.telemetryAt = GetTickCount64();  // to see what else changed with it
         c.lastStatus = s;
         static const char* kType[] = {"none", "AA batteries", "battery kit", "unknown"};
         static const char* kLevel[] = {"critical", "low", "medium", "full"};
@@ -3812,6 +3832,9 @@ private:
         if (len < 2) return;
         static const char* kStatus[] = {"ok", "not supported", "not ready", "access denied", "failed"};
         const char* status = d[1] < 5 ? kStatus[d[1]] : "?";
+        if (d[0] == kGipExtTelemetry) return HandleTelemetry(wcid, c, d[1], status, d + 2, len - 2);
+        // Which commands it has: bit n of the data is command n.
+        if (d[0] == kGipExtCapabilities && d[1] == 0 && len > 2 && !(d[2] & (1 << kGipExtTelemetry))) c.telemetryOff = true;
         printf("  %s GIP EXTENDED reply from wcid %u: subcommand 0x%02X, %s, %u bytes: %s\n", Now().c_str(), wcid, d[0],
                status, len - 2, Hex(d + 2, len - 2 > 64 ? 64 : len - 2).c_str());
         if (d[0] == kGipExtSerialNumber && d[1] == 0) {
@@ -3821,6 +3844,52 @@ private:
             c.serial = sn;
             printf("    serial number: %s\n", sn.c_str());
         }
+    }
+
+    // Asks for its telemetry when that is due. Not while something long is on
+    // its way from it, such as the security handshake: there is one buffer.
+    void AskTelemetry(uint8_t wcid, Client& c, ULONGLONG now) {
+        if (!c.identified || c.telemetryOff) return;
+        if (!c.telemetryAt) c.telemetryAt = now + kTelemetryFirstMs;
+        if (now < c.telemetryAt || c.chunkActive) return;
+        if (c.auth && c.auth->state() != gipauth::Handshake::State::kDone &&
+            c.auth->state() != gipauth::Handshake::State::kFailed)
+            return;
+        if (c.telemetryAsked >= 3) {
+            c.telemetryOff = true;
+            printf("  %s TELEMETRY: wcid %u does not answer, so it is not asked again\n", Now().c_str(), wcid);
+            return;
+        }
+        const uint8_t ask = kGipExtTelemetry;
+        SendGip(wcid, c, kGipExtended, kGipOptInternal, &ask, 1);
+        ++c.telemetryAsked;
+        c.telemetryAt = now + (c.telemetryTold ? kTelemetryMs : kTelemetrySecondMs);
+    }
+
+    // Its telemetry: logged whole, and printed when a value is new or changed.
+    void HandleTelemetry(uint8_t wcid, Client& c, uint8_t result, const char* status, const uint8_t* d, uint32_t len) {
+        c.telemetryAsked = 0;
+        if (result != 0) {
+            if (result != 2) c.telemetryOff = true;  // "not ready" may be ready next time
+            printf("  %s TELEMETRY from wcid %u: %s\n", Now().c_str(), wcid, status);
+            return;
+        }
+        telemetry::Records now;
+        std::string text;
+        if (telemetry::Parse(d, len, &now)) text = telemetry::Text(now);
+        else text = "raw " + Hex(d, len);  // not as documented: keep every byte
+        telemetryLog_.Write(c.addr, c.lastStatus, c.rumble, text);
+        if (telemetryLog_.WriteFailed() && !telemetryLogFailed_) {
+            telemetryLogFailed_ = true;
+            printf("  %s TELEMETRY: its log can't be written\n", Now().c_str());
+        }
+        const telemetry::Records changed = telemetry::Changed(c.telemetry, now);
+        if (!c.telemetryTold || text.compare(0, 4, "raw ") == 0)
+            printf("  %s TELEMETRY from wcid %u, %zu values: %s\n", Now().c_str(), wcid, now.size(), text.c_str());
+        else if (!changed.empty())
+            printf("  %s TELEMETRY from wcid %u, changed: %s\n", Now().c_str(), wcid, telemetry::Text(changed).c_str());
+        c.telemetryTold = true;
+        c.telemetry = now;
     }
 
     // The brightness for this controller's guide button LED now.
@@ -4511,6 +4580,8 @@ private:
     std::map<Mac, ControllerSettings> settings_;  // by radio address
     battery::Book batteries_;
     bool batteryLogFailed_ = false;
+    telemetry::Log telemetryLog_;
+    bool telemetryLogFailed_ = false;
     // desktop controls: on while gipui sees no game using the controllers
     bool desktop_ = false;
     std::unique_ptr<PointerOutput> pointer_ = std::make_unique<SendInputPointer>();

@@ -357,7 +357,10 @@ private:
         radio.SetRumbleTest(RumbleTest::kNone);
         radio.LoadSlots(o.slots);
         radio.LoadSettings(o.settings);
-        if (o.bridge) radio.OpenBatteryLog(BatteryLogFile());  // not in tests
+        if (o.bridge) {  // not in tests
+            radio.OpenBatteryLog(BatteryLogFile());
+            radio.OpenTelemetryLog(TelemetryLogFile());
+        }
         if (o.bridge) radio.SetBridge(true);
         if (o.headphones) radio.SetHeadphones(true, o.headphonesDevice, o.headphonesCopy);
         bool broken = false;

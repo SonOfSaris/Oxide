@@ -420,9 +420,11 @@ While a headset plays, the log has a report every 10 s:
 | Controller | Capabilities reply | Serial number |
 |---|---|---|
 | 045E:02DD | `0x17`, then zeros | `02990005062538` |
-| 045E:02EA | not recorded | `02VO0138334711` |
+| 045E:02EA | not seen (only the serial number came) | `02VO0138334711` |
 
-Neither reply carries the controller's colour.
+Neither reply carries the controller's colour. In the capabilities, bit n stands for command n ([MS-GIPUSB](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gipusb/817c9a60-4630-4c1e-a202-fc27180f7195) 3.1.5.5.10.1), so `0x17` is:
+- **0, 1 and 4:** capabilities, [telemetry](#telemetry) and serial number.
+- **2:** not documented. The driver never sends it, as it might change something. `xboxgip.sys` doesn't send it by itself either.
 
 **Latency.** At the end, the summary prints four figures:
 - the time between a controller's input reports while something moves;
@@ -505,6 +507,23 @@ A controller on its cable without batteries always reports critical, so check th
 - Turned on again, it reported critical from its first status packet, and stayed on for 36 s, then 12 s. Twice it left again before it had even identified itself.
 
 So critical does come before the end, but here by minutes, not by 2 hours. The set before it ended the same way, at critical (2026-12-06).
+
+**A battery type of "rechargeable" doesn't mean the chemistry.** By the spec it only means that the controller can charge the battery itself, so eneloops count as standard.
+
+## Telemetry
+
+Controllers can have a Get Telemetry Data command (extended command `0x01`, [MS-GIPUSB](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gipusb/528bc878-7a20-4c9e-999a-86d32d8fe0ed) 3.1.5.5.10.3.1). The answer is a list of numbered 32-bit values. Microsoft doesn't say what any of them mean. The original controller (02DD) lists the command among its capabilities.
+
+**The open question:** does one of the values follow the battery, such as its voltage? That would show far more than four levels, and could tell rechargeable AAs from ordinary ones.
+
+**What Microsoft's driver does with it** (read from `xboxgip.sys`, 2026-12-19): it asks once each time a controller connects, right after the capabilities, if they list it. It looks at none of the values. It hands the bytes on whole, as a diagnostics event called `DeviceCounters`, in a field called `CountersBlob`. So they may be counters, such as how often something was used or went wrong, rather than measurements such as a voltage.
+
+**What the driver does** ([telemetry.h](telemetry.h)):
+- **It asks** 3 s after a controller has identified itself, a minute later, every 5 minutes after that, and when the battery level changes. A controller only sends telemetry when asked.
+- **It stops** if the controller says it doesn't support it, or leaves three questions unanswered.
+- **It logs every answer** to `%ProgramData%\XboxControllerCustom\telemetry-log.csv`, with the battery's status byte and how hard the motors work. The log stays on this PC. Oxide's own log shows the first answer, then only changes.
+
+**No answers have been recorded yet.**
 
 ## Battery profiles
 

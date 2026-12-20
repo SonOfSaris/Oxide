@@ -205,6 +205,7 @@ int CmdRadio(int seconds, RumbleTest test, bool bridge, bool auth, bool jackTest
     radio.SetRumbleTest(test);
     radio.SetAuth(auth);
     radio.OpenBatteryLog(BatteryLogFile());
+    radio.OpenTelemetryLog(TelemetryLogFile());
     radio.SetJackTest(jackTest);
     if (headphones) radio.SetHeadphones(true, device, copy);
     if (jackTest) timeBeginPeriod(1);  // audio goes out every 8 ms; the default timer ticks every 15.6 ms
