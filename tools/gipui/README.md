@@ -84,7 +84,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   - **Not yet seen:** whether a clean quit also removes the parent device at once. A crashed Oxide's device stayed behind, and the next Oxide used it without trouble.
 - **An old pad in the way:** if a program still holds a pad from before, many games can't see the new ones. The driver notices and frees it, which takes a few seconds; the line above the slots says so. If it can't, the line turns into a warning and the log lists the programs to close ([why](../gipdongle/README.md#pads-only-some-games-see)).
 
-**Controllers:** a 2 × 2 grid of large live drawings. It holds the connected controllers first, then the remembered ones, which are dimmed. The gears in a cell's top right corner open **Customize**, a dialog with four tabs:
+**Controllers:** a 2 × 2 grid of large live drawings. It holds the connected controllers first, then the remembered ones, which are dimmed. The gears in a cell's top right corner open **Customize**, a dialog with five tabs:
 - **General:**
   - a nickname;
   - whether game rumble is passed on;
@@ -96,6 +96,10 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   - **Headphones:** whether this controller's jack gets sound, its volume (the ceiling that Windows' volume turns down from) and sidetone, and what the jack is doing.
 - **Deadzones:** inner and outer deadzones for each stick and trigger (below).
 - **Desktop:** what the controller does while no game is using it ([below](#desktop-controls)): whether it works the desktop (on by default), and the pointer's speed.
+- **Stats:**
+  - Every lifetime counter the controller keeps, live: they refresh about once a second while the tab is open ([where they come from](../gipdongle/README.md#telemetry)).
+  - One that changes lights up. The **+** is how much it has gone up since the tab was first opened for that controller, also while another tab was open. **Start over** counts from now.
+  - Microsoft doesn't say what they count. A question mark means a guess, or not known.
 - **Details:**
   - model and USB ID;
   - firmware;

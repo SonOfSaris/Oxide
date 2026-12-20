@@ -533,8 +533,10 @@ Controllers can have a Get Telemetry Data command (extended command `0x01`, [MS-
 
 **What the driver does** ([telemetry.h](telemetry.h)):
 - **It asks** 3 s after a controller has identified itself, a minute later, every 5 minutes after that, and when the battery level changes. A controller only sends telemetry when asked.
-- **It stops** if the controller says it doesn't support it, or leaves three questions unanswered.
-- **It logs every answer** to `%ProgramData%\XboxControllerCustom\telemetry-log.csv`, with the battery's status byte and how hard the motors work. The log stays on this PC. Oxide's own log shows the first answer, then only changes.
+- **While Oxide's Stats tab is open** (`WatchTelemetry`), it asks that controller once a second.
+- **It stops** if the controller says it doesn't support it, or never answers the first three questions.
+- **It logs those answers** to `%ProgramData%\XboxControllerCustom\telemetry-log.csv`, with the battery's status byte and how hard the motors work. The log stays on this PC. Oxide's own log shows the first answer, then only changes.
+- **The once-a-second answers** are logged as `live` lines, only when something changed: the new values, and which buttons, triggers and sticks were used since the answer before. That shows which counter belongs to what.
 
 ## Battery profiles
 

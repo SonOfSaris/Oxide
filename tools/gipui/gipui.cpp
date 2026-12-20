@@ -2687,6 +2687,144 @@ void DrawDesktop(const Mac& m) {
     ImGui::TextWrapped("A game counts as using it while it's the program in front and has a controller open.");
 }
 
+// 1129028 as "1,129,028".
+std::string Grouped(uint64_t n) {
+    std::string s = std::to_string(n);
+    for (int i = int(s.size()) - 3; i > 0; i -= 3) s.insert(size_t(i), ",");
+    return s;
+}
+
+// What a controller's lifetime counter counts (tools/gipdongle/README.md,
+// "Telemetry"). Microsoft doesn't say, so these are from watching them. A
+// question mark is a guess that has not been checked.
+const char* CounterName(uint16_t tag) {
+    if (tag == 0x01) return "Minutes on";
+    if (tag == 0x20) return "A?";
+    if (tag == 0x2B) return "Pairing?";
+    if (tag >= 0x21 && tag <= 0x2F) return "Button?";
+    if (tag >= 0x40 && tag <= 0x43) return "Trigger?";
+    if (tag >= 0x50 && tag <= 0x59) return "Stick?";
+    if (tag >= 0x60 && tag <= 0x63) return "Rumbles?";
+    if (tag >= 0x64 && tag <= 0x67) return "Rumble time?";
+    return "?";
+}
+
+// The counters of one controller as they were when its Stats tab was first
+// opened or last started over, so that the tab can say what has changed. Kept
+// while Oxide runs: the tests on the General tab change some of them.
+struct StatsSeen {
+    telemetry::Records base, last;
+    std::map<uint16_t, double> changedAt;  // by ImGui::GetTime
+    ULONGLONG since = 0, asked = 0;
+};
+std::map<Mac, StatsSeen> g_stats;
+
+// The Stats tab: every lifetime counter the controller has, live.
+void DrawStats(const Mac& m, const ControllerView* c) {
+    const float u = U();
+    StatsSeen& seen = g_stats[m];
+    const ULONGLONG now = GetTickCount64();
+    if (c && !c->telemetryOff && now - seen.asked >= 1000) {  // the driver keeps it fresh for 3 s
+        seen.asked = now;
+        g_driver.Post([m](Radio& r) { r.WatchTelemetry(m); });
+    }
+    if (!c || c->telemetry.empty()) {
+        ImGui::TextDisabled("%s", !c                ? "Turn the controller on to see its counters."
+                                  : c->telemetryOff ? "This controller doesn't give any counters."
+                                                    : "Waiting for the controller's counters...");
+        return;
+    }
+    telemetry::Records all = c->telemetry;
+    std::sort(all.begin(), all.end());
+    auto find = [](const telemetry::Records& r, uint16_t tag) -> const uint32_t* {
+        for (const auto& x : r)
+            if (x.first == tag) return &x.second;
+        return nullptr;
+    };
+    if (seen.base.empty()) {
+        seen.base = all;
+        seen.since = now;
+        seen.changedAt.clear();
+    }
+    for (const auto& x : all) {
+        const uint32_t* was = find(seen.last, x.first);
+        if (was && *was != x.second) seen.changedAt[x.first] = ImGui::GetTime();
+    }
+    seen.last = all;
+
+    if (const uint32_t* minutes = find(all, 0x01))
+        ImGui::Text("Switched on for %s hours in its life (%s days)", Grouped(*minutes / 60).c_str(),
+                    Grouped(*minutes / 1440).c_str());
+    ImGui::TextDisabled("+ is the change in the last %s.", Duration(now - seen.since).c_str());
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Start over")) seen.base.clear();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Counts the changes from now on. The controller's own totals stay as they are.");
+    ImGui::SameLine();
+    ImGui::TextDisabled("(?)");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("The controller keeps these itself, for life. Microsoft doesn't say what they count, so the names\n"
+                          "come from watching them. A question mark means that it's a guess, or not known at all.");
+
+    // Two columns of counters, so that all of them are in view.
+    const int half = (int(all.size()) + 1) / 2;
+    const float rowH = ImGui::GetTextLineHeight() + 3 * u;
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float room = vp->WorkPos.y + vp->WorkSize.y - ImGui::GetCursorScreenPos().y - 64 * u;
+    const bool scroll = half * rowH > room;
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(4 * u, 1.5f * u));
+    if (ImGui::BeginTable("stats", 9, (scroll ? ImGuiTableFlags_ScrollY : 0) | ImGuiTableFlags_NoSavedSettings,
+                          ImVec2(0, scroll ? std::max(room, 160 * u) : 0))) {
+        const float tagW = ImGui::CalcTextSize("00").x, totalW = ImGui::CalcTextSize("88,888,888").x,
+                    upW = ImGui::CalcTextSize("+88888").x;
+        for (int side = 0; side < 2; ++side) {
+            if (side) ImGui::TableSetupColumn("gap", ImGuiTableColumnFlags_WidthFixed, 4 * u);
+            ImGui::TableSetupColumn("tag", ImGuiTableColumnFlags_WidthFixed, tagW);
+            ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("total", ImGuiTableColumnFlags_WidthFixed, totalW);
+            ImGui::TableSetupColumn("up", ImGuiTableColumnFlags_WidthFixed, upW);
+        }
+        auto right = [](const std::string& s) {
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(s.c_str()).x));
+            ImGui::TextUnformatted(s.c_str());
+        };
+        for (int row = 0; row < half; ++row) {
+            ImGui::TableNextRow();
+            for (int side = 0; side < 2; ++side) {
+                const size_t i = size_t(row + side * half);
+                if (i >= all.size()) break;
+                const auto& x = all[i];
+                const int col = side * 5;
+                // lit for 2 s after it changed, fading
+                const auto at = seen.changedAt.find(x.first);
+                const float lit = at == seen.changedAt.end() ? 0 : float(std::clamp(1 - (ImGui::GetTime() - at->second) / 2, 0.0, 1.0));
+                if (lit > 0) {
+                    ImVec4 glow = Vec(T().live);
+                    glow.w = 0.45f * lit;
+                    for (int k = 0; k < 4; ++k) ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, ImGui::GetColorU32(glow), col + k);
+                }
+                const ImVec4 text = ImGui::GetStyleColorVec4(ImGuiCol_Text), faint = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+                const bool bright = lit > 0.25f;  // faint text would be lost on the glow
+                ImGui::TableSetColumnIndex(col);
+                ImGui::TextColored(bright ? text : faint, "%02X", unsigned(x.first));
+                ImGui::TableSetColumnIndex(col + 1);
+                const char* name = CounterName(x.first);
+                ImGui::TextColored(bright || !strchr(name, '?') ? text : faint, "%s", name);
+                ImGui::TableSetColumnIndex(col + 2);
+                right(Grouped(x.second));
+                const uint32_t* was = find(seen.base, x.first);
+                if (was && *was != x.second) {
+                    ImGui::TableSetColumnIndex(col + 3);
+                    ImGui::PushStyleColor(ImGuiCol_Text, bright ? text : Vec(T().live));
+                    right(x.second > *was ? "+" + std::to_string(x.second - *was) : "-" + std::to_string(*was - x.second));
+                    ImGui::PopStyleColor();
+                }
+            }
+        }
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleVar();
+}
+
 void DrawCustomize(const std::vector<ControllerView>& cs) {
     if (g_ui.customizeOpen) {
         ImGui::OpenPopup("###customize");
@@ -2747,6 +2885,10 @@ void DrawCustomize(const std::vector<ControllerView>& cs) {
             }
             if (ImGui::BeginTabItem("Desktop")) {
                 DrawDesktop(m);
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Stats")) {
+                DrawStats(m, c);
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Details")) {

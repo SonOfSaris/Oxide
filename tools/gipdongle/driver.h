@@ -261,6 +261,9 @@ constexpr uint8_t kGipExtCapabilities = 0x00, kGipExtTelemetry = 0x01, kGipExtSe
 // When to ask for telemetry: first once it has settled, then a minute later,
 // then every 5 minutes, and at once when the battery level changes.
 constexpr ULONGLONG kTelemetryFirstMs = 3000, kTelemetrySecondMs = 60 * 1000, kTelemetryMs = 5 * 60 * 1000;
+// While someone watches it live (WatchTelemetry): a second after the last
+// question, or after 3 if that one was not answered.
+constexpr ULONGLONG kTelemetryLiveMs = 1000, kTelemetryLostMs = 3000;
 constexpr uint8_t kGipOptAcknowledge = 0x10, kGipOptInternal = 0x20, kGipOptChunkStart = 0x40, kGipOptChunk = 0x80;
 constexpr uint8_t kGipPowerOn = 0x00, kGipPowerSleep = 0x01, kGipPowerFull = 0x03, kGipPowerOff = 0x04;
 constexpr uint8_t kGipLedOn = 0x01;
@@ -1258,6 +1261,11 @@ struct Client {
     ULONGLONG telemetryAt = 0;
     int telemetryAsked = 0;
     telemetry::Records telemetry;
+    // When it was last asked, until when it is watched live, whether the next
+    // answer is one for the log, and what was pressed since the last one.
+    ULONGLONG telemetryAskedAt = 0, telemetryLiveUntil = 0;
+    bool telemetryKeep = false;
+    telemetry::Moved moved;
     // Idle power-off (IdleCheck): when it was last used, the input then, when
     // it was last kept awake, and whether it has been turned off for idling.
     ULONGLONG activeAt = 0, keptAwakeAt = 0;
@@ -1489,6 +1497,8 @@ struct ControllerView {
     bool identified = false;
     int status = -1;  // the GIP status byte (battery), -1 if none yet
     battery::Estimate battery;  // what its profile makes of it
+    telemetry::Records telemetry;  // its lifetime counters as last told, empty before
+    bool telemetryOff = false;     // it has none to give
     uint8_t input[14] = {};
     bool guide = false, haveInput = false;
     int inputs = 0, slot = -1;
@@ -1750,6 +1760,8 @@ public:
             v.identified = c.identified;
             v.status = c.lastStatus;
             v.battery = batteries_.Get(c.addr);
+            v.telemetry = c.telemetry;
+            v.telemetryOff = c.telemetryOff;
             memcpy(v.input, c.input, sizeof v.input);
             v.guide = c.guide;
             v.haveInput = c.inputs > 0;
@@ -1929,6 +1941,12 @@ public:
     // Learns from the battery log, and goes on writing it.
     void OpenBatteryLog(const std::wstring& path) { batteries_.Open(path); }
     void OpenTelemetryLog(const std::wstring& path) { telemetryLog_.Open(path); }
+    // Keeps a controller's telemetry fresh for the next 3 s. Called again and
+    // again while it is on show.
+    void WatchTelemetry(const Mac& addr) {
+        for (auto& kv : clients_)
+            if (kv.second.addr == addr) kv.second.telemetryLiveUntil = GetTickCount64() + 3000;
+    }
 
     // The user says a connected controller's batteries are new, or fully charged.
     void NewBatteries(const Mac& addr) {
@@ -3273,6 +3291,7 @@ private:
             case kGipVirtualKey:
                 if (len >= 2) {
                     c.guide = d[0] != 0;
+                    c.moved.guide = c.moved.guide || c.guide;
                     Used(c);
                     printf("  %s XBOX BUTTON %s (key 0x%02X)\n", Now().c_str(), d[0] ? "down" : "up", d[1]);
                 }
@@ -3851,11 +3870,15 @@ private:
     void AskTelemetry(uint8_t wcid, Client& c, ULONGLONG now) {
         if (!c.identified || c.telemetryOff) return;
         if (!c.telemetryAt) c.telemetryAt = now + kTelemetryFirstMs;
-        if (now < c.telemetryAt || c.chunkActive) return;
+        const bool due = now >= c.telemetryAt, lost = now >= c.telemetryAskedAt + kTelemetryLostMs;
+        const bool live = c.telemetryTold && now < c.telemetryLiveUntil &&
+                          (c.telemetryAsked ? lost : now >= c.telemetryAskedAt + kTelemetryLiveMs);
+        if (!due && !live) return;
+        if (c.chunkActive && !(c.chunkCmd == kGipExtended && lost)) return;  // an answer that broke off blocks nothing
         if (c.auth && c.auth->state() != gipauth::Handshake::State::kDone &&
             c.auth->state() != gipauth::Handshake::State::kFailed)
             return;
-        if (c.telemetryAsked >= 3) {
+        if (!c.telemetryTold && c.telemetryAsked >= 3) {
             c.telemetryOff = true;
             printf("  %s TELEMETRY: wcid %u does not answer, so it is not asked again\n", Now().c_str(), wcid);
             return;
@@ -3863,10 +3886,15 @@ private:
         const uint8_t ask = kGipExtTelemetry;
         SendGip(wcid, c, kGipExtended, kGipOptInternal, &ask, 1);
         ++c.telemetryAsked;
+        c.telemetryAskedAt = now;
+        if (!due) return;
+        c.telemetryKeep = true;
         c.telemetryAt = now + (c.telemetryTold ? kTelemetryMs : kTelemetrySecondMs);
     }
 
     // Its telemetry: logged whole, and printed when a value is new or changed.
+    // While it is watched live, only what changed is logged in between, with
+    // what was pressed and moved meanwhile.
     void HandleTelemetry(uint8_t wcid, Client& c, uint8_t result, const char* status, const uint8_t* d, uint32_t len) {
         c.telemetryAsked = 0;
         if (result != 0) {
@@ -3878,15 +3906,20 @@ private:
         std::string text;
         if (telemetry::Parse(d, len, &now)) text = telemetry::Text(now);
         else text = "raw " + Hex(d, len);  // not as documented: keep every byte
-        telemetryLog_.Write(c.addr, c.lastStatus, c.rumble, text);
+        const telemetry::Records changed = telemetry::Changed(c.telemetry, now);
+        const bool keep = c.telemetryKeep || !c.telemetryTold;
+        c.telemetryKeep = false;
+        if (keep) telemetryLog_.Write(c.addr, c.lastStatus, c.rumble, text);
+        else if (!changed.empty())
+            telemetryLog_.Write(c.addr, c.lastStatus, c.rumble, "live " + telemetry::Text(changed) + " | " + c.moved.Text());
+        c.moved = telemetry::Moved{};
         if (telemetryLog_.WriteFailed() && !telemetryLogFailed_) {
             telemetryLogFailed_ = true;
             printf("  %s TELEMETRY: its log can't be written\n", Now().c_str());
         }
-        const telemetry::Records changed = telemetry::Changed(c.telemetry, now);
-        if (!c.telemetryTold || text.compare(0, 4, "raw ") == 0)
+        if (!c.telemetryTold || (keep && text.compare(0, 4, "raw ") == 0))
             printf("  %s TELEMETRY from wcid %u, %zu values: %s\n", Now().c_str(), wcid, now.size(), text.c_str());
-        else if (!changed.empty())
+        else if (keep && !changed.empty())
             printf("  %s TELEMETRY from wcid %u, changed: %s\n", Now().c_str(), wcid, telemetry::Text(changed).c_str());
         c.telemetryTold = true;
         c.telemetry = now;
@@ -4479,6 +4512,7 @@ private:
         uint16_t b = gip::Rd16(d), lt = gip::Rd16(d + 2), rt = gip::Rd16(d + 4);
         int16_t v[4];
         for (int i = 0; i < 4; ++i) v[i] = int16_t(gip::Rd16(d + 6 + 2 * i));
+        c.moved.Input(b, lt, rt, v);
         // idle power-off: does this count as use?
         bool used = b != c.activeButtons || abs(int(lt) - int(c.activeLt)) >= kIdleTriggerMove ||
                     abs(int(rt) - int(c.activeRt)) >= kIdleTriggerMove;

@@ -10,6 +10,7 @@
 // No Windows and no radio in here, so that tests can feed it replies.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -53,6 +54,31 @@ inline Records Changed(const Records& before, const Records& now) {
     }
     return r;
 }
+
+// What was pressed and moved between two replies, from the input reports: a
+// counter that went up in the same time is likely to count one of these.
+struct Moved {
+    uint16_t buttons = 0, lt = 0, rt = 0;  // every button that was down, the furthest the triggers went
+    bool guide = false;                    // the Xbox button
+    int16_t low[4] = {}, high[4] = {};     // how far the sticks went: left x and y, right x and y
+
+    void Input(uint16_t b, uint16_t l, uint16_t r, const int16_t* sticks) {
+        buttons |= b;
+        lt = std::max(lt, l);
+        rt = std::max(rt, r);
+        for (int i = 0; i < 4; ++i) {
+            low[i] = std::min(low[i], sticks[i]);
+            high[i] = std::max(high[i], sticks[i]);
+        }
+    }
+    std::string Text() const {
+        char b[160];
+        snprintf(b, sizeof b, "buttons=%04X guide=%d LT=%u RT=%u LX=%d..%d LY=%d..%d RX=%d..%d RY=%d..%d", unsigned(buttons),
+                 guide ? 1 : 0, unsigned(lt), unsigned(rt), low[0], high[0], low[1], high[1], low[2], high[2], low[3],
+                 high[3]);
+        return b;
+    }
+};
 
 // One line for each reply. Without a path, nothing is written.
 class Log {
