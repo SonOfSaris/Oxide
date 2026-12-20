@@ -99,7 +99,8 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 - **Stats:**
   - Every lifetime counter the controller keeps, live: they refresh about once a second while the tab is open ([where they come from](../gipdongle/README.md#telemetry)).
   - One that changes lights up. The **+** is how much it has gone up since the tab was first opened for that controller, also while another tab was open. **Start over** counts from now.
-  - Microsoft doesn't say what they count. A question mark means a guess, or not known.
+  - The top line has the hours it has been switched on and all its button presses.
+  - Microsoft doesn't say what they count; the names come from pressing everything in turn. A question mark means a guess, or not known.
 - **Details:**
   - model and USB ID;
   - firmware;

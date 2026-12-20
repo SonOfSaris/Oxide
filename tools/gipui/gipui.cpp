@@ -2695,18 +2695,30 @@ std::string Grouped(uint64_t n) {
 }
 
 // What a controller's lifetime counter counts (tools/gipdongle/README.md,
-// "Telemetry"). Microsoft doesn't say, so these are from watching them. A
-// question mark is a guess that has not been checked.
+// "Telemetry"). Microsoft doesn't say, so these are from pressing everything in
+// turn and watching which one went up. A question mark is a guess that has not
+// been checked.
 const char* CounterName(uint16_t tag) {
+    static const char* kButtons[16] = {"A", "B", "X", "Y", "D-pad up", "D-pad right", "D-pad down", "D-pad left",
+                                       "Xbox button", "View", "Menu", "Pairing?", "L3", "R3", "LB", "RB"};
+    static const char* kTriggers[4] = {"LT released", "LT pulled", "RT released", "RT pulled"};
+    static const char* kSticks[10] = {"L stick centre", "L stick right", "L stick left", "L stick up", "L stick down",
+                                      "R stick centre", "R stick right", "R stick left", "R stick up", "R stick down"};
     if (tag == 0x01) return "Minutes on";
-    if (tag == 0x20) return "A?";
-    if (tag == 0x2B) return "Pairing?";
-    if (tag >= 0x21 && tag <= 0x2F) return "Button?";
-    if (tag >= 0x40 && tag <= 0x43) return "Trigger?";
-    if (tag >= 0x50 && tag <= 0x59) return "Stick?";
+    if (tag >= 0x20 && tag <= 0x2F) return kButtons[tag - 0x20];
+    if (tag >= 0x40 && tag <= 0x43) return kTriggers[tag - 0x40];
+    if (tag >= 0x50 && tag <= 0x59) return kSticks[tag - 0x50];
     if (tag >= 0x60 && tag <= 0x63) return "Rumbles?";
     if (tag >= 0x64 && tag <= 0x67) return "Rumble time?";
     return "?";
+}
+
+// Every press of every button in its life, triggers and stick directions aside.
+uint64_t ButtonPresses(const telemetry::Records& r) {
+    uint64_t n = 0;
+    for (const auto& x : r)
+        if (x.first >= 0x20 && x.first <= 0x2F && x.first != 0x2B) n += x.second;
+    return n;
 }
 
 // The counters of one controller as they were when its Stats tab was first
@@ -2753,8 +2765,8 @@ void DrawStats(const Mac& m, const ControllerView* c) {
     seen.last = all;
 
     if (const uint32_t* minutes = find(all, 0x01))
-        ImGui::Text("Switched on for %s hours in its life (%s days)", Grouped(*minutes / 60).c_str(),
-                    Grouped(*minutes / 1440).c_str());
+        ImGui::Text("On for %s hours (%s days) in its life, with %s button presses", Grouped(*minutes / 60).c_str(),
+                    Grouped(*minutes / 1440).c_str(), Grouped(ButtonPresses(all)).c_str());
     ImGui::TextDisabled("+ is the change in the last %s.", Duration(now - seen.since).c_str());
     ImGui::SameLine();
     if (ImGui::SmallButton("Start over")) seen.base.clear();
@@ -2809,6 +2821,9 @@ void DrawStats(const Mac& m, const ControllerView* c) {
                 ImGui::TableSetColumnIndex(col + 1);
                 const char* name = CounterName(x.first);
                 ImGui::TextColored(bright || !strchr(name, '?') ? text : faint, "%s", name);
+                if ((x.first == 0x50 || x.first == 0x55) && ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Each time the stick comes back to the middle, even after a tiny nudge. A stick that\n"
+                                      "rests a little off the middle can count a lot of these by trembling.");
                 ImGui::TableSetColumnIndex(col + 2);
                 right(Grouped(x.second));
                 const uint32_t* was = find(seen.base, x.first);

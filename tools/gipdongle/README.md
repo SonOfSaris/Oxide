@@ -516,16 +516,31 @@ Controllers can have a Get Telemetry Data command (extended command `0x01`, [MS-
 
 **Why ask:** a value that follows the battery, such as its voltage, would show far more than four levels, and could tell rechargeable AAs from ordinary ones. None has turned up so far.
 
-**What came back** (2026-12-19, four readings from each controller): the 02DD gave 45 values and the 02EA 48. They look like totals over the controller's whole life.
+**What came back** (2026-12-19): the 02DD gives 45 values and the 02EA 48. They are totals over the controller's whole life. These were found by pressing everything on the 02EA in turn, and checked against the input reports in the log:
 
-| Tag | What it did | Likely meaning |
-|---|---|---|
-| `0001` | went up by exactly 1 in 1 minute, then by 5 in 5 minutes, twice, on both | minutes switched on |
-| `0020`-`002F` | 16 of them; went up by different amounts during play, `0020` among the most | presses, one counter for each button |
-| `0050`-`0057` | went up during play | not known |
-| `0005` | went up by 0 to 5 between readings | not known |
-| the rest | didn't change | not known |
+| Tag | Counts |
+|---|---|
+| `0001` | minutes switched on (5 in every 5 minutes, on both controllers) |
+| `0020`-`0023` | presses of A, B, X, Y |
+| `0024`-`0027` | D-pad up, right, down, left |
+| `0028`-`002A` | the Xbox button, View, Menu |
+| `002C`-`002F` | L3, R3, LB, RB |
+| `0040`, `0041` | left trigger: released, pulled |
+| `0042`, `0043` | right trigger: released, pulled |
+| `0050` | left stick: back to the middle |
+| `0051`-`0054` | left stick: right, left, up, down |
+| `0055` | right stick: back to the middle |
+| `0056`-`0059` | right stick: right, left, up, down (right by the pattern only) |
 
+**Guesses, not checked yet:**
+- **`002B`:** the pairing button. It is at 71 and 34, against thousands for most of the others.
+- **`0060`-`0063` and `0064`-`0067`:** how often each of the four motors ran, and for how long. Divided, they give 48 to 113, which would fit milliseconds for each run.
+
+**Not known:** `0002`-`0007`, `0010`, `0011` and `0036`. `0005` goes up by a few every now and then, also while nobody touches the controller.
+
+**Worth knowing:**
+- **"Back to the middle" counts tiny moves.** The 02EA's right stick rests up to 8% off the middle. Pulling a trigger made it tremble, and `0055` went up by as much as 14 in a second.
+- **The last minute can get lost.** After a restart, the 02DD's `0001` and `0005` were each 1 lower than before. So it probably saves them only now and then.
 - **No voltage:** both controllers had eneloops and reported medium, so a voltage should be about the same on both. No value small enough to be one was.
 - **Not tested:** whether `0001` also counts under Microsoft's driver and on a console. If so, it can fill the gaps in the [battery profiles](#battery-profiles).
 
