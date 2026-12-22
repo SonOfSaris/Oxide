@@ -68,7 +68,15 @@ namespace {
 
 class LogCapture {
 public:
+    // The log is also kept in %ProgramData%\XboxControllerCustom\oxide-log.txt,
+    // so that it is still there after Oxide closes. The one before goes to
+    // oxide-log.old.txt: at each start, and when it grows past maxBytes_.
     bool Start() {
+        const std::wstring channel = ChannelFile();
+        const std::wstring dir = channel.substr(0, channel.rfind(L'\\') + 1);
+        path_ = dir + L"oxide-log.txt";
+        old_ = dir + L"oxide-log.old.txt";
+        NewFile("started");
         SECURITY_ATTRIBUTES sa = {sizeof sa, nullptr, TRUE};
         HANDLE rd = nullptr;
         if (!CreatePipe(&rd, &wr_, &sa, 1 << 16)) return false;
@@ -105,13 +113,39 @@ private:
                 if (!line.empty() && line.back() == '\r') line.pop_back();
                 partial.erase(0, pos + 1);
                 std::lock_guard<std::mutex> lock(mu_);
+                Keep(line);
                 lines_.push_back(std::move(line));
                 ++total_;
                 if (lines_.size() > 5000) lines_.pop_front();
             }
         }
     }
+
+    void NewFile(const char* why) {
+        if (file_) fclose(file_);
+        MoveFileExW(path_.c_str(), old_.c_str(), MOVEFILE_REPLACE_EXISTING);
+        file_ = _wfsopen(path_.c_str(), L"w", _SH_DENYWR);  // others may read it meanwhile
+        written_ = 0;
+        if (!file_) return;
+        SYSTEMTIME t = {};
+        GetLocalTime(&t);
+        written_ += size_t(fprintf(file_, "Oxide log, %s %04u-%02u-%02u %02u:%02u:%02u\n", why, t.wYear, t.wMonth,
+                                   t.wDay, t.wHour, t.wMinute, t.wSecond));
+        fflush(file_);
+    }
+    void Keep(const std::string& line) {
+        if (!file_) return;
+        fputs(line.c_str(), file_);
+        fputc('\n', file_);
+        fflush(file_);  // a crash loses nothing
+        written_ += line.size() + 1;
+        if (written_ > maxBytes_) NewFile("continued");
+    }
+
     HANDLE wr_ = nullptr;
+    std::wstring path_, old_;
+    FILE* file_ = nullptr;
+    size_t written_ = 0, maxBytes_ = 20u << 20;
     std::mutex mu_;
     std::deque<std::string> lines_;
     size_t total_ = 0;

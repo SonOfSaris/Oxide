@@ -1920,10 +1920,16 @@ public:
     }
 
     // Removes every pad and creates them again, so that each gets its slot's
-    // player number if another controller had that number before.
-    void RebuildPads() {
+    // player number if another controller had that number before. `automatic`:
+    // CheckPlayers found a slot on the wrong number; otherwise Rebuild was
+    // pressed, which also lets CheckPlayers try again.
+    void RebuildPads(bool automatic = false) {
         if (!bridge_ || padDevice_ == PadDevice::kFreeing) return;  // freeing ends with a rebuild
-        padFreeTried_ = false;
+        if (!automatic) {
+            padFreeTried_ = false;
+            autoRebuilds_ = 0;
+            toldTaken_ = toldGaveUp_ = false;
+        }
         printf("  %s creating the virtual pads again, in slot order\n", Now().c_str());
         for (int i = 0; i < kSlots; ++i) RemoveSlotPad(i);
         CreateWantedPads();
@@ -4111,10 +4117,12 @@ private:
     void FollowPads() {
         const ULONGLONG now = GetTickCount64();
         bool looked = false;
+        players::Seen seen;
         unsigned inUse = 0;
         if (playersTask_.valid()) {
             if (playersTask_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-                inUse = playersTask_.get();
+                seen = playersTask_.get();
+                inUse = seen.inUse;
                 looked = true;
             } else if (now - lookedAt_ < kPlayerMs) {
                 return;
@@ -4131,15 +4139,17 @@ private:
             DropPlaceholders();
             for (; slot < kSlots; ++slot)
                 if (slots_[size_t(slot)].wantPad) MakeSlotPad(slot);
+            WatchPlayers(looked, seen, now);
             return;
         }
         if (!numbering_ && slot == kSlots) {
             DropPlaceholders();
+            WatchPlayers(looked, seen, now);
             return;
         }
         if (!looked) {
             lookedAt_ = now;
-            playersTask_ = std::async(std::launch::async, players::InUse);
+            playersTask_ = std::async(std::launch::async, players::Look);
             return;
         }
         if (numbering_) {  // has the pad just made shown up?
@@ -4188,6 +4198,101 @@ private:
             playersBefore_ = inUse;
             settleBy_ = GetTickCount64() + kPlayerMs;
         }
+    }
+
+    // Once every pad is made: every second, which XInput player each slot's pad
+    // really is, from its input, as the window's "Games see XInput player N"
+    // works it out. Windows can get the numbers wrong in a way the numbering
+    // doesn't see: on 2026-12-21 slot 1 was player 2 and slot 2 player 1, and
+    // a model of every slot action could not make that happen. So when a slot
+    // is found on another's number, the pads are made again in slot order, as
+    // Rebuild does, and the log says what was seen.
+    void WatchPlayers(bool looked, const players::Seen& seen, ULONGLONG now) {
+        if (PadsPending() || !AnyPad()) return;
+        if (looked) {
+            CheckPlayers(seen, now);
+        } else if (now >= checkAt_ && !playersTask_.valid()) {
+            lookedAt_ = now;
+            playersTask_ = std::async(std::launch::async, players::Look);
+        }
+    }
+
+    void CheckPlayers(const players::Seen& seen, ULONGLONG now) {
+        checkAt_ = now + kCheckMs;
+        // Which player each slot's pad is: the only one showing exactly what it
+        // was sent. Pads sending the same thing (both at rest, with deadzones)
+        // can't be told apart until one moves.
+        int as[kSlots];
+        bool unknown = false, all = true;
+        unsigned ours = 0;
+        for (int i = 0; i < kSlots; ++i) {
+            const Slot& s = slots_[size_t(i)];
+            as[i] = -1;
+            if (!s.pad) continue;
+            int matches = 0, found = -1;
+            for (int p = 0; p < int(XUSER_MAX_COUNT); ++p)
+                if ((seen.inUse >> p & 1) && players::Same(s.lastReport, seen.pad[p])) {
+                    found = p;
+                    ++matches;
+                }
+            if (matches == 1) {
+                as[i] = found;
+                ours |= 1u << found;
+                all = all && found == i;
+            } else {
+                unknown = true;
+            }
+        }
+        // Input moves on between reading XInput and comparing, so a slot only
+        // counts as wrong when it looks the same twice in a row.
+        int wrong = -1;
+        for (int i = 0; i < kSlots; ++i) {
+            if (as[i] >= 0 && as[i] != i && as[i] == checkedAs_[i] && wrong < 0) wrong = i;
+            checkedAs_[i] = as[i];
+        }
+        if (all && !unknown) {  // every pad seen, each on its own number
+            autoRebuilds_ = 0;
+            toldTaken_ = toldGaveUp_ = false;
+            return;
+        }
+        if (wrong < 0 || padDevice_ != PadDevice::kIdle) return;
+        const unsigned own = 1u << wrong;
+        if ((seen.inUse & own) && !(ours & own)) {  // its number is held by something that isn't ours
+            if (unknown) return;  // or by one of ours that can't be told yet
+            if (!toldTaken_)
+                printf("  %s PLAYERS: games see slot %d as XInput player %d: player %d belongs to something else, "
+                       "so making the pads again would not help\n",
+                       Now().c_str(), wrong + 1, as[wrong] + 1, wrong + 1);
+            toldTaken_ = true;
+            return;
+        }
+        if (autoRebuilds_ >= kAutoRebuilds) {
+            if (!toldGaveUp_)
+                printf("  %s PLAYERS: slot %d is still XInput player %d after making the pads again %d times; not "
+                       "trying again until they are right or Rebuild is pressed\n",
+                       Now().c_str(), wrong + 1, as[wrong] + 1, kAutoRebuilds);
+            toldGaveUp_ = true;
+            return;
+        }
+        ++autoRebuilds_;
+        ++autoRebuildsTotal_;
+        std::string seenText, others;
+        for (int i = 0; i < kSlots; ++i) {
+            const Slot& s = slots_[size_t(i)];
+            if (!s.pad) continue;
+            char b[96];
+            snprintf(b, sizeof b, "%sslot %d is %s (the driver had %s)", seenText.empty() ? "" : ", ", i + 1,
+                     as[i] < 0 ? "not known" : ("player " + std::to_string(as[i] + 1)).c_str(),
+                     s.player < 0 ? "no number" : ("player " + std::to_string(s.player + 1)).c_str());
+            seenText += b;
+        }
+        for (int p = 0; p < int(XUSER_MAX_COUNT); ++p)
+            if ((seen.inUse >> p & 1) && !(ours >> p & 1)) others += (others.empty() ? "" : ", ") + std::to_string(p + 1);
+        printf("  %s PLAYERS: games see %s%s%s. Making the pads again in slot order (%d of %d)\n", Now().c_str(),
+               seenText.c_str(), others.empty() ? "" : "; other players in use: ", others.c_str(), autoRebuilds_,
+               kAutoRebuilds);
+        RebuildPads(true);
+        for (int& a : checkedAs_) a = -1;
     }
 
     // The XInput player a pad turned out to be.
@@ -4608,9 +4713,18 @@ private:
     void* numbering_ = nullptr;   // the pad just made, until XInput shows it
     unsigned playersBefore_ = 0;  // the players in use just before it was made, as bits
     unsigned leaving_ = 0;        // the players whose pads were just removed
+    // CheckPlayers: when it looks next, the player each slot was seen as last
+    // time (-1: not known), and the rebuilds it did since the pads were last
+    // all right.
+    static constexpr ULONGLONG kCheckMs = 1000;
+    static constexpr int kAutoRebuilds = 2;
+    ULONGLONG checkAt_ = 0;
+    int checkedAs_[kSlots] = {-1, -1, -1, -1};
+    int autoRebuilds_ = 0, autoRebuildsTotal_ = 0;
+    bool toldTaken_ = false, toldGaveUp_ = false;
     ULONGLONG settleBy_ = 0, lookedAt_ = 0;
     bool unnumbered_ = false;     // XInput doesn't show our pads: don't wait for it
-    std::future<unsigned> playersTask_;
+    std::future<players::Seen> playersTask_;
     std::map<Mac, ControllerSettings> settings_;  // by radio address
     battery::Book batteries_;
     bool batteryLogFailed_ = false;

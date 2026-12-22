@@ -365,6 +365,16 @@ While a headset plays, the log has a report every 10 s:
 - **Another controller** (one on a cable, say) keeps the number it has. The slots then take the next free ones, and the log says so. `RebuildPads` makes them all again once it is gone.
 - **If XInput doesn't show a pad within 3 s,** the rest are made without waiting, as before.
 
+**The numbers are checked from what games see** (`CheckPlayers`). On 2026-12-21 slot 1 was player 2 and slot 2 player 1 on a real PC, with Steam running, and "Recreate pads" put it right. A model of every slot action (on and off, plugging, unplugging, swapping, keeping, auto-assign, rebuilds and freeing the pads' device) could not make that happen in 1,600 random runs, so the cause is something Windows does that the model doesn't.
+- **How:** once no pad is being made, the driver reads XInput every second. A slot's pad is the player showing exactly what it was last sent. That is the window's "Games see XInput player N" test.
+- **When it acts:** a slot on another number in two looks in a row, when its own number is free or held by another of its pads. It then makes the pads again in slot order, as `RebuildPads` does. Games see the controllers disconnect and come back once.
+- **When it doesn't:**
+  - **Pads sending the same thing,** such as two controllers at rest with deadzones, can't be told apart until one moves.
+  - **A number held by something else,** another controller say: the log says so once.
+  - **After two tries** in a row that didn't help, it stops and says so, until the numbers are right again or Rebuild is pressed.
+  - **While the pads' device is being freed or is blocked,** so it never sets off the services' pause.
+- **The log line** says which player games saw for each slot and which the driver had, and which other players were in use. That should show the cause the next time.
+
 **Input.** The GIP input report is the pad's gamepad report, except for the triggers. The driver applies the controller's deadzones, then calls `SendReport`.
 - **Triggers:** the pad takes them as 0–65535, where the controller sends 0–1023, so the driver scales them. XInput passes on their top 8 bits. Until 14 December 2026 they went through unscaled and reached games as at most 3 of 255, which games took as not pressed.
 
