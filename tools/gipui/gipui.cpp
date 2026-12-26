@@ -1475,6 +1475,7 @@ struct Ui {
     Mac forget = {};
     XINPUT_STATE xin[XUSER_MAX_COUNT] = {};
     bool xinOn[XUSER_MAX_COUNT] = {};
+    ULONGLONG xinAt = 0;  // when those were read (GetTickCount64)
     // The XInput player each slot's virtual pad turned out to be (-1: not known
     // yet), and the controller the slot had when that was worked out.
     int slotPlayer[kSlots] = {-1, -1, -1, -1};
@@ -1592,10 +1593,12 @@ std::string Title(const Mac& m, const ControllerView* c) {
 class XInputPoller {
 public:
     XInputPoller() { std::thread([this] { Run(); }).detach(); }
-    void Read(XINPUT_STATE* states, bool* on) {
+    // `at`: when reading them began (GetTickCount64).
+    void Read(XINPUT_STATE* states, bool* on, ULONGLONG* at) {
         std::lock_guard<std::mutex> lock(mu_);
         memcpy(states, state_, sizeof state_);
         memcpy(on, on_, sizeof on_);
+        *at = at_;
     }
 
 private:
@@ -1614,6 +1617,7 @@ private:
                 std::lock_guard<std::mutex> lock(mu_);
                 memcpy(state_, state, sizeof state_);
                 memcpy(on_, on, sizeof on_);
+                at_ = now;
             }
             Sleep(5);
         }
@@ -1621,11 +1625,12 @@ private:
     std::mutex mu_;
     XINPUT_STATE state_[XUSER_MAX_COUNT] = {};
     bool on_[XUSER_MAX_COUNT] = {};
+    ULONGLONG at_ = 0;
 };
 
 void PollXInput() {
     static XInputPoller* poller = new XInputPoller();  // runs until the process exits; never destroyed
-    poller->Read(g_ui.xin, g_ui.xinOn);
+    poller->Read(g_ui.xin, g_ui.xinOn, &g_ui.xinAt);
 }
 
 // True when an XInput state is what we sent: XInput carries the same buttons
@@ -1638,9 +1643,13 @@ bool SameState(const PadState& x, const PadState& sent) {
 }
 
 // Works out which XInput player each slot's virtual pad is: the one player
-// whose state is exactly what the slot last sent. Resting sticks are never
-// quite centred, so this settles almost at once. While it can't tell (two
-// pads sending the same thing), the last answer stands.
+// whose state is exactly what the slot last sent. That only counts once XInput
+// shows the pad, and when the slot's report had settled before XInput was read
+// (players::kSettleMs) and has not changed since, so `sv` has to be newer than
+// the XInput states. Otherwise a controller just turned on or just back at rest
+// passes for the other one at rest. Resting sticks are never quite centred, so
+// without deadzones this settles almost at once. While it can't tell (two pads
+// sending the same thing), the last answer stands.
 void MatchPlayers(const std::array<SlotView, kSlots>& sv, bool running) {
     for (int s = 0; s < kSlots; ++s) {
         const SlotView& v = sv[size_t(s)];
@@ -1650,10 +1659,11 @@ void MatchPlayers(const std::array<SlotView, kSlots>& sv, bool running) {
             g_ui.slotPlayerFor[s] = v.addr;
             if (!running || !v.padActive) continue;
         }
+        const bool steady = v.shown && v.sentAt + players::kSettleMs <= g_ui.xinAt;
         const PadState sent = FromGip(v.sent, false);  // as sent, deadzones applied
         int found = -1, matches = 0;
         for (int p = 0; p < int(XUSER_MAX_COUNT); ++p)
-            if (g_ui.xinOn[p] && SameState(FromXInput(g_ui.xin[p].Gamepad), sent)) {
+            if (steady && g_ui.xinOn[p] && SameState(FromXInput(g_ui.xin[p].Gamepad), sent)) {
                 found = p;
                 ++matches;
             }
@@ -1664,6 +1674,22 @@ void MatchPlayers(const std::array<SlotView, kSlots>& sv, bool running) {
         }
         if (player >= 0 && !g_ui.xinOn[player]) player = -1;
     }
+}
+
+// The XInput players that are none of our slots (another driver's, say), as
+// "3, 4". Empty while a slot's own player isn't known: it is one of those left.
+std::string OtherPlayers(const std::array<SlotView, kSlots>& sv) {
+    unsigned ours = 0;
+    for (int s = 0; s < kSlots; ++s) {
+        if (g_ui.slotPlayer[s] >= 0)
+            ours |= 1u << g_ui.slotPlayer[s];
+        else if (sv[size_t(s)].padActive)
+            return {};
+    }
+    std::string others;
+    for (int p = 0; p < int(XUSER_MAX_COUNT); ++p)
+        if (g_ui.xinOn[p] && !(ours >> p & 1)) others += (others.empty() ? "" : ", ") + std::to_string(p + 1);
+    return others;
 }
 
 // ---- drawing helpers -------------------------------------------------------
@@ -2004,12 +2030,7 @@ void DrawSlots(const RadioView& rv, const std::array<SlotView, kSlots>& sv, bool
     } else {
         ImGui::TextDisabled("Drag a controller onto a slot to plug it in, or from one slot to another to swap them.");
     }
-    std::string others;  // XInput players that are none of our slots (another driver's, say)
-    for (int p = 0; p < int(XUSER_MAX_COUNT); ++p) {
-        bool ours = false;
-        for (int s = 0; s < kSlots; ++s) ours = ours || g_ui.slotPlayer[s] == p;
-        if (g_ui.xinOn[p] && !ours) others += (others.empty() ? "" : ", ") + std::to_string(p + 1);
-    }
+    const std::string others = OtherPlayers(sv);
     if (!others.empty()) {
         ImGui::SameLine();
         ImGui::TextDisabled("  Other XInput players: %s", others.c_str());
@@ -3437,10 +3458,10 @@ void DrawUi() {
     RadioView rv;
     std::vector<ControllerView> cs;
     std::array<SlotView, kSlots> sv = {};
+    PollXInput();  // before the driver's side: MatchPlayers relies on that order
     bool running = g_driver.Snapshot(&rv, &cs, &sv);
     g_ui.connected = cs.size();
     if (running) RememberControllers(cs, sv);
-    PollXInput();
     MatchPlayers(sv, running);
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();

@@ -1487,6 +1487,7 @@ struct Slot {
     uint8_t wcid = 0;  // the connected controller feeding it, 0 if none
     int reportsSent = 0, reportsFailed = 0;
     uint8_t lastReport[14] = {};  // what the pad was last sent, as a GIP report (all zero is neutral)
+    ULONGLONG changedAt = 0;      // when that last changed (GetTickCount64)
 };
 
 // What the UI shows, copied out under the driver's lock.
@@ -1515,6 +1516,8 @@ struct SlotView {
     uint8_t wcid = 0;
     int reportsSent = 0, reportsFailed = 0;
     uint8_t sent[14] = {};  // the report the pad was last sent
+    ULONGLONG sentAt = 0;   // when that last changed (GetTickCount64)
+    bool shown = false;     // XInput has shown the pad (or was given up on), so it can be looked for there
 };
 // The channel where a controller last connected, kept for the next start in
 // %ProgramData%\XboxControllerCustom\radio-channel.txt (gipui and gipdongle
@@ -1790,6 +1793,8 @@ public:
             v.reportsSent = s.reportsSent;
             v.reportsFailed = s.reportsFailed;
             memcpy(v.sent, s.lastReport, sizeof v.sent);
+            v.sentAt = s.changedAt;
+            v.shown = s.pad && (s.player >= 0 || unnumbered_);
         }
     }
 
@@ -4202,11 +4207,11 @@ private:
 
     // Once every pad is made: every second, which XInput player each slot's pad
     // really is, from its input, as the window's "Games see XInput player N"
-    // works it out. Windows can get the numbers wrong in a way the numbering
-    // doesn't see: on 2026-12-21 slot 1 was player 2 and slot 2 player 1, and
-    // a model of every slot action could not make that happen. So when a slot
-    // is found on another's number, the pads are made again in slot order, as
-    // Rebuild does, and the log says what was seen.
+    // works it out. When a slot is found on another's number, the pads are made
+    // again in slot order, as Rebuild does, and the log says what was seen.
+    // A safety net: the numbering has never been seen to go wrong. The swapped
+    // numbers reported on 2026-12-21 were most likely the window's mistake: it
+    // took a stale XInput state for proof (players::kSettleMs).
     void WatchPlayers(bool looked, const players::Seen& seen, ULONGLONG now) {
         if (PadsPending() || !AnyPad()) return;
         if (looked) {
@@ -4220,8 +4225,9 @@ private:
     void CheckPlayers(const players::Seen& seen, ULONGLONG now) {
         checkAt_ = now + kCheckMs;
         // Which player each slot's pad is: the only one showing exactly what it
-        // was sent. Pads sending the same thing (both at rest, with deadzones)
-        // can't be told apart until one moves.
+        // was sent, and had been sent for a while when XInput was read. Pads
+        // sending the same thing (both at rest, with deadzones) can't be told
+        // apart until one moves.
         int as[kSlots];
         bool unknown = false, all = true;
         unsigned ours = 0;
@@ -4230,7 +4236,8 @@ private:
             as[i] = -1;
             if (!s.pad) continue;
             int matches = 0, found = -1;
-            for (int p = 0; p < int(XUSER_MAX_COUNT); ++p)
+            const bool steady = s.changedAt + players::kSettleMs <= lookedAt_;
+            for (int p = 0; steady && p < int(XUSER_MAX_COUNT); ++p)
                 if ((seen.inUse >> p & 1) && players::Same(s.lastReport, seen.pad[p])) {
                     found = p;
                     ++matches;
@@ -4243,8 +4250,8 @@ private:
                 unknown = true;
             }
         }
-        // Input moves on between reading XInput and comparing, so a slot only
-        // counts as wrong when it looks the same twice in a row.
+        // Acting on a mistake would drop every controller in the middle of a
+        // game, so a slot only counts as wrong when it is seen so twice in a row.
         int wrong = -1;
         for (int i = 0; i < kSlots; ++i) {
             if (as[i] >= 0 && as[i] != i && as[i] == checkedAs_[i] && wrong < 0) wrong = i;
@@ -4379,6 +4386,7 @@ private:
             PadReport r(s.lastReport);
             hr = synth_.send(s.pad, 0, r.bytes, sizeof r.bytes);
         }
+        s.changedAt = GetTickCount64();
         if (SUCCEEDED(hr))
             ++s.reportsSent;
         else
@@ -4593,6 +4601,8 @@ private:
         Slot* s = c.slot >= 0 ? &slots_[size_t(c.slot)] : nullptr;
         if (s && s->pad) {  // Stage 4: the report goes to the slot's virtual pad, with the controller's deadzones
             LONGLONG before = QpcNow();
+            uint8_t was[sizeof s->lastReport];
+            memcpy(was, s->lastReport, sizeof was);
             memcpy(s->lastReport, d, sizeof s->lastReport);
             ApplyDeadzones(s->lastReport, SettingsFor(c.addr));
             HRESULT hr;
@@ -4601,6 +4611,7 @@ private:
                 PadReport r(s->lastReport);
                 hr = synth_.send(s->pad, 0, r.bytes, sizeof r.bytes);
             }
+            if (memcmp(was, s->lastReport, sizeof was) != 0) s->changedAt = GetTickCount64();
             LONGLONG after = QpcNow();
             if (SUCCEEDED(hr)) {
                 ++s->reportsSent;

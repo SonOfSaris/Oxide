@@ -39,6 +39,14 @@ inline Seen Look() {
 
 inline unsigned InUse() { return Look().inUse; }
 
+// XInput shows a report a little after the pad was sent it. So a state read
+// from XInput only tells whose pad it is if the pad's report had not changed
+// for this long before the read, nor since: only then is the pad's own player
+// sure to be among those that look the same. Without this, a controller just
+// back at rest looks like the other one at rest: its own player still shows it
+// moving.
+constexpr unsigned long long kSettleMs = 50;
+
 // True when an XInput state is what a pad was sent, as a GIP input report:
 // the same buttons and sticks, and the triggers at 8 bits instead of 10. The
 // same test as the window's "Games see XInput player N".
