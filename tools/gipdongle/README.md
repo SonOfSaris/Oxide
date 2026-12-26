@@ -427,6 +427,27 @@ While a headset plays, the log has a report every 10 s:
 
 **Result (2026-12-14).** On its first real run, the pad was back five seconds after the driver found the device refused. XInput, Raw Input and DirectInput then all listed it, and `XboxService` no longer held the old one. Withering Realms' own log went from no controller to `XInput Gamepad 1`.
 
+### Pads SDL games list twice
+
+**What went wrong.** Since that repair, games built on SDL list every pad twice. Stardew Valley, which uses it through MonoGame, showed each of two controllers twice (2026-12-25).
+
+**Why:** SDL finds each pad by two routes, and takes the two for one controller only if their product IDs match. Here they don't:
+
+| Route | What it finds |
+|---|---|
+| Raw Input | `045E:02FF`, the child `xboxgip.sys` makes |
+| Windows.Gaming.Input | `045E:0B09`, "Xbox Synthetic Game Controller" |
+
+While the pads were missing from Raw Input, before the repair, the second route was the only one, so such games listed each pad once.
+
+**What helps:** `SDL_JOYSTICK_WGI=0` in the game's environment turns the second route off. [Oxide sets it](../gipui/README.md#the-window) (**Fix doubled controllers**, [sdlgames.h](../gipui/sdlgames.h)); `gipdongle` on its own doesn't.
+
+**What doesn't:** `SDL_GAMECONTROLLER_IGNORE_DEVICES=0x045E/0x0B09` hides only the pads' second entry, which would be narrower. But Steam replaces that variable with a list of its own for every game it starts.
+
+**Result (2026-12-26).** With two controllers on, Stardew Valley's own SDL (2.30.9) listed four without the variable and two with it, and the game itself then showed each controller once.
+
+**Not checked:** other SDL games, SDL 3, and whether a real controller on Microsoft's driver loses its trigger rumble in SDL games while the route is off.
+
 **Extended commands.** After power on, the driver also sends GIP command `0x1E` (extended) twice: capabilities (`0x00`) and serial number (`0x04`). Replies are subcommand, status, then data.
 
 | Controller | Capabilities reply | Serial number |

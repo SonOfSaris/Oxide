@@ -22,7 +22,9 @@
 //   - themes after the major consoles (Theme, bottom right), for both
 //     windows;
 //   - with Close to tray on, an icon beside the clock. Closing the window then
-//     only hides it, and the driver runs on.
+//     only hides it, and the driver runs on;
+//   - with Fix doubled controllers on (it is unless turned off), a variable in
+//     the user's environment that makes SDL games list each controller once.
 // It needs admin rights (virtual pads, driver switching), so it asks for them.
 // Settings live in %ProgramData%\XboxControllerCustom\gipui.ini.
 // Its icon is gipui.ico, linked in through gipui.rc and made from logo.svg.
@@ -33,6 +35,7 @@
 #include "../gipbind/run.h"
 #include "../gipdongle/driver.h"
 #include "gamewatch.h"
+#include "sdlgames.h"
 
 #include <d3d11.h>
 #include <dwmapi.h>
@@ -775,6 +778,7 @@ struct Config {
     std::wstring headphonesDevice;      // the controllers' own output, Windows' while they play; empty: automatic
     bool headphonesCopy = false;        // the speakers play along
     bool closeToTray = false;           // closing the window only hides it; the tray icon brings it back
+    bool fixDoubled = true;             // SDL games list each controller once (sdlgames.h)
 };
 
 Config g_config;
@@ -824,6 +828,8 @@ void LoadConfig() {
         Mac m;
         if (key == "closetotray") {
             g_config.closeToTray = val == "1";
+        } else if (key == "fixdoubled") {
+            g_config.fixDoubled = val == "1";
         } else if (key == "headphones") {
             g_config.headphones = val == "1";
         } else if (key == "headphones.copy") {
@@ -883,7 +889,8 @@ void LoadConfig() {
 void SaveConfig() {
     FILE* f = nullptr;
     if (_wfopen_s(&f, ConfigPath().c_str(), L"w") != 0 || !f) return;
-    fprintf(f, "theme=%s\nclosetotray=%d\n", kThemes[g_theme].id, g_config.closeToTray ? 1 : 0);
+    fprintf(f, "theme=%s\nclosetotray=%d\nfixdoubled=%d\n", kThemes[g_theme].id, g_config.closeToTray ? 1 : 0,
+            g_config.fixDoubled ? 1 : 0);
     fprintf(f, "headphones=%d\nheadphones.copy=%d\nheadphones.device=%s\n", g_config.headphones ? 1 : 0,
             g_config.headphonesCopy ? 1 : 0, loopback::Utf8(g_config.headphonesDevice.c_str()).c_str());
     for (int i = 0; i < kSlots; ++i) {
@@ -918,6 +925,30 @@ void SaveConfig() {
         if (col != g_config.colors.end()) fprintf(f, "pad.%s.color=%06X\n", m.c_str(), unsigned(col->second));
     }
     fclose(f);
+}
+
+// Makes the user's environment what "Fix doubled controllers" says, at the
+// start and when it is ticked or unticked.
+void FixDoubled() {
+    LSTATUS error = 0;
+    switch (sdlgames::Apply(g_config.fixDoubled, &error)) {
+    case sdlgames::Result::kAsAsked:
+        break;
+    case sdlgames::Result::kChanged:
+        printf(g_config.fixDoubled
+                   ? "Set SDL_JOYSTICK_WGI=0 for your Windows account, so that games built on SDL list each controller "
+                     "once. Restart Steam and any open game for it to work.\n"
+                   : "Removed SDL_JOYSTICK_WGI from your Windows account. Restart Steam and any open game for it to "
+                     "work.\n");
+        break;
+    case sdlgames::Result::kLeft:
+        printf("Games built on SDL may list each controller twice: your Windows account already has its own "
+               "SDL_JOYSTICK_WGI, which Oxide leaves as it is.\n");
+        break;
+    case sdlgames::Result::kFailed:
+        printf("SDL_JOYSTICK_WGI could not be changed for your Windows account (error %ld).\n", error);
+        break;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3480,13 +3511,17 @@ void DrawUi() {
     ImGui::BeginChild("controllers", ImVec2(0, bodyH));
     DrawControllers(cs, running);
     ImGui::EndChild();
-    // The bottom row: Show log and the log's newest line from the left; Close
-    // to tray and Theme at the right, which the line stops short of.
+    // The bottom row: Show log and the log's newest line from the left; Fix
+    // doubled controllers, Close to tray and Theme at the right, which the line
+    // stops short of.
     const ImGuiStyle& style = ImGui::GetStyle();
     const std::string themeLabel = std::string("Theme: ") + kThemes[g_theme].name + "###theme";
     const float themeW = ImGui::CalcTextSize(themeLabel.c_str(), nullptr, true).x + style.FramePadding.x * 2;
-    const float trayW = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize("Close to tray").x;
-    const float rightX = ImGui::GetWindowWidth() - style.WindowPadding.x - themeW - style.ItemSpacing.x - trayW;
+    auto tickW = [&](const char* label) {
+        return ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(label).x + style.ItemSpacing.x;
+    };
+    const float rightX = ImGui::GetWindowWidth() - style.WindowPadding.x - themeW - tickW("Close to tray") -
+                         tickW("Fix doubled controllers");
     if (ImGui::Button(g_ui.logOpen ? "Hide log" : "Show log")) g_ui.logOpen = !g_ui.logOpen;
     if (!g_ui.log.empty()) {  // without the indent it has in the log
         const std::string& line = g_ui.log.back();
@@ -3501,6 +3536,20 @@ void DrawUi() {
     }
     ImGui::SameLine();
     ImGui::SetCursorPosX(rightX);
+    if (ImGui::Checkbox("Fix doubled controllers", &g_config.fixDoubled)) {
+        SaveConfig();
+        FixDoubled();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("On: games such as Stardew Valley list each controller once instead of twice. This sets\n"
+                          "SDL_JOYSTICK_WGI=0 for your Windows account, and it stays set while Oxide is closed.\n"
+                          "Off: Oxide removes it again.\n"
+                          "After a change, restart Steam (quit it from its tray icon) and any open game.%s",
+                          sdlgames::Read() == sdlgames::Value::kOther
+                              ? "\n\nNot in use now: your account already has its own SDL_JOYSTICK_WGI, which Oxide\n"
+                                "leaves as it is."
+                              : "");
+    ImGui::SameLine();
     if (ImGui::Checkbox("Close to tray", &g_config.closeToTray)) SaveConfig();
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("On: closing this window only hides it, and the controllers keep working. Oxide's icon beside\n"
@@ -4086,6 +4135,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     printf("gipui: elevated=%s\n", gip::IsElevated() ? "yes" : "no");
     KeepProcessResponsive();  // it drives the controllers even when minimized
     LoadConfig();
+    FixDoubled();
     g_watch.Start([](bool desktop) { g_driver.Post([desktop](Radio& r) { r.SetDesktop(desktop); }); });
 
     ImGui_ImplWin32_EnableDpiAwareness();

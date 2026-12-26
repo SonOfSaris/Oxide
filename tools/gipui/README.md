@@ -48,6 +48,13 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 - **The icon** says how many controllers are connected. A click opens the window again; a right click has **Open Oxide** and **Quit**.
 - **If Windows can't show the icon,** closing only minimizes the window, so there is always a way back.
 
+**Fix doubled controllers** (on unless you untick it) is for games built on SDL, such as Stardew Valley. Without it, they list each controller twice ([why](../gipdongle/README.md#pads-sdl-games-list-twice)).
+- **What it does:** when Oxide starts, it sets the environment variable `SDL_JOYSTICK_WGI=0` for your Windows account. Unticking it removes the variable.
+- **Restart Steam after a change,** from its tray icon, and any game that is open. A program only gets the variable when it starts, and a game started from Steam gets it from Steam.
+- **It stays set while Oxide is closed,** and it applies to every SDL game. Untick it before you delete Oxide, as nothing else removes it.
+- **If the variable already says something else,** Oxide leaves it alone. The log and the tick's tooltip say so.
+- **Another administrator's password:** if you start Oxide with one, the variable goes to that account, not to yours.
+
 **Only one Oxide runs at a time,** since only one can use the adapter. Starting it again opens the one already running, from the tray too.
 
 **Top right corner:** the logo with the name under it, together as tall as the headphones' block, three rows. The logo is the icon's largest picture, scaled down by gipui itself so that it stays sharp; the name is in Segoe UI Semibold.
@@ -131,7 +138,8 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 **Bottom row:**
 - **Show log,** at the left, with the log's newest line beside it. It opens the log in a window of its own, which can filter the log and copy it, and shows errors in its warning colour.
   - **The log is also kept in a file:** `%ProgramData%\XboxControllerCustom\oxide-log.txt`, so it is still there after Oxide closes. The run before is in `oxide-log.old.txt`, and so is the first part of a run that passes 20 MB. It has the controllers' radio addresses and serial numbers, and stays on this PC.
-- **Close to tray,** at the right: closing the window keeps Oxide running (see above).
+- **Fix doubled controllers,** at the right: SDL games list each controller once (see above). It is saved as `fixdoubled=` in `gipui.ini`.
+- **Close to tray,** beside it: closing the window keeps Oxide running (see above).
 - **Theme,** in the corner: picks a colour scheme (see [Themes](#themes)). Its menu opens upwards.
 
 ## Themes
