@@ -1,6 +1,6 @@
 # Oxide
 
-Oxide is a Windows app for Xbox One controllers on the Xbox Wireless Adapter (045E:02E6). While it is open, it runs the adapter with its own driver, over WinUSB, in place of Microsoft's, which comes back when Oxide closes. It hands each controller to games as one of Windows' built-in virtual Xbox controllers. It shows every controller live, lets you drag controllers into the slots games see, and keeps settings per controller: name, colour, deadzones, the Xbox button's light, and desktop controls for when no game is using them. See [tools/gipui](tools/gipui/README.md); `gipui` is its working name.
+Oxide is a Windows app for Xbox One controllers on the Xbox Wireless Adapter (045E:02E6). While it is open, it runs the adapter with its own driver, over WinUSB, in place of Microsoft's; its [helper service](tools/gipsvc/README.md) puts Microsoft's back when Oxide closes, and without that service Oxide does not switch drivers by itself. It hands each controller to games as one of Windows' built-in virtual Xbox controllers. It shows every controller live, lets you drag controllers into the slots games see, and keeps settings per controller: name, colour, deadzones, the Xbox button's light, and desktop controls for when no game is using them. See [tools/gipui](tools/gipui/README.md); `gipui` is its working name.
 
 A personal project, tested on Windows 10 with the 045E:02E6 adapter. It is not made by or affiliated with Microsoft; Xbox is a trademark of Microsoft.
 
@@ -27,7 +27,7 @@ All tools build with `tools\build.bat` (Visual Studio 2019+ with C++) into `buil
 | [gipvpad](tools/gipvpad/README.md) | Prototype for Windows' built-in virtual Xbox controller, with rumble forwarding |
 | [gipbind](tools/gipbind/README.md) | Switches the adapter between Microsoft's driver and WinUSB, headlessly, and repairs a stuck adapter without a reboot |
 | [gipdongle](tools/gipdongle/README.md) | Runs the adapter from our own code over WinUSB: firmware, radio and pairing, each controller's session with input, rumble and power off, and the bridge to Windows' virtual controllers (Stages 1–4) |
-| [gipui](tools/gipui/README.md) | Oxide, the app: a window for our adapter driver, with live controller drawings, virtual slots you drag controllers into, and per-controller names, colours and deadzones |
+| [gipui](tools/gipui/README.md) | Oxide, the app: a window for our adapter driver, with live controller drawings, virtual slots you drag controllers into, per-controller names, colours and deadzones, battery estimates and lifetime counters |
 | [gipcheck](tools/gipcheck/README.md) | Shows what games see: logs XInput and Windows.Gaming.Input input, and sends rumble the way a game does |
 
 ## License
