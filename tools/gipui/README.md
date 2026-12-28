@@ -20,6 +20,14 @@ build\gipui.exe
 - creating Windows' virtual controllers;
 - switching the adapter's driver, which Oxide does by running `gipbind` from the same folder.
 
+**It takes the adapter over while it runs.** When Oxide starts, it moves the adapter from Microsoft's driver to WinUSB and starts our driver, with no button to press. When it ends, Microsoft's driver comes back. This holds however Oxide ends: closed, Alt+F4, **Quit** in the tray, ended in Task Manager, crashed, or closed by a shutdown.
+- **Who puts it back:** the [helper service](../gipsvc/README.md#giving-the-adapter-back-when-oxide-ends), not Oxide. Oxide asks it first, and it then watches Oxide's process, so nothing in Oxide has to run at the end. Task Manager ends a process without letting it run anything.
+- **Without the service,** or with one older than this, Oxide leaves the adapter's driver alone and says **not started by itself** under **stopped**, with the reason. **Start** then works only if the adapter is already on WinUSB (`gipbind winusb`). Install the service from an elevated terminal: `build\gipsvc.exe install`.
+- **Plugging the adapter in** while Oxide runs takes it over too.
+- **Stop** or **Stop and turn controllers off** end the taking over until Oxide starts again or **Start** is pressed. The adapter stays on WinUSB meanwhile; Microsoft's driver comes back when Oxide ends.
+- **If the switch fails** (a game holding a controller can refuse to let go), Oxide leaves the adapter on Microsoft's driver and the log says why. **Start** tries again.
+- **Close to tray** still only hides the window: the driver runs on. **Quit** in the tray ends Oxide.
+
 Settings are kept in `%ProgramData%\XboxControllerCustom\gipui.ini`.
 
 **Why there.** They used to be in `%LOCALAPPDATA%\XboxControllerCustom\gipui.ini`. Windows gives a program started from a packaged (Store-style) app that app's private copy of `AppData`, so Oxide found different settings depending on what had started it. `%ProgramData%` is the same folder for every caller.
@@ -40,15 +48,25 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 - **The icon** says how many controllers are connected. A click opens the window again; a right click has **Open Oxide** and **Quit**.
 - **If Windows can't show the icon,** closing only minimizes the window, so there is always a way back.
 
+**Fix doubled controllers** (on unless you untick it) is for games built on SDL, such as Stardew Valley. Without it, they list each controller twice ([why](../gipdongle/README.md#pads-sdl-games-list-twice)).
+- **What it does:** when Oxide starts, it sets the environment variable `SDL_JOYSTICK_WGI=0` for your Windows account. Unticking it removes the variable.
+- **Restart Steam after a change,** from its tray icon, and any game that is open. A program only gets the variable when it starts, and a game started from Steam gets it from Steam.
+- **It stays set while Oxide is closed,** and it applies to every SDL game. Untick it before you delete Oxide, as nothing else removes it.
+- **If the variable already says something else,** Oxide leaves it alone. The log and the tick's tooltip say so.
+- **Another administrator's password:** if you start Oxide with one, the variable goes to that account, not to yours.
+
 **Only one Oxide runs at a time,** since only one can use the adapter. Starting it again opens the one already running, from the tray too.
 
-**Top right corner:** the logo with the name under it, together as tall as the top bar's three rows. The logo is the icon's largest picture, scaled down by gipui itself so that it stays sharp; the name is in Segoe UI Semibold.
+**Top right corner:** the logo with the name under it, together as tall as the headphones' block, three rows. The logo is the icon's largest picture, scaled down by gipui itself so that it stays sharp; the name is in Segoe UI Semibold.
 
-**Top bar:** three rows on the left, then the headphones' block, then the logo.
-- **Adapter:** which driver the adapter is on, with buttons to switch between WinUSB and Microsoft's driver.
-  Oxide looks once a second while its window is open, so plugging the adapter in, pulling it out or changing its driver elsewhere shows up by itself.
+**Top bar:** our driver's rows on the left, then the headphones' block, then the logo. There is no row for the adapter: Oxide moves it to our driver by itself.
 - **Our driver:**
-  - **Start**, **Stop**, and **Stop and turn controllers off**.
+  - **Start**, **Stop**, and **Stop and turn controllers off**. **Start** moves the adapter to WinUSB first if it is on Microsoft's driver; meanwhile the row says **taking the adapter over...**.
+  - Hovering over **Our driver** says that Microsoft's driver comes back when Oxide closes.
+  - **While it is stopped,** the rows under it say what is wrong, a row each:
+    - **the adapter is not plugged in**: Oxide looks once a second, and takes the adapter over once it is plugged in, unless it was stopped.
+    - why the driver stopped, if an error stopped it.
+    - **not started by itself**, and why: the helper service can't promise to put Microsoft's driver back. Hovering over it says how to install the service.
   - **A radio that passes on nonsense** ([why](../gipdongle/README.md#starting-the-firmware-demo-and-radio)) makes the driver start again by itself, which resets the adapter's chip, if no controller is connected. If that fails twice in a row, the driver stops and says to unplug the adapter and plug it back in, rather than looking ready while no controller can connect.
   - **Hearing nothing** beside **running**: the adapter has received nothing at all for 30 s. If a controller won't connect, unplug the adapter and plug it back in.
   - **Pair**: lets a new controller pair for 60 s, as the adapter's own button does. Meanwhile the button reads **Pairing...**, and **Stop** under the mouse: a click ends the pairing early. Starting the driver does not pair: the radio starts on the channel where a controller last connected, so controllers paired before come straight back. If that channel is busy, it starts on a quieter one, and controllers follow in a few seconds. While running, it moves to a quieter channel when controllers report congestion, and they stay connected ([Channels](../gipdongle/README.md#channels)).
@@ -63,19 +81,22 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 **Virtual slots:** four cards. Each one is one of Windows' built-in virtual Xbox controllers.
 - **Virtual pads are always on** while the driver runs. A switch used to turn them off, which left the controllers connected but invisible to games; to keep one controller out of games, use **Unplug** on its slot. The old `bridge=` line in `gipui.ini` is ignored.
 - **A new controller takes the first free slot.** This used to be a checkbox (**Auto-assign**); it is always on now, and a controller can be dragged to another slot afterwards.
+- **Slot 1 is XInput player 1,** slot 2 is player 2, and so on, whichever controller is turned on first ([how](../gipdongle/README.md#the-bridge-stage-4)). A controller in slot 2 is player 2 even on its own, so for a game that only listens to player 1, put it in slot 1.
 - **What games see:** while a controller feeds the slot, the card draws the slot's live XInput state in the controller's colour. Otherwise it draws the dashed outline of an empty port: the controller port of the theme's console ([Themes](#themes)).
 - **Plugging in:** drag a controller onto a slot. Drag from one slot to another to swap them; games see no disconnect (see [Swapping slots](#swapping-slots)).
 - **Keep:** keeps the slot's virtual pad while its controller is off, so games keep its player number.
 - **Unplug:** takes the controller out of the slot.
-- **Recreate pads in slot order:** removes every pad and creates them again in slot order, so XInput's player numbers follow the slots.
+- **Recreate pads in slot order:** removes every pad and creates them again. It is only needed if another controller, one on a cable for example, had a slot's player number and is now gone.
+- **Wrong numbers put right by themselves:** if games see a slot on another slot's player number, the driver does what this button does, and the log says what games saw ([how](../gipdongle/README.md#the-bridge-stage-4)). Games see the controllers disconnect and come back once.
 - **Pads after Stop and Start:** Windows' pad library talks to its service over COM, and the pads' parent device lasts only as long as that connection. Oxide keeps COM running for as long as Oxide runs. Before, COM ended with the driver thread on Stop, the parent device went with it, and every pad made after Start was invisible to every game (14 December 2026). On quitting, Oxide unloads that library while COM still runs; left to the end, its cleanup crashed on every quit since 5 December.
   - **Not yet seen:** whether a clean quit also removes the parent device at once. A crashed Oxide's device stayed behind, and the next Oxide used it without trouble.
 - **An old pad in the way:** if a program still holds a pad from before, many games can't see the new ones. The driver notices and frees it, which takes a few seconds; the line above the slots says so. If it can't, the line turns into a warning and the log lists the programs to close ([why](../gipdongle/README.md#pads-only-some-games-see)).
 
-**Controllers:** a 2 × 2 grid of large live drawings. It holds the connected controllers first, then the remembered ones, which are dimmed. **Customize** opens a dialog with four tabs:
+**Controllers:** a 2 × 2 grid of large live drawings. It holds the connected controllers first, then the remembered ones, which are dimmed. The gears in a cell's top right corner open **Customize**, a dialog with five tabs:
 - **General:**
   - a nickname;
   - whether game rumble is passed on;
+  - **Rechargeable AAs:** tick it for NiMH cells such as eneloop. A controller reports those as medium even when fully charged ([why](../gipdongle/README.md#battery-levels)), so medium then counts as full, for the battery and the Xbox button's light. Oxide also notices by itself, once two sets in a row have started at medium;
   - the Xbox button's light: by default it shows the battery, bright when full and dimmer as it runs down, and the slider shows the brightness it is using. Untick **Xbox button light shows the battery** to set the brightness yourself with the slider;
   - how long it stays on when idle: off after 5, 10, 15 (the default, about what the controller does on its own), 30 or 60 minutes without use, or never. A drifting stick doesn't count as use ([how](../gipdongle/README.md#the-bridge-stage-4));
   - the body colour;
@@ -83,6 +104,11 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   - **Headphones:** whether this controller's jack gets sound, its volume (the ceiling that Windows' volume turns down from) and sidetone, and what the jack is doing.
 - **Deadzones:** inner and outer deadzones for each stick and trigger (below).
 - **Desktop:** what the controller does while no game is using it ([below](#desktop-controls)): whether it works the desktop (on by default), and the pointer's speed.
+- **Stats:**
+  - Every lifetime counter the controller keeps, live: they refresh about once a second while the tab is open ([where they come from](../gipdongle/README.md#telemetry)).
+  - One that changes lights up. The **+** is how much it has gone up since the tab was first opened for that controller, also while another tab was open. **Start over** counts from now.
+  - The top line has the hours it has been switched on and all its button presses.
+  - Microsoft doesn't say what they count; the names come from pressing everything in turn. A question mark means a guess, or not known.
 - **Details:**
   - model and USB ID;
   - firmware;
@@ -91,7 +117,15 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   - slot;
   - how long it has been connected.
 
-**Headset icon.** A controller with a headset in its jack shows headphones in its cell's top right corner. The icon is lit while the headset plays.
+**Battery.** A connected controller shows a small battery under its drawing, beside its nickname, as full as the level it reports. **Customize** shows the same as a bar.
+- **Four levels,** which is all a controller reports: critical (drawn at 5%), low (25%), medium (50%) and full.
+- **Learned from use:** Oxide times how long each level lasts, for each controller and kind of battery. After one set from full to empty, it shows a percentage and about how long is left ([how](../gipdongle/README.md#battery-profiles)). Hover over the battery, or open **Customize**.
+- **New batteries:** Oxide mostly sees by itself that they were changed or charged. **New or fully charged** in **Customize** tells it, which helps most with the first set. If the level is only one step up, it may just be that they rested, so Oxide waits for half an hour of use before it decides.
+- **Rechargeable AAs** show full until they are low, or until Oxide has learned how long they last: the controller reports nothing in between.
+- **At critical the battery flashes red.** The controller can turn itself off within minutes ([measured](../gipdongle/README.md#battery-levels)).
+- **No battery is shown** for about a second after it connects, until its first report, or while it runs on its cable without batteries.
+
+**Headset icon.** A controller with a headset in its jack shows headphones beside its gears. The icon is lit while the headset plays.
 
 **The drawing.** It is our own drawing of an Xbox One controller, with no logo and none of Microsoft's artwork. Its outline and the places of its controls were measured from a photograph of one.
 - **Sticks:** each cap sits centred in its dark ring at rest and moves with the stick. It lights when clicked.
@@ -103,7 +137,9 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 
 **Bottom row:**
 - **Show log,** at the left, with the log's newest line beside it. It opens the log in a window of its own, which can filter the log and copy it, and shows errors in its warning colour.
-- **Close to tray,** at the right: closing the window keeps Oxide running (see above).
+  - **The log is also kept in a file:** `%ProgramData%\XboxControllerCustom\oxide-log.txt`, so it is still there after Oxide closes. The run before is in `oxide-log.old.txt`, and so is the first part of a run that passes 20 MB. It has the controllers' radio addresses and serial numbers, and stays on this PC.
+- **Fix doubled controllers,** at the right: SDL games list each controller once (see above). It is saved as `fixdoubled=` in `gipui.ini`.
+- **Close to tray,** beside it: closing the window keeps Oxide running (see above).
 - **Theme,** in the corner: picks a colour scheme (see [Themes](#themes)). Its menu opens upwards.
 
 ## Themes
@@ -172,7 +208,7 @@ tools\build.bat
 
 ## Which XInput player a slot is
 
-Windows decides the XInput player of each virtual pad. Oxide works it out by comparing:
+The driver makes each slot's pad the XInput player of the same number. The slot cards show what Windows really gave it, which Oxide works out by comparing:
 - **What the driver last sent the slot's pad:** with deadzones applied.
 - **Every XInput player's state:** read on a thread of its own every 5 ms.
 
@@ -240,7 +276,7 @@ The window never waits for the driver:
 | Two-player play session | Worked throughout, including random disconnects and reconnects |
 | Swapping slots, many times quickly | Held up after the fix above |
 | Deadzones | Worked as set, in game |
-| Serial numbers (extended command `0x04`) | `02990005062538` (02DD), `02VO0138334711` (02EA) |
+| Serial numbers (extended command `0x04`) | both controllers answer, with 14 characters |
 
 **Not measured yet:**
 - **Game rumble:** the round trip from a game through Oxide.

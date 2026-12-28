@@ -177,7 +177,7 @@ Step 1 of the recommended path is done: [tools/gipmon](../tools/gipmon/README.md
 - The IOCTL has to come before the first read. With a read already pending, nothing is replayed.
 
 **Device ID**
-- The 64-bit device ID is the controller's radio address, little-endian: `00001C48718AED7E` is address `7e:ed:8a:71:48:1c`.
+- The 64-bit device ID is the controller's radio address, little-endian: `0000665544332211` is address `11:22:33:44:55:66`.
 - It is the same ID that appears in the controller's Windows PnP instance path.
 
 **Controller identity**

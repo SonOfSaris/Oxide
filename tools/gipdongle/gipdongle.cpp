@@ -204,6 +204,8 @@ int CmdRadio(int seconds, RumbleTest test, bool bridge, bool auth, bool jackTest
     Radio radio(d);
     radio.SetRumbleTest(test);
     radio.SetAuth(auth);
+    radio.OpenBatteryLog(BatteryLogFile());
+    radio.OpenTelemetryLog(TelemetryLogFile());
     radio.SetJackTest(jackTest);
     if (headphones) radio.SetHeadphones(true, device, copy);
     if (jackTest) timeBeginPeriod(1);  // audio goes out every 8 ms; the default timer ticks every 15.6 ms
@@ -237,7 +239,8 @@ int CmdRadio(int seconds, RumbleTest test, bool bridge, bool auth, bool jackTest
         };
         while (GetTickCount64() < end) {
             // Short waits while game rumble is held back by the 10 ms spacing.
-            if (inbox.Pop(&m, radio.AudioPending() ? 1 : radio.RumblePending() ? 2 : 100)) handle();
+            if (inbox.Pop(&m, radio.AudioPending() ? 1 : radio.RumblePending() ? 2 : radio.PadsPending() ? 5 : 100))
+                handle();
             radio.PumpRumble();
             radio.Tick();
         }

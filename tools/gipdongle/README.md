@@ -355,7 +355,27 @@ While a headset plays, the log has a report every 10 s:
 **How a controller gets a slot.** Once it has identified, it feeds the slot assigned to its address. With auto-assign on, a new controller takes the first unassigned slot instead.
 - **Creating pads:** a slot's pad is created when its controller arrives.
 - **Removing pads:** a slot's pad is removed when its controller leaves, unless the slot is kept. A kept slot holds its pad with a neutral report, so games keep its player number.
-- **Player order:** pads are created in slot order. `RebuildPads` re-creates them all in that order, so XInput's player numbers follow the slots (as long as nothing else holds an XInput player).
+
+**Slot 1 is XInput player 1, slot 2 is player 2, and so on,** whichever controller connects first (`FollowPads`).
+- **How Windows numbers pads:** a new pad gets the lowest free player number, and keeps it for as long as it exists.
+- **What went wrong before:** a pad was made as soon as its controller arrived. If slot 2's controller came first, its pad became player 1, and slot 1's then became player 2.
+- **Placeholders:** before slot 2's pad is made, player 1 has to be taken. If slot 1 has no pad, the driver makes a placeholder, a pad nobody feeds, and removes it as soon as slot 2's pad has its number. If slot 1's controller connects meanwhile, it gets the placeholder as its pad.
+- **One at a time:** each pad is made once XInput shows the one before, and no pad is removed while a new one waits for its number. XInput can block while pads come and go, so it is read on another thread.
+- **A slot 2 controller on its own is player 2,** with no player 1. A game that only listens to player 1 won't hear it; move it to slot 1.
+- **Another controller** (one on a cable, say) keeps the number it has. The slots then take the next free ones, and the log says so. `RebuildPads` makes them all again once it is gone.
+- **If XInput doesn't show a pad within 3 s,** the rest are made without waiting, as before.
+
+**The numbers are checked from what games see** (`CheckPlayers`), as a safety net. They have never been seen to go wrong: no log has a rebuild by the check, and a model of every slot action (on and off, plugging, unplugging, swapping, keeping, auto-assign, rebuilds and freeing the pads' device) kept them right in thousands of random runs.
+- **How:** once no pad is being made, the driver reads XInput every second. A slot's pad is the player showing exactly what it was last sent. That is the window's "Games see XInput player N" test.
+- **Only a settled report counts** (`players::kSettleMs`): one that had not changed for 50 ms when XInput was read, nor since. XInput shows a report a little late, so a controller just back at rest used to pass for the other one at rest. So did one just turned on, whose pad XInput did not show yet.
+- **What that mistake did, until 2026-12-26:** the window showed a slot on the other's player, or listed one of our own players under "Other XInput players", and kept showing it while both controllers rested. That is most likely all there was to the swapped numbers reported on 2026-12-21, which "Recreate pads" seemed to put right. The driver's check logged 16 false `PLAYERS:` lines in four days, and could have made the pads again for no reason.
+- **When it acts:** a slot on another number in two looks in a row, when its own number is free or held by another of its pads. It then makes the pads again in slot order, as `RebuildPads` does. Games see the controllers disconnect and come back once.
+- **When it doesn't:**
+  - **Pads sending the same thing,** such as two controllers at rest with deadzones, can't be told apart until one moves.
+  - **A number held by something else,** another controller say: the log says so once.
+  - **After two tries** in a row that didn't help, it stops and says so, until the numbers are right again or Rebuild is pressed.
+  - **While the pads' device is being freed or is blocked,** so it never sets off the services' pause.
+- **The log line** says which player games saw for each slot and which the driver had, and which other players were in use.
 
 **Input.** The GIP input report is the pad's gamepad report, except for the triggers. The driver applies the controller's deadzones, then calls `SendReport`.
 - **Triggers:** the pad takes them as 0–65535, where the controller sends 0–1023, so the driver scales them. XInput passes on their top 8 bits. Until 14 December 2026 they went through unscaled and reached games as at most 3 of 255, which games took as not pressed.
@@ -407,14 +427,37 @@ While a headset plays, the log has a report every 10 s:
 
 **Result (2026-12-14).** On its first real run, the pad was back five seconds after the driver found the device refused. XInput, Raw Input and DirectInput then all listed it, and `XboxService` no longer held the old one. Withering Realms' own log went from no controller to `XInput Gamepad 1`.
 
+### Pads SDL games list twice
+
+**What went wrong.** Since that repair, games built on SDL list every pad twice. Stardew Valley, which uses it through MonoGame, showed each of two controllers twice (2026-12-25).
+
+**Why:** SDL finds each pad by two routes, and takes the two for one controller only if their product IDs match. Here they don't:
+
+| Route | What it finds |
+|---|---|
+| Raw Input | `045E:02FF`, the child `xboxgip.sys` makes |
+| Windows.Gaming.Input | `045E:0B09`, "Xbox Synthetic Game Controller" |
+
+While the pads were missing from Raw Input, before the repair, the second route was the only one, so such games listed each pad once.
+
+**What helps:** `SDL_JOYSTICK_WGI=0` in the game's environment turns the second route off. [Oxide sets it](../gipui/README.md#the-window) (**Fix doubled controllers**, [sdlgames.h](../gipui/sdlgames.h)); `gipdongle` on its own doesn't.
+
+**What doesn't:** `SDL_GAMECONTROLLER_IGNORE_DEVICES=0x045E/0x0B09` hides only the pads' second entry, which would be narrower. But Steam replaces that variable with a list of its own for every game it starts.
+
+**Result (2026-12-26).** With two controllers on, Stardew Valley's own SDL (2.30.9) listed four without the variable and two with it, and the game itself then showed each controller once.
+
+**Not checked:** other SDL games, SDL 3, and whether a real controller on Microsoft's driver loses its trigger rumble in SDL games while the route is off.
+
 **Extended commands.** After power on, the driver also sends GIP command `0x1E` (extended) twice: capabilities (`0x00`) and serial number (`0x04`). Replies are subcommand, status, then data.
 
 | Controller | Capabilities reply | Serial number |
 |---|---|---|
-| 045E:02DD | `0x17`, then zeros | `02990005062538` |
-| 045E:02EA | not recorded | `02VO0138334711` |
+| 045E:02DD | `0x17`, then zeros | 14 digits |
+| 045E:02EA | not seen (only the serial number came) | 14 letters and digits |
 
-Neither reply carries the controller's colour.
+Neither reply carries the controller's colour. In the capabilities, bit n stands for command n ([MS-GIPUSB](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gipusb/817c9a60-4630-4c1e-a202-fc27180f7195) 3.1.5.5.10.1), so `0x17` is:
+- **0, 1 and 4:** capabilities, [telemetry](#telemetry) and serial number.
+- **2:** not documented. The driver never sends it, as it might change something. `xboxgip.sys` doesn't send it by itself either.
 
 **Latency.** At the end, the summary prints four figures:
 - the time between a controller's input reports while something moves;
@@ -473,6 +516,122 @@ What remains is mostly outside the driver: how often the controller reports, the
 
 **Vibration did not show up in the input at 40%.** Neither controller sent a single input report during the 40% rumble test, although the motors ran. That led to the motor check below.
 
+## Battery levels
+
+**What a controller reports:** one of four levels in its status packet, with no voltage and no percentage. Microsoft's meanings ([MS-GIPUSB](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gipusb/2ff8f722-5fa3-45bb-9902-0a909cdca2bf) 3.1.5.5.2.2.1):
+
+| Level | Meaning | Bar in Oxide |
+|---|---|---|
+| 0, critical | less than 2 hours left | 5% |
+| 1, low | about 25% left | 25% |
+| 2, medium | about half | 50% |
+| 3, full | close to full | 100% |
+
+A controller on its cable without batteries always reports critical, so check the battery type first.
+
+**Rechargeable AAs (NiMH) never get past medium.** Fully charged eneloops, straight into the original controller (02DD), reported medium (2026-12-19).
+- **Why:** they have about 1.2 V, against 1.5 V for ordinary AAs. The controller most likely goes by the voltage; Microsoft publishes no thresholds.
+- **The setting:** a controller can't tell which kind it has, so each one has a setting for it (`rechargeable`). With it, medium is taken as full (`BatteryLevel`). Low and critical are left as they are, and a battery kit is not affected.
+- **Not known yet:** how much charge is left when they first report low. The [battery profile](#battery-profiles) will tell.
+
+**One set of AA batteries running out** in the original controller (02DD), 2026-12-19:
+- It connected at **low**, and went to **critical** 87 s later, during a game.
+- It turned itself off 8 min 27 s after that.
+- Turned on again, it reported critical from its first status packet, and stayed on for 36 s, then 12 s. Twice it left again before it had even identified itself.
+
+So critical does come before the end, but here by minutes, not by 2 hours. The set before it ended the same way, at critical (2026-12-06).
+
+**A battery type of "rechargeable" doesn't mean the chemistry.** By the spec it only means that the controller can charge the battery itself, so eneloops count as standard.
+
+## Telemetry
+
+Controllers can have a Get Telemetry Data command (extended command `0x01`, [MS-GIPUSB](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gipusb/528bc878-7a20-4c9e-999a-86d32d8fe0ed) 3.1.5.5.10.3.1). The answer is a list of numbered 32-bit values. Microsoft doesn't say what any of them mean. The original controller (02DD) lists the command among its capabilities.
+
+**Why ask:** a value that follows the battery, such as its voltage, would show far more than four levels, and could tell rechargeable AAs from ordinary ones. None has turned up so far.
+
+**What came back** (2026-12-19): the 02DD gives 45 values and the 02EA 48. They are totals over the controller's whole life. These were found by pressing everything in turn and running Oxide's rumble test, and checked against the input reports in the log:
+
+| Tag | Counts |
+|---|---|
+| `0001` | minutes switched on (5 in every 5 minutes, on both controllers) |
+| `0020`-`0023` | presses of A, B, X, Y |
+| `0024`-`0027` | D-pad up, right, down, left |
+| `0028`-`002B` | the Xbox button, View, Menu, the pair button |
+| `002C`-`002F` | L3, R3, LB, RB |
+| `0040`, `0041` | left trigger: released, pulled |
+| `0042`, `0043` | right trigger: released, pulled |
+| `0050` | left stick: back to the middle |
+| `0051`-`0054` | left stick: right, left, up, down |
+| `0055` | right stick: back to the middle |
+| `0056`-`0059` | right stick: right, left, up, down |
+| `0060`-`0063` | how often each motor ran: left, right, left trigger, right trigger |
+| `0064`-`0067` | how long each motor ran, in the same order |
+
+**The motor times' unit is open.** 600 ms at 40% added 242 to 252. That fits milliseconds scaled by strength, but also a plain timer that ticks about every 2.4 ms. A run at full strength would tell. They count what the motor was told to do: the 02DD's right trigger motor doesn't work, and its counters went up all the same.
+
+**Guesses, from the two controllers' history and how the values behave:**
+
+| Tag | 02DD | 02EA | Likely |
+|---|---|---|---|
+| `0005` | 145,716 | 69,863 | **Times it saved these counters.** It went up by 1 just before the controller turned itself off, and was back at the old value after the restart, as if the save came first. When the 02EA left for pairing mode and came back, the 1 stayed. Between saves, time switched on gets lost with the power: the 02DD once came back with 6 minutes fewer. |
+| `0011` | 3 | 1,426 | **USB cable plugged in.** The 02EA was often on a cable, the 02DD rarely. |
+
+**Not known:**
+
+| Tag | 02DD | 02EA | What is known |
+|---|---|---|---|
+| `0002`, `0003` | 0, 0 | 12, 9 | |
+| `0004` | 0 | 0 | |
+| `0006`, `0007` | none | 0, 7 | only the 02EA has them |
+| `0010` | 47 | 265 | doesn't fit the headset jack, which was used more on the 02DD |
+| `0036` | none | 68 | not pairing mode: it stayed the same when the 02EA was paired again. Not Bluetooth use either: it was never used that way |
+
+**Worth knowing:**
+- **"Back to the middle" counts tiny moves.** The 02EA's right stick rests up to 8% off the middle. Pulling a trigger made it tremble, and `0055` went up by as much as 14 in a second.
+- **No voltage:** both controllers had eneloops and reported medium, so a voltage should be about the same on both. No value small enough to be one was.
+- **Not tested:** whether `0001` also counts under Microsoft's driver and on a console. If so, it can fill the gaps in the [battery profiles](#battery-profiles).
+
+**What Microsoft's driver does with it** (read from `xboxgip.sys`, 2026-12-19): it asks once each time a controller connects, right after the capabilities, if they list it. It looks at none of the values. It hands the bytes on whole, as a diagnostics event called `DeviceCounters`, in a field called `CountersBlob`. So they may be counters, such as how often something was used or went wrong, rather than measurements such as a voltage.
+
+**What the driver does** ([telemetry.h](telemetry.h)):
+- **It asks** 3 s after a controller has identified itself, a minute later, every 5 minutes after that, and when the battery level changes. A controller only sends telemetry when asked.
+- **While Oxide's Stats tab is open** (`WatchTelemetry`), it asks that controller once a second.
+- **It stops** if the controller says it doesn't support it, or never answers the first three questions.
+- **It logs those answers** to `%ProgramData%\XboxControllerCustom\telemetry-log.csv`, with the battery's status byte and how hard the motors work. The log stays on this PC. Oxide's own log shows the first answer, then only changes.
+- **The once-a-second answers** are logged as `live` lines, only when something changed: the new values, and which buttons, triggers and sticks were used since the answer before. That shows which counter belongs to what.
+
+## Battery profiles
+
+A controller only reports four levels, but how long each one lasts can be learned. [battery.h](battery.h) does that for each controller and kind of battery (ordinary AAs, rechargeable AAs, a battery kit).
+
+**The log,** `%ProgramData%\XboxControllerCustom\battery-log.csv`:
+- **What it holds:** a line when a controller connects, leaves, changes level or is said to have new batteries, and every 5 minutes: how long it was in use at which level, how hard its motors worked, and how long its headset played. About 1 KB for each hour of use. It stays on this PC.
+- **It holds what happened, not what was concluded.** The profiles are worked out from it again at every start, so a better way of working them out also learns from everything before it. Rumble and headset are only written down so far.
+
+**When a set is new:**
+- **Only after the controller was off,** except for a battery kit, which charges in place.
+- **Two levels up or more:** new at once.
+- **One level up:** batteries recover a little while they rest, so it has to stay up for 30 minutes of use. If it falls back, the old set goes on.
+- **Full or part-used?** It only counts as full if it starts at the highest level that kind reaches. Ordinary AAs that start at medium are taken as part-used, and their length is not learned from.
+- **Rechargeable AAs are recognised** once two sets in a row have started at medium.
+- **The user can say so too** (`NewBatteries`).
+
+**What is left:** for each level, the median length of the last five sets that had it from beginning to end. What is left is the rest of this level plus the levels below it. Before there is one full set, only the level is shown.
+
+**Dips:** heavy rumble can pull the level down for a moment. A lower level counts after 2 minutes, and is taken back if the higher one returns for 10.
+
+**Tested on made-up batteries** with a known charge (2% of reports dipping, 5 minutes of recovery after each rest), after four sets:
+
+| Batteries | Sets all alike | Sets varying by 15% |
+|---|---|---|
+| Rechargeable AAs | off by 0.3 points on average | 3.3 |
+| Ordinary AAs | 0.1 | 1.2 |
+| Battery kit | 0.1 | 1.7 |
+
+**Limits:**
+- **Use without this driver is not seen,** such as on a console or under Microsoft's driver. A set used that way looks shorter than it was.
+- **Real batteries** have not been through it from full to empty yet.
+
 ## Checking the rumble motors
 
 GIP has no "motor OK" report, so `--motor-check` looks for the vibration itself.
@@ -500,6 +659,6 @@ Each motor shows most strongly on the trigger on its own side.
 
 **Not yet confirmed:** a working right-trigger motor has not been measured with that trigger held part-way. That control run would show that the "not seen" above comes from the dead motor and not from the method.
 
-**Battery data does not help.** Every status packet was logged raw throughout the check:
+**Battery data does not help** (see [Battery levels](#battery-levels)). Every status packet was logged raw throughout the check:
 - **Rate:** they arrive about once a second for the first 10 s, then every 20 s.
 - **Contents:** byte 0 holds the "connected" bit, the battery type and a 2-bit level (critical, low, medium, full). One byte changed once and stayed changed, so it is a flag. There is no voltage or current, and nothing changed during any motor window.

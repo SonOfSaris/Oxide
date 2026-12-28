@@ -4,10 +4,12 @@
 // Adapter driver. (gipui is its working name, kept by the exe, this source and
 // the settings file.) It runs the driver (tools/gipdongle/driver.h) on a
 // worker thread and shows:
-//   - along the top: which driver the adapter is on, switching between WinUSB
-//     and Microsoft's driver (through gipbind), starting and stopping ours,
-//     and pairing; then the headphones' controls in a block of their own, and
-//     the logo and the name in the corner;
+//   - along the top: our driver, starting and stopping it, and pairing; then
+//     the headphones' controls in a block of their own, and the logo and the
+//     name in the corner. It takes the adapter over by itself while it runs,
+//     moving it to WinUSB (through gipbind) and starting our driver, and the
+//     helper service (tools/gipsvc) gives it back to Microsoft's driver when
+//     Oxide ends, however it ends;
 //   - a row of virtual slots, each one of Windows' built-in virtual Xbox
 //     controllers, showing what games see from it (its live XInput state) and
 //     the controller plugged into it. Drag between slots to swap;
@@ -20,21 +22,26 @@
 //   - themes after the major consoles (Theme, bottom right), for both
 //     windows;
 //   - with Close to tray on, an icon beside the clock. Closing the window then
-//     only hides it, and the driver runs on.
+//     only hides it, and the driver runs on;
+//   - with Fix doubled controllers on (it is unless turned off), a variable in
+//     the user's environment that makes SDL games list each controller once.
 // It needs admin rights (virtual pads, driver switching), so it asks for them.
 // Settings live in %ProgramData%\XboxControllerCustom\gipui.ini.
 // Its icon is gipui.ico, linked in through gipui.rc and made from logo.svg.
 // Drawn with Dear ImGui (MIT, third_party/imgui). See tools/gipui/README.md.
 
+#include "../common/helper.h"
 #include "../gipbind/adapter.h"
 #include "../gipbind/run.h"
 #include "../gipdongle/driver.h"
 #include "gamewatch.h"
+#include "sdlgames.h"
 
 #include <d3d11.h>
 #include <dwmapi.h>
 #include <dxgi.h>
 #include <fcntl.h>
+#include <share.h>
 #include <io.h>
 #include <shellapi.h>
 #include <xinput.h>
@@ -65,7 +72,15 @@ namespace {
 
 class LogCapture {
 public:
+    // The log is also kept in %ProgramData%\XboxControllerCustom\oxide-log.txt,
+    // so that it is still there after Oxide closes. The one before goes to
+    // oxide-log.old.txt: at each start, and when it grows past maxBytes_.
     bool Start() {
+        const std::wstring channel = ChannelFile();
+        const std::wstring dir = channel.substr(0, channel.rfind(L'\\') + 1);
+        path_ = dir + L"oxide-log.txt";
+        old_ = dir + L"oxide-log.old.txt";
+        NewFile("started");
         SECURITY_ATTRIBUTES sa = {sizeof sa, nullptr, TRUE};
         HANDLE rd = nullptr;
         if (!CreatePipe(&rd, &wr_, &sa, 1 << 16)) return false;
@@ -102,13 +117,39 @@ private:
                 if (!line.empty() && line.back() == '\r') line.pop_back();
                 partial.erase(0, pos + 1);
                 std::lock_guard<std::mutex> lock(mu_);
+                Keep(line);
                 lines_.push_back(std::move(line));
                 ++total_;
                 if (lines_.size() > 5000) lines_.pop_front();
             }
         }
     }
+
+    void NewFile(const char* why) {
+        if (file_) fclose(file_);
+        MoveFileExW(path_.c_str(), old_.c_str(), MOVEFILE_REPLACE_EXISTING);
+        file_ = _wfsopen(path_.c_str(), L"w", _SH_DENYWR);  // others may read it meanwhile
+        written_ = 0;
+        if (!file_) return;
+        SYSTEMTIME t = {};
+        GetLocalTime(&t);
+        written_ += size_t(fprintf(file_, "Oxide log, %s %04u-%02u-%02u %02u:%02u:%02u\n", why, t.wYear, t.wMonth,
+                                   t.wDay, t.wHour, t.wMinute, t.wSecond));
+        fflush(file_);
+    }
+    void Keep(const std::string& line) {
+        if (!file_) return;
+        fputs(line.c_str(), file_);
+        fputc('\n', file_);
+        fflush(file_);  // a crash loses nothing
+        written_ += line.size() + 1;
+        if (written_ > maxBytes_) NewFile("continued");
+    }
+
     HANDLE wr_ = nullptr;
+    std::wstring path_, old_;
+    FILE* file_ = nullptr;
+    size_t written_ = 0, maxBytes_ = 20u << 20;
     std::mutex mu_;
     std::deque<std::string> lines_;
     size_t total_ = 0;
@@ -124,15 +165,14 @@ LogCapture g_log;
 std::atomic<bool> g_toolBusy{false};  // gipbind is running
 
 struct AdapterStatus {
-    bool known = false, present = false, onWinUsb = false, started = false;
-    ULONG problem = 0;
-    const char* mode = "";
+    bool known = false, present = false, onWinUsb = false;
 };
 
-// Looks at the adapter once a second for as long as the window shows it, so
-// plugging it in, pulling it out or changing its driver elsewhere shows up by
-// itself. It has a thread of its own because Windows can hold such a question
-// up while it installs a device, and the window must not wait for that.
+// Looks at the adapter once a second for as long as something asks (the window
+// and TakeOverStep, which asks in the tray too), so plugging it in, pulling it
+// out or changing its driver elsewhere shows up by itself. It has a thread of
+// its own because Windows can hold such a question up while it installs a
+// device, and the window must not wait for that.
 class AdapterWatch {
 public:
     void Start() {
@@ -160,9 +200,6 @@ public:
         s.known = true;
         s.present = now.present;
         s.onWinUsb = _wcsicmp(now.service.c_str(), adapter::kWinUsbService) == 0;
-        s.started = now.started;
-        s.problem = now.problem;
-        s.mode = adapter::ModeName(now);
         std::lock_guard<std::mutex> lock(mu_);
         status_ = s;
     }
@@ -358,6 +395,10 @@ private:
         radio.SetRumbleTest(RumbleTest::kNone);
         radio.LoadSlots(o.slots);
         radio.LoadSettings(o.settings);
+        if (o.bridge) {  // not in tests
+            radio.OpenBatteryLog(BatteryLogFile());
+            radio.OpenTelemetryLog(TelemetryLogFile());
+        }
         if (o.bridge) radio.SetBridge(true);
         if (o.headphones) radio.SetHeadphones(true, o.headphonesDevice, o.headphonesCopy);
         bool broken = false;
@@ -369,6 +410,7 @@ private:
             while (!stop_) {
                 bool got = inbox_.Pop(&m, radio.AudioPending()     ? 1
                                           : radio.RumblePending()  ? 2
+                                          : radio.PadsPending()    ? 5
                                           : radio.PointerPending() ? kPointerTickMs
                                                                    : 20);
                 std::deque<std::function<void(Radio&)>> cmds;
@@ -737,6 +779,7 @@ struct Config {
     std::wstring headphonesDevice;      // the controllers' own output, Windows' while they play; empty: automatic
     bool headphonesCopy = false;        // the speakers play along
     bool closeToTray = false;           // closing the window only hides it; the tray icon brings it back
+    bool fixDoubled = true;             // SDL games list each controller once (sdlgames.h)
 };
 
 Config g_config;
@@ -786,6 +829,8 @@ void LoadConfig() {
         Mac m;
         if (key == "closetotray") {
             g_config.closeToTray = val == "1";
+        } else if (key == "fixdoubled") {
+            g_config.fixDoubled = val == "1";
         } else if (key == "headphones") {
             g_config.headphones = val == "1";
         } else if (key == "headphones.copy") {
@@ -814,6 +859,7 @@ void LoadConfig() {
             if (field == "rumble") cs.rumble = val == "1";
             if (field == "led") cs.ledBrightness = uint8_t(std::clamp(atoi(val.c_str()), 0, 50));
             if (field == "ledbattery") cs.ledFollowsBattery = val == "1";
+            if (field == "rechargeable") cs.rechargeable = val == "1";
             if (field == "headphones") cs.headphones = val == "1";
             if (field == "hpvolume") cs.headphoneVolume = uint8_t(std::clamp(atoi(val.c_str()), 0, 100));
             if (field == "sidetone") cs.sidetone = uint8_t(std::clamp(atoi(val.c_str()), 0, 100));
@@ -844,7 +890,8 @@ void LoadConfig() {
 void SaveConfig() {
     FILE* f = nullptr;
     if (_wfopen_s(&f, ConfigPath().c_str(), L"w") != 0 || !f) return;
-    fprintf(f, "theme=%s\nclosetotray=%d\n", kThemes[g_theme].id, g_config.closeToTray ? 1 : 0);
+    fprintf(f, "theme=%s\nclosetotray=%d\nfixdoubled=%d\n", kThemes[g_theme].id, g_config.closeToTray ? 1 : 0,
+            g_config.fixDoubled ? 1 : 0);
     fprintf(f, "headphones=%d\nheadphones.copy=%d\nheadphones.device=%s\n", g_config.headphones ? 1 : 0,
             g_config.headphonesCopy ? 1 : 0, loopback::Utf8(g_config.headphonesDevice.c_str()).c_str());
     for (int i = 0; i < kSlots; ++i) {
@@ -864,6 +911,7 @@ void SaveConfig() {
                     s->second.rumble ? 1 : 0, m.c_str(), s->second.ledBrightness);
             const ControllerSettings& d = s->second;
             fprintf(f, "pad.%s.ledbattery=%d\n", m.c_str(), d.ledFollowsBattery ? 1 : 0);
+            fprintf(f, "pad.%s.rechargeable=%d\n", m.c_str(), d.rechargeable ? 1 : 0);
             fprintf(f, "pad.%s.idleoff=%u\n", m.c_str(), d.idleOffMinutes);
             fprintf(f, "pad.%s.desktop=%d\npad.%s.pointer=%u\n", m.c_str(), d.desktop ? 1 : 0, m.c_str(), d.pointerSpeed);
             fprintf(f, "pad.%s.deadzones=%u,%u,%u,%u,%u,%u,%u,%u\n", m.c_str(), d.stickInner[0], d.stickOuter[0],
@@ -878,6 +926,30 @@ void SaveConfig() {
         if (col != g_config.colors.end()) fprintf(f, "pad.%s.color=%06X\n", m.c_str(), unsigned(col->second));
     }
     fclose(f);
+}
+
+// Makes the user's environment what "Fix doubled controllers" says, at the
+// start and when it is ticked or unticked.
+void FixDoubled() {
+    LSTATUS error = 0;
+    switch (sdlgames::Apply(g_config.fixDoubled, &error)) {
+    case sdlgames::Result::kAsAsked:
+        break;
+    case sdlgames::Result::kChanged:
+        printf(g_config.fixDoubled
+                   ? "Set SDL_JOYSTICK_WGI=0 for your Windows account, so that games built on SDL list each controller "
+                     "once. Restart Steam and any open game for it to work.\n"
+                   : "Removed SDL_JOYSTICK_WGI from your Windows account. Restart Steam and any open game for it to "
+                     "work.\n");
+        break;
+    case sdlgames::Result::kLeft:
+        printf("Games built on SDL may list each controller twice: your Windows account already has its own "
+               "SDL_JOYSTICK_WGI, which Oxide leaves as it is.\n");
+        break;
+    case sdlgames::Result::kFailed:
+        printf("SDL_JOYSTICK_WGI could not be changed for your Windows account (error %ld).\n", error);
+        break;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1435,6 +1507,7 @@ struct Ui {
     Mac forget = {};
     XINPUT_STATE xin[XUSER_MAX_COUNT] = {};
     bool xinOn[XUSER_MAX_COUNT] = {};
+    ULONGLONG xinAt = 0;  // when those were read (GetTickCount64)
     // The XInput player each slot's virtual pad turned out to be (-1: not known
     // yet), and the controller the slot had when that was worked out.
     int slotPlayer[kSlots] = {-1, -1, -1, -1};
@@ -1552,10 +1625,12 @@ std::string Title(const Mac& m, const ControllerView* c) {
 class XInputPoller {
 public:
     XInputPoller() { std::thread([this] { Run(); }).detach(); }
-    void Read(XINPUT_STATE* states, bool* on) {
+    // `at`: when reading them began (GetTickCount64).
+    void Read(XINPUT_STATE* states, bool* on, ULONGLONG* at) {
         std::lock_guard<std::mutex> lock(mu_);
         memcpy(states, state_, sizeof state_);
         memcpy(on, on_, sizeof on_);
+        *at = at_;
     }
 
 private:
@@ -1574,6 +1649,7 @@ private:
                 std::lock_guard<std::mutex> lock(mu_);
                 memcpy(state_, state, sizeof state_);
                 memcpy(on_, on, sizeof on_);
+                at_ = now;
             }
             Sleep(5);
         }
@@ -1581,11 +1657,12 @@ private:
     std::mutex mu_;
     XINPUT_STATE state_[XUSER_MAX_COUNT] = {};
     bool on_[XUSER_MAX_COUNT] = {};
+    ULONGLONG at_ = 0;
 };
 
 void PollXInput() {
     static XInputPoller* poller = new XInputPoller();  // runs until the process exits; never destroyed
-    poller->Read(g_ui.xin, g_ui.xinOn);
+    poller->Read(g_ui.xin, g_ui.xinOn, &g_ui.xinAt);
 }
 
 // True when an XInput state is what we sent: XInput carries the same buttons
@@ -1598,9 +1675,13 @@ bool SameState(const PadState& x, const PadState& sent) {
 }
 
 // Works out which XInput player each slot's virtual pad is: the one player
-// whose state is exactly what the slot last sent. Resting sticks are never
-// quite centred, so this settles almost at once. While it can't tell (two
-// pads sending the same thing), the last answer stands.
+// whose state is exactly what the slot last sent. That only counts once XInput
+// shows the pad, and when the slot's report had settled before XInput was read
+// (players::kSettleMs) and has not changed since, so `sv` has to be newer than
+// the XInput states. Otherwise a controller just turned on or just back at rest
+// passes for the other one at rest. Resting sticks are never quite centred, so
+// without deadzones this settles almost at once. While it can't tell (two pads
+// sending the same thing), the last answer stands.
 void MatchPlayers(const std::array<SlotView, kSlots>& sv, bool running) {
     for (int s = 0; s < kSlots; ++s) {
         const SlotView& v = sv[size_t(s)];
@@ -1610,10 +1691,11 @@ void MatchPlayers(const std::array<SlotView, kSlots>& sv, bool running) {
             g_ui.slotPlayerFor[s] = v.addr;
             if (!running || !v.padActive) continue;
         }
+        const bool steady = v.shown && v.sentAt + players::kSettleMs <= g_ui.xinAt;
         const PadState sent = FromGip(v.sent, false);  // as sent, deadzones applied
         int found = -1, matches = 0;
         for (int p = 0; p < int(XUSER_MAX_COUNT); ++p)
-            if (g_ui.xinOn[p] && SameState(FromXInput(g_ui.xin[p].Gamepad), sent)) {
+            if (steady && g_ui.xinOn[p] && SameState(FromXInput(g_ui.xin[p].Gamepad), sent)) {
                 found = p;
                 ++matches;
             }
@@ -1624,6 +1706,22 @@ void MatchPlayers(const std::array<SlotView, kSlots>& sv, bool running) {
         }
         if (player >= 0 && !g_ui.xinOn[player]) player = -1;
     }
+}
+
+// The XInput players that are none of our slots (another driver's, say), as
+// "3, 4". Empty while a slot's own player isn't known: it is one of those left.
+std::string OtherPlayers(const std::array<SlotView, kSlots>& sv) {
+    unsigned ours = 0;
+    for (int s = 0; s < kSlots; ++s) {
+        if (g_ui.slotPlayer[s] >= 0)
+            ours |= 1u << g_ui.slotPlayer[s];
+        else if (sv[size_t(s)].padActive)
+            return {};
+    }
+    std::string others;
+    for (int p = 0; p < int(XUSER_MAX_COUNT); ++p)
+        if (g_ui.xinOn[p] && !(ours >> p & 1)) others += (others.empty() ? "" : ", ") + std::to_string(p + 1);
+    return others;
 }
 
 // ---- drawing helpers -------------------------------------------------------
@@ -1964,12 +2062,7 @@ void DrawSlots(const RadioView& rv, const std::array<SlotView, kSlots>& sv, bool
     } else {
         ImGui::TextDisabled("Drag a controller onto a slot to plug it in, or from one slot to another to swap them.");
     }
-    std::string others;  // XInput players that are none of our slots (another driver's, say)
-    for (int p = 0; p < int(XUSER_MAX_COUNT); ++p) {
-        bool ours = false;
-        for (int s = 0; s < kSlots; ++s) ours = ours || g_ui.slotPlayer[s] == p;
-        if (g_ui.xinOn[p] && !ours) others += (others.empty() ? "" : ", ") + std::to_string(p + 1);
-    }
+    const std::string others = OtherPlayers(sv);
     if (!others.empty()) {
         ImGui::SameLine();
         ImGui::TextDisabled("  Other XInput players: %s", others.c_str());
@@ -1982,8 +2075,8 @@ void DrawSlots(const RadioView& rv, const std::array<SlotView, kSlots>& sv, bool
     if (ImGui::Button(rebuild)) g_driver.Post([](Radio& r) { r.RebuildPads(); });
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("Each slot is one of Windows' virtual Xbox controllers. This removes them all and creates "
-                          "them again in slot order, so player numbers follow the slots.");
+        ImGui::SetTooltip("Slot 1 is player 1, slot 2 is player 2, and so on. This is only needed if another\n"
+                          "controller had a slot's number and is gone: it makes the virtual controllers again.");
 
     const float cw = (width - st.ItemSpacing.x * (kSlots - 1)) / kSlots;
     const float ch = st.WindowPadding.y * 2 + ImGui::GetTextLineHeightWithSpacing() +
@@ -1999,9 +2092,84 @@ void DrawSlots(const RadioView& rv, const std::array<SlotView, kSlots>& sv, bool
 
 // ---- the controllers -------------------------------------------------------
 
-// One cell of the controller grid: the controller as a large drawing in its
-// colour, which you drag onto a slot, with its nickname and a Customize button
-// under it. A remembered controller that is off is dimmed.
+// A controller's battery, from its GIP status byte and its battery profile
+// (tools/gipdongle/battery.h). It reports one of four levels, no more. Until the
+// profile has learned how long they last, `fill` is what MS-GIPUSB
+// (3.1.5.5.2.2.1) says they mean: under 2 hours left, about 25%, about half, and
+// close to full. Critical can be the last minutes (tools/gipdongle/README.md,
+// "Battery levels").
+struct Battery {
+    bool known = false;    // it has reported
+    bool present = false;  // false on its cable without batteries, where the level always says critical
+    int level = 0;         // 0 critical, 1 low, 2 medium, 3 full
+    float fill = 0;
+    std::string text;  // "AA batteries: low", or "AA batteries: 70%, about 14 h left"
+};
+
+// How much longer, as roughly as it is known.
+std::string TimeLeft(double seconds) {
+    char b[48];
+    const double h = seconds / 3600;
+    if (h >= 3)
+        snprintf(b, sizeof b, "about %.0f h left", h);
+    else if (h >= 1.5)
+        snprintf(b, sizeof b, "about %g h left", std::round(h * 2) / 2);
+    else if (seconds >= 600)
+        snprintf(b, sizeof b, "about %.0f min left", std::round(seconds / 600) * 10);
+    else
+        return "a few minutes left";
+    return b;
+}
+
+Battery BatteryOf(const ControllerView* c) {
+    static const char* kType[] = {"", "AA batteries", "Battery kit", "Unknown battery"};
+    static const char* kLevel[] = {"critical", "low", "medium", "full"};
+    Battery b;
+    if (!c || c->status < 0) return b;
+    const int type = (c->status >> 2) & 3;
+    const auto s = g_config.settings.find(c->addr);
+    const ControllerSettings& set = s != g_config.settings.end() ? s->second : ControllerSettings{};
+    b.known = true;
+    b.present = type != 0;
+    const battery::Estimate& e = c->battery;
+    const bool nimh = type == 1 && (set.rechargeable || (e.known && e.rechargeable));
+    b.level = e.known ? e.level : BatteryLevel(set, c->status);
+    b.fill = float(e.known ? e.fill : battery::kLevelFill[b.level]);
+    b.text = std::string(nimh ? "Rechargeable AAs" : kType[type]) + ": ";
+    if (e.learned) {
+        const double percent = e.fill * 100;  // in fives, and in ones near the end
+        b.text += std::to_string(std::max(1, int(percent >= 10 ? std::round(percent / 5) * 5 : std::round(percent)))) + "%";
+    } else {
+        b.text += kLevel[b.level];
+    }
+    if (e.secondsLeft >= 0) b.text += ", " + TimeLeft(e.secondsLeft);
+    return b;
+}
+
+// Red at critical, in every theme; otherwise the theme's colour for working.
+uint32_t BatteryRgb(const Battery& b) { return b.level ? T().live : T().light ? 0xC8181E : 0xFF453A; }
+
+// How bright the battery is at critical: a pulse a little under once a second.
+float BatteryFlash() { return 0.58f + 0.42f * float(cos(ImGui::GetTime() * 2 * 3.14159265 / 1.1)); }
+
+// A small battery lying on its side, `size` with its tip: as full as its level,
+// and flashing red at critical.
+void DrawBatteryIcon(ImDrawList* dl, ImVec2 p, ImVec2 size, const Battery& b) {
+    const float u = U(), line = std::max(1.0f, std::floor(1.5f * u)), tip = std::max(2.0f, std::floor(2.5f * u));
+    const float a = b.level ? 1.0f : BatteryFlash();
+    const ImU32 fill = ImGui::GetColorU32(Vec(BatteryRgb(b), a));
+    const ImU32 edge = b.level ? MutedCol() : fill;
+    p = ImVec2(std::floor(p.x), std::floor(p.y));
+    const ImVec2 q(p.x + std::floor(size.x) - tip, p.y + std::floor(size.y));
+    const float round = std::min(T().rounding, 3.0f) * u;
+    dl->AddRect(p, q, edge, round, line);  // ImGui draws the whole line inside the box
+    const float h = std::floor((q.y - p.y) * 0.25f);
+    dl->AddRectFilled(ImVec2(q.x, p.y + h), ImVec2(q.x + tip, q.y - h), edge, round, ImDrawFlags_RoundCornersRight);
+    const float gap = line + std::max(1.0f, std::floor(u));
+    const float room = q.x - p.x - gap * 2, w = std::max(std::floor(2.5f * u), std::floor(room * b.fill));
+    dl->AddRectFilled(ImVec2(p.x + gap, p.y + gap), ImVec2(p.x + gap + w, q.y - gap), fill, round * 0.4f);
+}
+
 // Headphones, drawn: a headband arc and two ear cups.
 void DrawHeadsetIcon(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
     const float t = std::max(1.5f, r * 0.18f);
@@ -2014,6 +2182,44 @@ void DrawHeadsetIcon(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
                       col, r * 0.12f);
 }
 
+// One gear. `root` (where the teeth start) and `hole` are fractions of its
+// outer radius r, and `base` and `tip` the teeth's widths there and at their
+// ends, of the room each has. One tooth points in the direction `toward`.
+struct Gear {
+    int teeth;
+    float root, hole, base, tip;
+};
+void DrawGear(ImDrawList* dl, ImVec2 c, float r, const Gear& g, float toward, ImU32 col) {
+    const float step = 2 * 3.14159265f / float(g.teeth);
+    auto at = [&](float out, float angle) { return ImVec2(c.x + out * r * cosf(angle), c.y + out * r * sinf(angle)); };
+    dl->AddCircle(c, g.root * r, col, 48, (g.root - g.hole) * r);  // ImGui draws the whole line inside the radius
+    const float in = (g.root + g.hole) / 2;  // the teeth start inside the ring, so that no seam shows
+    for (int i = 0; i < g.teeth; ++i) {
+        const float a = toward + float(i) * step, b = g.base * step / 2, t = g.tip * step / 2;
+        const ImVec2 tooth[] = {at(in, a - b), at(g.root, a - b), at(1, a - t), at(1, a + t), at(g.root, a + b), at(in, a + b)};
+        dl->AddConvexPolyFilled(tooth, IM_ARRAYSIZE(tooth), col);
+    }
+}
+
+// Customize's icon: two gears in mesh, a big one bottom left and a small one
+// top right, in a square of half-size r. One tooth of the small gear points
+// into a gap between two of the big one's.
+void DrawGearsIcon(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
+    const Gear big = {8, 0.75f, 0.33f, 0.64f, 0.42f}, little = {6, 0.70f, 0.30f, 0.62f, 0.40f};
+    const float bigR = 0.69f * r, littleR = 0.47f * r;
+    const float up = -3.14159265f / 4;  // the way from the big gear to the small one
+    // Apart by the big gear's teeth, the small one's body, and a little air.
+    const float off = (bigR + little.root * littleR + 0.10f * r) * cosf(up);
+    const float half = (bigR + off + littleR) / 2;
+    const ImVec2 b(c.x - half + bigR, c.y + half - bigR), l(b.x + off, b.y - off);
+    DrawGear(dl, b, bigR, big, up + 3.14159265f / float(big.teeth), col);
+    DrawGear(dl, l, littleR, little, up + 3.14159265f, col);
+}
+
+// One cell of the controller grid: the controller as a large drawing in its
+// colour, which you drag onto a slot, with its nickname and battery under it.
+// In the top right corner two gears open Customize, with a headset's icon beside
+// them. A remembered controller that is off is dimmed, with only the gears.
 void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
     const float u = U();
     const ImGuiStyle& st = ImGui::GetStyle();
@@ -2023,6 +2229,33 @@ void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
     ImGui::PushID(reinterpret_cast<const char*>(m.data()), reinterpret_cast<const char*>(m.data()) + m.size());
     ImGui::BeginChild("cell", size, ImGuiChildFlags_Borders,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    // The top right corner, from the right: the gears, then a headset in the jack.
+    // The gears come before the drawing, so they get the click where they overlap.
+    const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize(), start = ImGui::GetCursorPos();
+    const float iconR = 9 * u;
+    const ImVec2 gear(wp.x + ws.x - st.WindowPadding.x - 2 * u - iconR, wp.y + st.WindowPadding.y + iconR + 2 * u);
+    const float gearW = ImGui::GetFrameHeight();
+    ImGui::SetCursorScreenPos(ImVec2(std::floor(gear.x - gearW / 2), std::floor(gear.y - gearW / 2)));
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));  // a plain icon until the mouse is on it
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0);
+    if (ImGui::Button("###customize", ImVec2(gearW, gearW))) {
+        g_ui.customize = m;
+        g_ui.customizeOpen = true;
+    }
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+    DrawGearsIcon(dl, gear, 11 * u, ImGui::IsItemHovered() ? TextCol() : MutedCol());
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Customize");
+    if (c && c->headset) {
+        const float r = iconR;
+        const ImVec2 ctr(gear.x - gearW / 2 - 6 * u - r, gear.y);
+        DrawHeadsetIcon(dl, ctr, r, c->headphonesPlaying ? LiveCol() : MutedCol());
+        if (ImGui::IsMouseHoveringRect(ImVec2(ctr.x - r, ctr.y - r), ImVec2(ctr.x + r, ctr.y + r)))
+            ImGui::SetTooltip(c->headphonesPlaying ? "Headset: playing" : "Headset plugged in, not playing");
+    }
+    ImGui::SetCursorPos(start);
+
     // The drawing and the row under it, centred in the cell.
     const ImVec2 inner = ImGui::GetContentRegionAvail();
     const float rowH = ImGui::GetFrameHeight();
@@ -2040,7 +2273,6 @@ void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
         ImGui::TextUnformatted(Title(m, c).c_str());
         ImGui::EndDragDropSource();
     }
-    ImDrawList* dl = ImGui::GetWindowDrawList();
     if (hovered) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         dl->AddRectFilled(ImVec2(p0.x - 6 * u, p0.y - 6 * u), ImVec2(p0.x + w + 6 * u, p0.y + h + 6 * u),
@@ -2049,33 +2281,33 @@ void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
             ImGui::SetTooltip("Drag onto a slot to plug it in");
     }
     DrawPadAt(dl, p0, state, w, live, color);
-    if (c && c->headset) {  // a headset in the jack: an icon in the cell's top right corner
-        const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
-        const float r = 9 * u;
-        const ImVec2 ctr(wp.x + ws.x - st.WindowPadding.x - r - 2 * u, wp.y + st.WindowPadding.y + r + 2 * u);
-        DrawHeadsetIcon(dl, ctr, r, c->headphonesPlaying ? LiveCol() : MutedCol());
-        if (ImGui::IsMouseHoveringRect(ImVec2(ctr.x - r, ctr.y - r), ImVec2(ctr.x + r, ctr.y + r)))
-            ImGui::SetTooltip(c->headphonesPlaying ? "Headset: playing" : "Headset plugged in, not playing");
-    }
 
+    // The row under it: the nickname, then the battery.
     std::string name;
     auto s = g_config.settings.find(m);
     if (s != g_config.settings.end()) name = s->second.name;
     if (!c) name = name.empty() ? "Off" : name + " (off)";
-    const float bw = ImGui::CalcTextSize("Customize").x + st.FramePadding.x * 2;
-    const float nw = name.empty() ? 0 : ImGui::CalcTextSize(name.c_str()).x + st.ItemSpacing.x;
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (inner.x - nw - bw) / 2));
+    const Battery battery = BatteryOf(c);
+    const ImVec2 bs(battery.present ? 28 * u : 0, 14 * u);
+    const float nw = name.empty() ? 0 : ImGui::CalcTextSize(name.c_str()).x;
+    const float gap = name.empty() || !battery.present ? 0 : st.ItemSpacing.x;
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (inner.x - nw - gap - bs.x) / 2));
     if (!name.empty()) {
         ImGui::AlignTextToFramePadding();
         if (c)
             ImGui::TextUnformatted(name.c_str());
         else
             ImGui::TextDisabled("%s", name.c_str());
-        ImGui::SameLine();
+        ImGui::SameLine(0, gap);
     }
-    if (ImGui::Button("Customize")) {
-        g_ui.customize = m;
-        g_ui.customizeOpen = true;
+    // The row keeps its place with nothing in it: without a nickname, there is
+    // nothing until the first battery report, or on its cable without batteries.
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(bs.x, rowH));
+    if (battery.present) {
+        DrawBatteryIcon(dl, ImVec2(at.x, at.y + (rowH - bs.y) / 2), bs, battery);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip(battery.level ? "%s" : "%s. It can turn itself off within minutes.", battery.text.c_str());
     }
     ImGui::EndChild();
     ImGui::PopID();
@@ -2103,7 +2335,7 @@ void DrawControllers(const std::vector<ControllerView>& cs, bool running) {
     else if (cs.empty())
         ImGui::TextDisabled("No controllers connected. Turn one on, or press Pair to pair a new one.");
     else
-        ImGui::TextDisabled("Drag a controller onto a slot. Customize names it, sets its colour and shows its details.");
+        ImGui::TextDisabled("Drag a controller onto a slot. Its gears name it, set its colour and show its details.");
 
     // Connected controllers first, then the ones we remember.
     std::vector<std::pair<Mac, const ControllerView*>> list;
@@ -2189,8 +2421,40 @@ void DrawColorChoice(const Mac& m) {
     ImGui::TextDisabled("Controllers don't report their colour, so pick it here.");
 }
 
-// The General tab: nickname, rumble, LED, colour, then tests (or Forget for a
-// controller that is off).
+// Under the battery bar: what Oxide knows about this set of batteries, and a
+// button to say that it is new. Oxide mostly sees that by itself (battery.h).
+void DrawBatteryLearning(const Mac& m, const battery::Estimate& e) {
+    if (!e.known) return;
+    std::string say;
+    if (e.checking)
+        say = "Charged, or only rested? Oxide knows after half an hour of use.";
+    else if (e.learned)
+        say = "Learned from " + (e.sets == 1 ? std::string("one earlier set") : std::to_string(e.sets) + " earlier sets") +
+              ". Used for " + Duration(ULONGLONG(e.secondsUsed * 1000)) +
+              (e.fromStart ? " since full." : " since Oxide first saw them.");
+    else if (e.fromStart)
+        say = "Used for " + Duration(ULONGLONG(e.secondsUsed * 1000)) + " since full. Once they have run down, Oxide can "
+              "tell how much is left.";
+    else
+        say = "Oxide is learning how long they last. It needs one set from full to empty.";
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", say.c_str());
+    ImGui::PopStyleColor();
+    if (ImGui::Button("New or fully charged")) ImGui::OpenPopup("newbatteries");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Tells Oxide that these batteries are full now. It mostly notices by itself.");
+    if (ImGui::BeginPopup("newbatteries")) {
+        ImGui::TextUnformatted("Count from full now?");
+        if (ImGui::Button("Yes, they are full")) {
+            g_driver.Post([m](Radio& r) { r.NewBatteries(m); });
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("No")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
+
 // The controller's headset jack: whether it gets sound, its volume and
 // sidetone, and what the jack is doing.
 void DrawHeadphoneSettings(const Mac& m, ControllerSettings& s, const ControllerView* c) {
@@ -2217,7 +2481,7 @@ void DrawHeadphoneSettings(const Mac& m, ControllerSettings& s, const Controller
         ApplySettings(m, s);
     }
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("The headset's volume with Windows' volume at 100%; Windows' volume keys turn it down from there");
+        ImGui::SetTooltip("The headset's volume with Windows' volume at 100%%; Windows' volume keys turn it down from there");
     ImGui::SetNextItemWidth(-1);
     if (ImGui::SliderInt("##sidetone", &side, 0, 100, "Sidetone %d")) {
         s.sidetone = uint8_t(side);
@@ -2234,6 +2498,8 @@ std::string IdleOffText(unsigned minutes) {
     return "Turns off after " + std::to_string(minutes) + " minutes idle";
 }
 
+// The General tab: nickname, rumble, LED, colour, then tests (or Forget for a
+// controller that is off).
 void DrawGeneral(const Mac& m, const ControllerView* c) {
     ControllerSettings s = g_config.settings[m];
     ImGui::TextUnformatted("Nickname");
@@ -2250,6 +2516,15 @@ void DrawGeneral(const Mac& m, const ControllerView* c) {
         s.rumble = rumble;
         ApplySettings(m, s);
     }
+    bool rechargeable = s.rechargeable;
+    if (ImGui::Checkbox("Rechargeable AAs (NiMH, such as eneloop)", &rechargeable)) {
+        s.rechargeable = rechargeable;
+        ApplySettings(m, s);
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Rechargeable AAs have a lower voltage, so a controller reports them as medium even when\n"
+                          "fully charged. Ticked, medium counts as full. Oxide also notices by itself, once two\n"
+                          "sets in a row have started at medium.");
     bool follow = s.ledFollowsBattery;
     if (ImGui::Checkbox("Xbox button light shows the battery", &follow)) {
         s.ledFollowsBattery = follow;
@@ -2257,7 +2532,7 @@ void DrawGeneral(const Mac& m, const ControllerView* c) {
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Bright when full, dimmer as it runs down. Untick to set it yourself.");
     // Following the battery, the slider shows what the light is now and can't be moved.
-    int led = LedBrightness(s, c ? c->status : -1);
+    int led = LedBrightness(s, c ? c->status : -1, c && c->battery.rechargeable);
     ImGui::BeginDisabled(s.ledFollowsBattery);
     ImGui::SetNextItemWidth(-1);
     if (ImGui::SliderInt("##led", &led, 0, 50, "Xbox button light %d")) {
@@ -2500,6 +2775,162 @@ void DrawDesktop(const Mac& m) {
     ImGui::TextWrapped("A game counts as using it while it's the program in front and has a controller open.");
 }
 
+// 1129028 as "1,129,028".
+std::string Grouped(uint64_t n) {
+    std::string s = std::to_string(n);
+    for (int i = int(s.size()) - 3; i > 0; i -= 3) s.insert(size_t(i), ",");
+    return s;
+}
+
+// What a controller's lifetime counter counts (tools/gipdongle/README.md,
+// "Telemetry"). Microsoft doesn't say, so these are from pressing everything in
+// turn and watching which one went up. A question mark is a guess that has not
+// been checked.
+const char* CounterName(uint16_t tag) {
+    static const char* kButtons[16] = {"A", "B", "X", "Y", "D-pad up", "D-pad right", "D-pad down", "D-pad left",
+                                       "Xbox button", "View", "Menu", "Pair button", "L3", "R3", "LB", "RB"};
+    static const char* kTriggers[4] = {"LT released", "LT pulled", "RT released", "RT pulled"};
+    static const char* kSticks[10] = {"L stick centre", "L stick right", "L stick left", "L stick up", "L stick down",
+                                      "R stick centre", "R stick right", "R stick left", "R stick up", "R stick down"};
+    static const char* kMotors[8] = {"L motor runs", "R motor runs", "LT motor runs", "RT motor runs",
+                                     "L motor time", "R motor time", "LT motor time", "RT motor time"};
+    if (tag == 0x01) return "Minutes on";
+    if (tag == 0x05) return "Times saved?";
+    if (tag == 0x11) return "USB cable?";
+    if (tag >= 0x20 && tag <= 0x2F) return kButtons[tag - 0x20];
+    if (tag >= 0x40 && tag <= 0x43) return kTriggers[tag - 0x40];
+    if (tag >= 0x50 && tag <= 0x59) return kSticks[tag - 0x50];
+    if (tag >= 0x60 && tag <= 0x67) return kMotors[tag - 0x60];
+    return "?";
+}
+
+// Every press of every button in its life, triggers and stick directions aside.
+uint64_t ButtonPresses(const telemetry::Records& r) {
+    uint64_t n = 0;
+    for (const auto& x : r)
+        if (x.first >= 0x20 && x.first <= 0x2F) n += x.second;
+    return n;
+}
+
+// The counters of one controller as they were when its Stats tab was first
+// opened or last started over, so that the tab can say what has changed. Kept
+// while Oxide runs: the tests on the General tab change some of them.
+struct StatsSeen {
+    telemetry::Records base, last;
+    std::map<uint16_t, double> changedAt;  // by ImGui::GetTime
+    ULONGLONG since = 0, asked = 0;
+};
+std::map<Mac, StatsSeen> g_stats;
+
+// The Stats tab: every lifetime counter the controller has, live.
+void DrawStats(const Mac& m, const ControllerView* c) {
+    const float u = U();
+    StatsSeen& seen = g_stats[m];
+    const ULONGLONG now = GetTickCount64();
+    if (c && !c->telemetryOff && now - seen.asked >= 1000) {  // the driver keeps it fresh for 3 s
+        seen.asked = now;
+        g_driver.Post([m](Radio& r) { r.WatchTelemetry(m); });
+    }
+    if (!c || c->telemetry.empty()) {
+        ImGui::TextDisabled("%s", !c                ? "Turn the controller on to see its counters."
+                                  : c->telemetryOff ? "This controller doesn't give any counters."
+                                                    : "Waiting for the controller's counters...");
+        return;
+    }
+    telemetry::Records all = c->telemetry;
+    std::sort(all.begin(), all.end());
+    auto find = [](const telemetry::Records& r, uint16_t tag) -> const uint32_t* {
+        for (const auto& x : r)
+            if (x.first == tag) return &x.second;
+        return nullptr;
+    };
+    if (seen.base.empty()) {
+        seen.base = all;
+        seen.since = now;
+        seen.changedAt.clear();
+    }
+    for (const auto& x : all) {
+        const uint32_t* was = find(seen.last, x.first);
+        if (was && *was != x.second) seen.changedAt[x.first] = ImGui::GetTime();
+    }
+    seen.last = all;
+
+    if (const uint32_t* minutes = find(all, 0x01))
+        ImGui::Text("On for %s hours (%s days) in its life, with %s button presses", Grouped(*minutes / 60).c_str(),
+                    Grouped(*minutes / 1440).c_str(), Grouped(ButtonPresses(all)).c_str());
+    ImGui::TextDisabled("+ is the change in the last %s.", Duration(now - seen.since).c_str());
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Start over")) seen.base.clear();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Counts the changes from now on. The controller's own totals stay as they are.");
+    ImGui::SameLine();
+    ImGui::TextDisabled("(?)");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("The controller keeps these itself, for life. Microsoft doesn't say what they count, so the names\n"
+                          "come from watching them. A question mark means that it's a guess, or not known at all.");
+
+    // Two columns of counters, so that all of them are in view.
+    const int half = (int(all.size()) + 1) / 2;
+    const float rowH = ImGui::GetTextLineHeight() + 3 * u;
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float room = vp->WorkPos.y + vp->WorkSize.y - ImGui::GetCursorScreenPos().y - 64 * u;
+    const bool scroll = half * rowH > room;
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(4 * u, 1.5f * u));
+    if (ImGui::BeginTable("stats", 9, (scroll ? ImGuiTableFlags_ScrollY : 0) | ImGuiTableFlags_NoSavedSettings,
+                          ImVec2(0, scroll ? std::max(room, 160 * u) : 0))) {
+        const float tagW = ImGui::CalcTextSize("00").x, totalW = ImGui::CalcTextSize("88,888,888").x,
+                    upW = ImGui::CalcTextSize("+88888").x;
+        for (int side = 0; side < 2; ++side) {
+            if (side) ImGui::TableSetupColumn("gap", ImGuiTableColumnFlags_WidthFixed, 4 * u);
+            ImGui::TableSetupColumn("tag", ImGuiTableColumnFlags_WidthFixed, tagW);
+            ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("total", ImGuiTableColumnFlags_WidthFixed, totalW);
+            ImGui::TableSetupColumn("up", ImGuiTableColumnFlags_WidthFixed, upW);
+        }
+        auto right = [](const std::string& s) {
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(s.c_str()).x));
+            ImGui::TextUnformatted(s.c_str());
+        };
+        for (int row = 0; row < half; ++row) {
+            ImGui::TableNextRow();
+            for (int side = 0; side < 2; ++side) {
+                const size_t i = size_t(row + side * half);
+                if (i >= all.size()) break;
+                const auto& x = all[i];
+                const int col = side * 5;
+                // lit for 2 s after it changed, fading
+                const auto at = seen.changedAt.find(x.first);
+                const float lit = at == seen.changedAt.end() ? 0 : float(std::clamp(1 - (ImGui::GetTime() - at->second) / 2, 0.0, 1.0));
+                if (lit > 0) {
+                    ImVec4 glow = Vec(T().live);
+                    glow.w = 0.45f * lit;
+                    for (int k = 0; k < 4; ++k) ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, ImGui::GetColorU32(glow), col + k);
+                }
+                const ImVec4 text = ImGui::GetStyleColorVec4(ImGuiCol_Text), faint = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+                const bool bright = lit > 0.25f;  // faint text would be lost on the glow
+                ImGui::TableSetColumnIndex(col);
+                ImGui::TextColored(bright ? text : faint, "%02X", unsigned(x.first));
+                ImGui::TableSetColumnIndex(col + 1);
+                const char* name = CounterName(x.first);
+                ImGui::TextColored(bright || !strchr(name, '?') ? text : faint, "%s", name);
+                if ((x.first == 0x50 || x.first == 0x55) && ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Each time the stick comes back to the middle, even after a tiny nudge. A stick that\n"
+                                      "rests a little off the middle can count a lot of these by trembling.");
+                ImGui::TableSetColumnIndex(col + 2);
+                right(Grouped(x.second));
+                const uint32_t* was = find(seen.base, x.first);
+                if (was && *was != x.second) {
+                    ImGui::TableSetColumnIndex(col + 3);
+                    ImGui::PushStyleColor(ImGuiCol_Text, bright ? text : Vec(T().live));
+                    right(x.second > *was ? "+" + std::to_string(x.second - *was) : "-" + std::to_string(*was - x.second));
+                    ImGui::PopStyleColor();
+                }
+            }
+        }
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleVar();
+}
+
 void DrawCustomize(const std::vector<ControllerView>& cs) {
     if (g_ui.customizeOpen) {
         ImGui::OpenPopup("###customize");
@@ -2524,15 +2955,21 @@ void DrawCustomize(const std::vector<ControllerView>& cs) {
         ImGui::TableNextColumn();
         const PadState p = c ? FromGip(c->input, c->guide) : PadState{};
         DrawPad(p, drawW, c && c->haveInput, ColorOf(m));
-        if (c && c->status >= 0) {
-            static const char* kType[] = {"no batteries", "AA batteries", "battery kit", "unknown battery"};
-            static const char* kLevel[] = {"critical", "low", "medium", "full"};
-            const int level = c->status & 3;
-            char label[64];
-            snprintf(label, sizeof label, "%s: %s", kType[(c->status >> 2) & 3], kLevel[level]);
-            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, Vec(level == 0 ? T().warn : T().live));
-            ImGui::ProgressBar(float(level + 1) / 4.0f, ImVec2(-1, 0), label);
+        const Battery battery = BatteryOf(c);
+        if (battery.present) {
+            ImGui::BeginGroup();
+            ImGui::TextUnformatted(battery.text.c_str());
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, Vec(BatteryRgb(battery)));
+            ImGui::ProgressBar(battery.fill, ImVec2(-1, 8 * u), "");
             ImGui::PopStyleColor();
+            ImGui::EndGroup();
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Controllers only report four levels: full, medium (about half), low (about a\n"
+                                  "quarter) and critical. At critical it can turn itself off within minutes.\n"
+                                  "Oxide times how long each one lasts, and works out the rest from that.");
+            DrawBatteryLearning(m, c->battery);
+        } else if (battery.known) {
+            ImGui::TextDisabled("No batteries: powered by its cable");
         } else if (c) {
             ImGui::TextDisabled("Battery: no report yet");
         }
@@ -2554,6 +2991,10 @@ void DrawCustomize(const std::vector<ControllerView>& cs) {
             }
             if (ImGui::BeginTabItem("Desktop")) {
                 DrawDesktop(m);
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Stats")) {
+                DrawStats(m, c);
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Details")) {
@@ -2672,7 +3113,7 @@ void DrawHeadphonesBlock(const RadioView& rv, bool running, ImVec2 size) {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("What Windows plays goes to every controller with headphones in its jack.\n"
                           "While one plays, Windows' output is the device picked here, and goes back after.\n"
-                          "Windows' volume keys set the headsets' volume; each controller's own is in Customize.");
+                          "Windows' volume keys set the headsets' volume; each controller's own is under its gears.");
     ImGui::SameLine(0, st.ItemSpacing.x * 2);
     if (ImGui::Checkbox(kCopyLabel, &g_config.headphonesCopy)) {
         SaveConfig();
@@ -2796,17 +3237,111 @@ bool PairButton(bool pairing) {
     return clicked;
 }
 
-// The top bar. From the left: three rows for the adapter, our driver and the
-// radio's figures; the headphones' block; the logo. The block is the tallest,
-// by its frame, so the rows and the logo start level with the block's own rows.
+void StartDriver() {
+    DriverHost::Options o;
+    o.slots = g_config.slots;
+    o.settings = g_config.settings;
+    o.headphones = g_config.headphones;
+    o.headphonesDevice = g_config.headphonesDevice;
+    o.headphonesCopy = g_config.headphonesCopy;
+    g_driver.Start(o);
+}
+
+// ---------------------------------------------------------------------------
+// Taking the adapter over while Oxide runs
+//
+// The helper service (tools/gipsvc) puts the adapter back on Microsoft's driver
+// when Oxide ends, however it ends: closed, ended in Task Manager, crashed, or
+// closed by a shutdown. It holds a handle to Oxide's process for that, so
+// nothing in Oxide has to run. Once it has said it will ("guard"), Oxide moves
+// the adapter to WinUSB and starts our driver by itself: when it starts, and
+// again whenever the adapter is plugged in, or Start is pressed. Without the
+// service it leaves the adapter's driver alone: Start then works only if the
+// adapter is already on WinUSB (gipbind winusb).
+// ---------------------------------------------------------------------------
+
+enum class GuardState { kAsking, kHeld, kRefused };
+std::atomic<GuardState> g_guard{GuardState::kAsking};
+std::string g_guardWhy;  // why not, written before kRefused is stored
+
+void AskForGuard() {
+    std::thread([] {
+        std::string response;
+        DWORD err = 0;
+        const bool answered = helper::Request("guard", &response, &err);
+        if (answered && response.rfind("ok\n", 0) == 0) {
+            printf("Helper service: %s", response.c_str() + 3);
+            g_guard = GuardState::kHeld;
+            return;
+        }
+        if (!answered)
+            g_guardWhy = "the helper service is not running (" + gip::ErrorText(err) + ")";
+        else if (response.rfind("error unknown request", 0) == 0)
+            g_guardWhy = "the helper service is out of date";
+        else
+            g_guardWhy = "the helper service said: " + response.substr(response.rfind("error ", 0) == 0 ? 6 : 0);
+        while (!g_guardWhy.empty() && g_guardWhy.back() == '\n') g_guardWhy.pop_back();
+        printf("Not taking the adapter over: %s. Install the service from an elevated terminal: gipsvc install\n",
+               g_guardWhy.c_str());
+        g_guard = GuardState::kRefused;
+    }).detach();
+}
+
+struct TakeOver {
+    bool off = false;        // the user stopped it, or the switch failed; until Start
+    bool tried = false;      // the adapter, since it was plugged in, has had its try
+    bool switching = false;  // gipbind winusb is running for it
+};
+TakeOver g_takeOver;
+
+// Called every time round the main loop, in the tray too.
+void TakeOverStep() {
+    TakeOver& t = g_takeOver;
+    if (g_guard != GuardState::kHeld || t.off || g_toolBusy) return;
+    const AdapterStatus a = g_adapter.Get();  // after the busy check: gipbind's last look is in
+    if (!a.known) return;
+    if (!a.present) {
+        t.tried = t.switching = false;
+        return;
+    }
+    const bool stopped = g_driver.state() == DriverHost::State::kStopped;
+    if (t.switching) {  // gipbind winusb has finished
+        t.switching = false;
+        if (a.onWinUsb && stopped) {
+            StartDriver();
+        } else if (!a.onWinUsb) {
+            printf("Oxide could not take the adapter over (see above). Start tries again.\n");
+            t.off = true;
+        }
+        return;
+    }
+    if (t.tried || !stopped) return;
+    t.tried = true;
+    if (a.onWinUsb) {
+        StartDriver();
+    } else {
+        printf("Taking the adapter over from Microsoft's driver; it goes back when Oxide closes.\n");
+        t.switching = true;
+        GipbindAsync(L"winusb");
+    }
+}
+
+// The top bar. From the left: our driver's row, and under it the radio's
+// figures while it runs, or what is wrong while it is stopped; the headphones'
+// block; the logo. The block is the tallest, three rows in a frame, so the rows
+// and the logo start level with the block's own rows.
 void DrawTopBar(const RadioView& rv, bool running) {
     const AdapterStatus a = g_adapter.Get();
     const DriverHost::State st = g_driver.state();
-    const bool busy = g_toolBusy.load(), stopped = st == DriverHost::State::kStopped;
+    // Until the helper service answers, it may still be putting the adapter
+    // back after the last Oxide, so Start waits; and while gipbind moves the
+    // adapter over.
+    const bool busy = g_toolBusy.load() || g_guard == GuardState::kAsking;
+    const bool stopped = st == DriverHost::State::kStopped;
     const ImVec4 warn = Vec(T().warn);
     const ImGuiStyle& style = ImGui::GetStyle();
     const ImVec2 start = ImGui::GetCursorPos();
-    const float rowsH = ImGui::GetFrameHeight() * 3 + style.ItemSpacing.y * 2;
+    const float rowsH = ImGui::GetFrameHeight() * 3 + style.ItemSpacing.y * 2;  // the block's three
     const float barH = rowsH + style.WindowPadding.y * 2;
     ImGui::SetCursorPosY(start.y + style.WindowPadding.y);
     const float brandW = DrawBrand();
@@ -2820,40 +3355,19 @@ void DrawTopBar(const RadioView& rv, bool running) {
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground);
 
     ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("Adapter");
-    ImGui::SameLine(labelW);
-    if (!a.known)
-        ImGui::TextDisabled("checking...");
-    else if (!a.present)
-        ImGui::TextColored(warn, "not plugged in (045E:02E6)");
-    else if (a.problem)
-        ImGui::Text("%s, running: %s (problem code %lu)", a.mode, a.started ? "yes" : "no", a.problem);
-    else
-        ImGui::Text("%s, running: %s", a.mode, a.started ? "yes" : "no");
-    ImGui::SameLine();
-    ImGui::BeginDisabled(busy || !stopped || !a.present);
-    if (ImGui::Button("Use our driver (WinUSB)")) GipbindAsync(L"winusb");
-    ImGui::SameLine();
-    if (ImGui::Button("Back to Microsoft's driver")) GipbindAsync(L"microsoft");
-    ImGui::EndDisabled();
-    if (busy) {
-        ImGui::SameLine();
-        ImGui::TextDisabled("gipbind is working...");
-    }
-
-    ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("Our driver");
+    if (ImGui::IsItemHovered() && g_guard == GuardState::kHeld)
+        ImGui::SetTooltip("Oxide moves the adapter to our driver while it runs. When it closes, however it closes\n"
+                          "(Task Manager and shutdowns too), the helper service puts Microsoft's driver back.");
     ImGui::SameLine(labelW);
     const char* state = st == DriverHost::State::kRunning    ? "running"
                         : st == DriverHost::State::kStarting ? "starting..."
                         : st == DriverHost::State::kStopping ? "stopping..."
+                        : g_takeOver.switching               ? "taking the adapter over..."
+                        : busy                               ? "starting..."
                                                              : "stopped";
     ImGui::Text("%s", state);
-    std::string err = g_driver.error();
-    if (stopped && !err.empty()) {
-        ImGui::SameLine();
-        ImGui::TextColored(warn, "%s", err.c_str());
-    } else if (running && rv.deaf) {
+    if (running && rv.deaf) {
         ImGui::SameLine();
         ImGui::TextColored(warn, "Hearing nothing");
         if (ImGui::IsItemHovered())
@@ -2861,26 +3375,27 @@ void DrawTopBar(const RadioView& rv, bool running) {
                               "adapter and plug it back in. (A quiet place can be this silent too.)");
     }
     ImGui::SameLine();
-    ImGui::BeginDisabled(!stopped || busy || !a.onWinUsb);
+    const bool canSwitch = g_guard == GuardState::kHeld;
+    ImGui::BeginDisabled(!stopped || busy || !a.present || !(a.onWinUsb || canSwitch));
     if (ImGui::Button("Start")) {
-        DriverHost::Options o;
-        o.slots = g_config.slots;
-        o.settings = g_config.settings;
-        o.headphones = g_config.headphones;
-        o.headphonesDevice = g_config.headphonesDevice;
-        o.headphonesCopy = g_config.headphonesCopy;
-        g_driver.Start(o);
+        g_takeOver.off = false;
+        if (canSwitch)
+            g_takeOver.tried = false;  // TakeOverStep moves the adapter to WinUSB if need be, and starts it
+        else
+            StartDriver();
     }
     ImGui::EndDisabled();
-    if (stopped && a.known && a.present && !a.onWinUsb) {
-        ImGui::SameLine();
-        ImGui::TextDisabled("(switch the adapter to WinUSB first)");
-    }
     ImGui::SameLine();
     ImGui::BeginDisabled(st != DriverHost::State::kRunning);
-    if (ImGui::Button("Stop")) g_driver.RequestStop(false);
+    if (ImGui::Button("Stop")) {
+        g_takeOver.off = true;  // until Oxide starts again, or Start
+        g_driver.RequestStop(false);
+    }
     ImGui::SameLine();
-    if (ImGui::Button("Stop and turn controllers off")) g_driver.RequestStop(true);
+    if (ImGui::Button("Stop and turn controllers off")) {
+        g_takeOver.off = true;
+        g_driver.RequestStop(true);
+    }
     ImGui::SameLine();
     if (PairButton(rv.pairing)) {
         const bool on = !rv.pairing;
@@ -2910,6 +3425,31 @@ void DrawTopBar(const RadioView& rv, bool running) {
         ImGui::SameLine(labelW);
         ImGui::TextDisabled("channel %u, %s, %d associations, %d GIP sent, %d game rumbles", rv.channel,
                             MacText(rv.addr.data()).c_str(), rv.associations, rv.gipSent, rv.rumblesForwarded);
+    } else if (stopped) {  // the rows below say what is wrong, if anything, a row each
+        auto say = [&](const std::string& text) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::SetCursorPosX(labelW);
+            const float room = ImGui::GetContentRegionAvail().x;
+            ImGui::TextColored(warn, "%s", text.c_str());
+            return ImGui::IsItemHovered() && ImGui::CalcTextSize(text.c_str()).x > room;  // cut off
+        };
+        const std::string err = g_driver.error();
+        if (a.known && !a.present) {
+            say("the adapter is not plugged in");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Oxide looks for the Xbox Wireless Adapter (USB ID 045E:02E6) once a second.");
+        } else if (!err.empty() && say(err)) {
+            ImGui::SetTooltip("%s", err.c_str());
+        }
+        if (g_guard == GuardState::kRefused) {
+            say("not started by itself: " + g_guardWhy);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Oxide starts our driver by itself once the helper service has said it will put\n"
+                                  "Microsoft's driver back when Oxide closes. But %s.\n"
+                                  "Install it from an elevated terminal: gipsvc install\n"
+                                  "Meanwhile Start works if the adapter is already on WinUSB (gipbind winusb).",
+                                  g_guardWhy.c_str());
+        }
     }
     ImGui::EndChild();
     ImGui::SetCursorPos(ImVec2(start.x + leftW + style.ItemSpacing.x * 2, start.y));
@@ -2951,10 +3491,10 @@ void DrawUi() {
     RadioView rv;
     std::vector<ControllerView> cs;
     std::array<SlotView, kSlots> sv = {};
+    PollXInput();  // before the driver's side: MatchPlayers relies on that order
     bool running = g_driver.Snapshot(&rv, &cs, &sv);
     g_ui.connected = cs.size();
     if (running) RememberControllers(cs, sv);
-    PollXInput();
     MatchPlayers(sv, running);
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -2973,13 +3513,17 @@ void DrawUi() {
     ImGui::BeginChild("controllers", ImVec2(0, bodyH));
     DrawControllers(cs, running);
     ImGui::EndChild();
-    // The bottom row: Show log and the log's newest line from the left; Close
-    // to tray and Theme at the right, which the line stops short of.
+    // The bottom row: Show log and the log's newest line from the left; Fix
+    // doubled controllers, Close to tray and Theme at the right, which the line
+    // stops short of.
     const ImGuiStyle& style = ImGui::GetStyle();
     const std::string themeLabel = std::string("Theme: ") + kThemes[g_theme].name + "###theme";
     const float themeW = ImGui::CalcTextSize(themeLabel.c_str(), nullptr, true).x + style.FramePadding.x * 2;
-    const float trayW = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize("Close to tray").x;
-    const float rightX = ImGui::GetWindowWidth() - style.WindowPadding.x - themeW - style.ItemSpacing.x - trayW;
+    auto tickW = [&](const char* label) {
+        return ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(label).x + style.ItemSpacing.x;
+    };
+    const float rightX = ImGui::GetWindowWidth() - style.WindowPadding.x - themeW - tickW("Close to tray") -
+                         tickW("Fix doubled controllers");
     if (ImGui::Button(g_ui.logOpen ? "Hide log" : "Show log")) g_ui.logOpen = !g_ui.logOpen;
     if (!g_ui.log.empty()) {  // without the indent it has in the log
         const std::string& line = g_ui.log.back();
@@ -2994,6 +3538,20 @@ void DrawUi() {
     }
     ImGui::SameLine();
     ImGui::SetCursorPosX(rightX);
+    if (ImGui::Checkbox("Fix doubled controllers", &g_config.fixDoubled)) {
+        SaveConfig();
+        FixDoubled();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("On: games such as Stardew Valley list each controller once instead of twice. This sets\n"
+                          "SDL_JOYSTICK_WGI=0 for your Windows account, and it stays set while Oxide is closed.\n"
+                          "Off: Oxide removes it again.\n"
+                          "After a change, restart Steam (quit it from its tray icon) and any open game.%s",
+                          sdlgames::Read() == sdlgames::Value::kOther
+                              ? "\n\nNot in use now: your account already has its own SDL_JOYSTICK_WGI, which Oxide\n"
+                                "leaves as it is."
+                              : "");
+    ImGui::SameLine();
     if (ImGui::Checkbox("Close to tray", &g_config.closeToTray)) SaveConfig();
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("On: closing this window only hides it, and the controllers keep working. Oxide's icon beside\n"
@@ -3579,6 +4137,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     printf("gipui: elevated=%s\n", gip::IsElevated() ? "yes" : "no");
     KeepProcessResponsive();  // it drives the controllers even when minimized
     LoadConfig();
+    FixDoubled();
     g_watch.Start([](bool desktop) { g_driver.Post([desktop](Radio& r) { r.SetDesktop(desktop); }); });
 
     ImGui_ImplWin32_EnableDpiAwareness();
@@ -3618,6 +4177,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_main.ctx = CreateUiContext(hwnd);
 
     g_adapter.Start();
+    AskForGuard();
 
     bool done = false;
     while (!done) {
@@ -3628,6 +4188,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             if (msg.message == WM_QUIT) done = true;
         }
         if (done) break;
+        TakeOverStep();
         g_log.Take(&g_ui.log, &g_ui.logSeen);
         if (g_ui.log.size() > 5000) g_ui.log.erase(g_ui.log.begin(), g_ui.log.begin() + long(g_ui.log.size() - 5000));
 

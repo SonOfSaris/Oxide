@@ -20,8 +20,11 @@
 #include "../common/gip.h"
 #include "../gipbind/run.h"
 #include "auth.h"
+#include "battery.h"
 #include "loopback.h"
 #include "paddevice.h"
+#include "players.h"
+#include "telemetry.h"
 
 #include <bcrypt.h>
 #include <objbase.h>
@@ -254,7 +257,13 @@ constexpr uint32_t kGipAudioIntervalMs = 8;
 constexpr uint8_t kJackTestVolume = 30;
 // Extended command subcommands (xone's gip_extended_command). The reply
 // repeats the subcommand, then a status byte (0 = OK), then the data.
-constexpr uint8_t kGipExtCapabilities = 0x00, kGipExtSerialNumber = 0x04;
+constexpr uint8_t kGipExtCapabilities = 0x00, kGipExtTelemetry = 0x01, kGipExtSerialNumber = 0x04;
+// When to ask for telemetry: first once it has settled, then a minute later,
+// then every 5 minutes, and at once when the battery level changes.
+constexpr ULONGLONG kTelemetryFirstMs = 3000, kTelemetrySecondMs = 60 * 1000, kTelemetryMs = 5 * 60 * 1000;
+// While someone watches it live (WatchTelemetry): a second after the last
+// question, or after 3 if that one was not answered.
+constexpr ULONGLONG kTelemetryLiveMs = 1000, kTelemetryLostMs = 3000;
 constexpr uint8_t kGipOptAcknowledge = 0x10, kGipOptInternal = 0x20, kGipOptChunkStart = 0x40, kGipOptChunk = 0x80;
 constexpr uint8_t kGipPowerOn = 0x00, kGipPowerSleep = 0x01, kGipPowerFull = 0x03, kGipPowerOff = 0x04;
 constexpr uint8_t kGipLedOn = 0x01;
@@ -1243,6 +1252,20 @@ struct Client {
     // Stage 4: the virtual slot whose pad this controller feeds, or -1
     int slot = -1;
     LONGLONG lastRumbleQpc = 0;  // xone sends rumble at most every 10 ms (a firmware bug)
+    double rumble = 0;           // how hard the motors were last told to work, 0-1 (for battery.h)
+    int led = -1;                // the guide button LED's brightness as last sent, -1 before
+    // Telemetry (telemetry.h): whether it has none to give, when to ask next
+    // (0 before the first time), how often it was asked without an answer, and
+    // what it last said.
+    bool telemetryOff = false, telemetryTold = false;
+    ULONGLONG telemetryAt = 0;
+    int telemetryAsked = 0;
+    telemetry::Records telemetry;
+    // When it was last asked, until when it is watched live, whether the next
+    // answer is one for the log, and what was pressed since the last one.
+    ULONGLONG telemetryAskedAt = 0, telemetryLiveUntil = 0;
+    bool telemetryKeep = false;
+    telemetry::Moved moved;
     // Idle power-off (IdleCheck): when it was last used, the input then, when
     // it was last kept awake, and whether it has been turned off for idling.
     ULONGLONG activeAt = 0, keptAwakeAt = 0;
@@ -1264,6 +1287,7 @@ struct Client {
 struct ControllerSettings {
     std::string name;            // a nickname; empty shows the model
     bool rumble = true;          // pass game rumble on to the controller
+    bool rechargeable = false;   // its AAs are rechargeable (NiMH): see BatteryLevel
     bool ledFollowsBattery = true;  // the guide button LED shows the battery level (LedBrightness)
     uint8_t ledBrightness = 20;     // guide button LED, 0-50, when it doesn't (xone's default is 20)
     // Deadzones, in percent of full travel, applied before games see the
@@ -1380,6 +1404,17 @@ struct SendInputPointer : PointerOutput {
     static int64_t AbsoluteCoord(int pixel, int size) { return (int64_t(pixel) * 65536 + 32768) / size; }
 };
 
+// The battery level a GIP status byte means: 0 critical, 1 low, 2 medium, 3
+// full. The controller goes by the voltage of ordinary 1.5 V AAs. Rechargeable
+// ones (NiMH, such as eneloop) have about 1.2 V, so at best they report medium,
+// and a controller can't tell which kind it has. With `rechargeable` set, or
+// `learned` by its battery profile (battery.h), medium is taken as full. A
+// battery kit is not affected.
+inline int BatteryLevel(const ControllerSettings& s, int status, bool learned = false) {
+    const int level = status & 3, type = (status >> 2) & 3;
+    return (s.rechargeable || learned) && type == 1 && level == 2 ? 3 : level;
+}
+
 // The guide button LED's brightness for each battery level (critical, low,
 // medium, full), doubling each step so that each looks different. Medium is
 // xone's 20.
@@ -1389,11 +1424,11 @@ constexpr uint8_t kBatteryLed[4] = {5, 10, 20, 40};
 // this GIP status byte (-1 before the first one). Following the battery, it
 // uses the level, full with no batteries (powered by its cable) and medium
 // until the first report.
-inline uint8_t LedBrightness(const ControllerSettings& s, int status) {
+inline uint8_t LedBrightness(const ControllerSettings& s, int status, bool learned = false) {
     if (!s.ledFollowsBattery) return s.ledBrightness;
     if (status < 0) return kBatteryLed[2];
     if (((status >> 2) & 3) == 0) return kBatteryLed[3];
-    return kBatteryLed[status & 3];
+    return kBatteryLed[BatteryLevel(s, status, learned)];
 }
 
 // A radial stick deadzone: nothing within `inner` percent of the centre, full
@@ -1438,17 +1473,21 @@ void ApplyDeadzones(uint8_t* r, const ControllerSettings& s) {
 }
 
 // A virtual slot: one of Windows' built-in virtual Xbox controllers, fed by the
-// controller assigned to it. Pads are created in slot order, so the slots map
-// onto XInput's player order as long as nothing else holds an XInput slot.
+// controller assigned to it. Slot N's pad is XInput player N, whichever
+// controller connects first, unless another controller has that number already
+// (see FollowPads).
 constexpr int kSlots = 4;
 struct Slot {
     bool assigned = false;
     Mac addr = {};         // the controller assigned to this slot
     bool reserve = false;  // keep the pad (neutral) while that controller is away
     void* pad = nullptr;
+    bool wantPad = false;  // it should get a pad: FollowPads makes it
+    int player = -1;       // the pad's XInput player, 0-3; -1 while not known
     uint8_t wcid = 0;  // the connected controller feeding it, 0 if none
     int reportsSent = 0, reportsFailed = 0;
     uint8_t lastReport[14] = {};  // what the pad was last sent, as a GIP report (all zero is neutral)
+    ULONGLONG changedAt = 0;      // when that last changed (GetTickCount64)
 };
 
 // What the UI shows, copied out under the driver's lock.
@@ -1458,6 +1497,9 @@ struct ControllerView {
     uint16_t vid = 0, pid = 0, fw[4] = {}, hw[4] = {};
     bool identified = false;
     int status = -1;  // the GIP status byte (battery), -1 if none yet
+    battery::Estimate battery;  // what its profile makes of it
+    telemetry::Records telemetry;  // its lifetime counters as last told, empty before
+    bool telemetryOff = false;     // it has none to give
     uint8_t input[14] = {};
     bool guide = false, haveInput = false;
     int inputs = 0, slot = -1;
@@ -1474,6 +1516,8 @@ struct SlotView {
     uint8_t wcid = 0;
     int reportsSent = 0, reportsFailed = 0;
     uint8_t sent[14] = {};  // the report the pad was last sent
+    ULONGLONG sentAt = 0;   // when that last changed (GetTickCount64)
+    bool shown = false;     // XInput has shown the pad (or was given up on), so it can be looked for there
 };
 // The channel where a controller last connected, kept for the next start in
 // %ProgramData%\XboxControllerCustom\radio-channel.txt (gipui and gipdongle
@@ -1485,6 +1529,19 @@ inline std::wstring ChannelFile() {
     std::wstring dir = std::wstring(base) + L"\\XboxControllerCustom";
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir + L"\\radio-channel.txt";
+}
+
+// How long every controller was in use at each battery level (battery.h),
+// beside it. gipui and gipdongle share this one too.
+inline std::wstring BatteryLogFile() {
+    const std::wstring channel = ChannelFile();
+    return channel.substr(0, channel.rfind(L'\\') + 1) + L"battery-log.csv";
+}
+
+// What the controllers give as telemetry (telemetry.h), beside those.
+inline std::wstring TelemetryLogFile() {
+    const std::wstring channel = ChannelFile();
+    return channel.substr(0, channel.rfind(L'\\') + 1) + L"telemetry-log.csv";
 }
 
 inline int LoadSavedChannel() {
@@ -1622,6 +1679,7 @@ public:
                 slots_[size_t(i)].wcid = 0;
                 RemoveSlotPad(i);
             }
+            DropPlaceholders();
             bridge_ = false;
             printf("  %s virtual pads OFF\n", Now().c_str());
         }
@@ -1704,6 +1762,9 @@ public:
             memcpy(v.hw, c.hw, sizeof v.hw);
             v.identified = c.identified;
             v.status = c.lastStatus;
+            v.battery = batteries_.Get(c.addr);
+            v.telemetry = c.telemetry;
+            v.telemetryOff = c.telemetryOff;
             memcpy(v.input, c.input, sizeof v.input);
             v.guide = c.guide;
             v.haveInput = c.inputs > 0;
@@ -1732,6 +1793,8 @@ public:
             v.reportsSent = s.reportsSent;
             v.reportsFailed = s.reportsFailed;
             memcpy(v.sent, s.lastReport, sizeof v.sent);
+            v.sentAt = s.changedAt;
+            v.shown = s.pad && (s.player >= 0 || unnumbered_);
         }
     }
 
@@ -1783,10 +1846,12 @@ public:
                     kv.second.activeAt = GetTickCount64();
                     kv.second.idleOff = false;
                 }
-        if (s.ledBrightness == old.ledBrightness && s.ledFollowsBattery == old.ledFollowsBattery) return;
+        if (s.ledBrightness == old.ledBrightness && s.ledFollowsBattery == old.ledFollowsBattery &&
+            s.rechargeable == old.rechargeable)
+            return;
         for (auto& kv : clients_)  // apply the LED now to a connected controller
             if (kv.second.addr == addr && kv.second.identified)
-                SendLed(kv.first, kv.second, LedBrightness(s, kv.second.lastStatus));
+                SendLed(kv.first, kv.second, BatteryLed(kv.second));
     }
 
     const std::map<Mac, ControllerSettings>& AllSettings() const { return settings_; }
@@ -1835,16 +1900,8 @@ public:
             const bool kept = s.assigned && s.reserve;
             if (s.wcid) {  // a controller feeds it: it needs a pad, sent its latest input now
                 EnsurePad(i);
-                auto it = clients_.find(s.wcid);
-                if (s.pad && it != clients_.end()) {
-                    memset(s.lastReport, 0, sizeof s.lastReport);
-                    if (it->second.inputs) {
-                        memcpy(s.lastReport, it->second.input, sizeof s.lastReport);
-                        ApplyDeadzones(s.lastReport, SettingsFor(it->second.addr));
-                    }
-                    SendToPad(s);
-                }
-            } else if (s.pad && !kept) {
+                SendLatest(s);
+            } else if (!kept) {
                 RemoveSlotPad(i);
             } else if (s.pad) {  // kept for a controller that is away: neutral
                 memset(s.lastReport, 0, sizeof s.lastReport);
@@ -1867,14 +1924,20 @@ public:
             RemoveSlotPad(slot);
     }
 
-    // Removes every pad and creates them again in slot order, so XInput's player
-    // order matches the slots.
-    void RebuildPads() {
+    // Removes every pad and creates them again, so that each gets its slot's
+    // player number if another controller had that number before. `automatic`:
+    // CheckPlayers found a slot on the wrong number; otherwise Rebuild was
+    // pressed, which also lets CheckPlayers try again.
+    void RebuildPads(bool automatic = false) {
         if (!bridge_ || padDevice_ == PadDevice::kFreeing) return;  // freeing ends with a rebuild
-        padFreeTried_ = false;
+        if (!automatic) {
+            padFreeTried_ = false;
+            autoRebuilds_ = 0;
+            toldTaken_ = toldGaveUp_ = false;
+        }
+        printf("  %s creating the virtual pads again, in slot order\n", Now().c_str());
         for (int i = 0; i < kSlots; ++i) RemoveSlotPad(i);
         CreateWantedPads();
-        printf("  %s virtual pads rebuilt in slot order\n", Now().c_str());
     }
 
     // Applied when the driver starts, before any controller connects.
@@ -1886,11 +1949,36 @@ public:
         }
     }
     void LoadSettings(const std::map<Mac, ControllerSettings>& s) { settings_ = s; }
+    // Learns from the battery log, and goes on writing it.
+    void OpenBatteryLog(const std::wstring& path) { batteries_.Open(path); }
+    void OpenTelemetryLog(const std::wstring& path) { telemetryLog_.Open(path); }
+    // Keeps a controller's telemetry fresh for the next 3 s. Called again and
+    // again while it is on show.
+    void WatchTelemetry(const Mac& addr) {
+        for (auto& kv : clients_)
+            if (kv.second.addr == addr) kv.second.telemetryLiveUntil = GetTickCount64() + 3000;
+    }
+
+    // The user says a connected controller's batteries are new, or fully charged.
+    void NewBatteries(const Mac& addr) {
+        batteries_.New(addr, GetTickCount64());
+        printf("  %s BATTERY of %s: new or fully charged, says the user\n", Now().c_str(), MacText(addr.data()).c_str());
+        for (auto& kv : clients_)
+            if (kv.second.addr == addr) FollowBatteryLed(kv.first, kv.second);
+    }
     std::array<Slot, kSlots> Slots() const { return slots_; }
 
     bool RumblePending() const {
         std::lock_guard<std::mutex> lock(g_rumbleMu);
         return !g_rumble.empty();
+    }
+
+    // Pads are being made: the loop comes round often, so that each gets its
+    // player number, and the next one its turn, at once.
+    bool PadsPending() const {
+        bool pending = numbering_ || !placeholders_.empty();
+        for (const Slot& s : slots_) pending = pending || s.wantPad;
+        return pending;
     }
 
     // The jack's audio needs the loop to come round every few milliseconds.
@@ -1938,6 +2026,14 @@ public:
             RumbleStep(kv.first, kv.second, now);
             IdleCheck(kv.first, kv.second, now);
             DesktopPointer(kv.second, nowQpc);
+            batteries_.Load(kv.second.addr, kv.second.rumble, JackPlays(kv.second),
+                            SettingsFor(kv.second.addr).rechargeable, now);
+            AskTelemetry(kv.first, kv.second, now);
+        }
+        if (batteries_.WriteFailed() && !batteryLogFailed_) {
+            batteryLogFailed_ = true;
+            printf("  %s BATTERY: the battery log can't be written, so what is learned now is lost at the end\n",
+                   Now().c_str());
         }
         if (jackTest_ || headphones_ || AudioActive()) JackTick();
         if (pairing_ && now >= pairingEnds_) TogglePairing(false);
@@ -1946,6 +2042,7 @@ public:
             if (!WriteBeacon(pairing_)) printf("  %s beacon for channel %u FAILED: %s\n", Now().c_str(), channels_[current_].index, Err().c_str());
         }
         FollowPadDevice();
+        FollowPads();
         NonsenseCheck(now);
         HearingCheck(now);
     }
@@ -2216,6 +2313,7 @@ public:
         }
         for (auto it = clients_.begin(); it != clients_.end();) RemoveClient((it++)->first);
         for (int i = 0; i < kSlots; ++i) RemoveSlotPad(i);  // reserved pads too
+        DropPlaceholders();
         TogglePairing(false);
         d_.SetLed(kLedOff);
         if (stopMac) StopMac();
@@ -2786,6 +2884,7 @@ private:
         printf("  %s client %s (wcid %u) removed\n", Now().c_str(), MacText(it->second.addr.data()).c_str(), wcid);
         DesktopButtons(it->second, false);  // any button it holds down on the desktop is let go
         DetachClient(wcid, it->second);
+        batteries_.Left(it->second.addr, GetTickCount64());
         clients_.erase(it);
         static const uint8_t kZero[32] = {};
         const uint8_t data[4] = {uint8_t(wcid - 1), 0, 0, 0};
@@ -3203,6 +3302,7 @@ private:
             case kGipVirtualKey:
                 if (len >= 2) {
                     c.guide = d[0] != 0;
+                    c.moved.guide = c.moved.guide || c.guide;
                     Used(c);
                     printf("  %s XBOX BUTTON %s (key 0x%02X)\n", Now().c_str(), d[0] ? "down" : "up", d[1]);
                 }
@@ -3703,7 +3803,12 @@ private:
             printf("  %s GIP STATUS: controller disconnecting\n", Now().c_str());
             return;
         }
-        if (s == c.lastStatus) return;
+        batteries_.Status(c.addr, s, SettingsFor(c.addr).rechargeable, GetTickCount64());
+        if (s == c.lastStatus) {
+            FollowBatteryLed(wcid, c);  // it may have learned meanwhile that medium is full
+            return;
+        }
+        if (c.telemetryAt) c.telemetryAt = GetTickCount64();  // to see what else changed with it
         c.lastStatus = s;
         static const char* kType[] = {"none", "AA batteries", "battery kit", "unknown"};
         static const char* kLevel[] = {"critical", "low", "medium", "full"};
@@ -3711,7 +3816,7 @@ private:
                kLevel[s & 3]);
         const ControllerSettings& set = SettingsFor(c.addr);
         if (c.identified && set.ledFollowsBattery) {
-            const uint8_t led = LedBrightness(set, s);
+            const uint8_t led = BatteryLed(c);
             bool ok = SendLed(wcid, c, led);
             printf("  %s -> Xbox button light %u, for the battery: %s\n", Now().c_str(), led, ok ? "sent" : Err().c_str());
         }
@@ -3726,7 +3831,7 @@ private:
         PrintIdentify(d, len);
         const uint8_t on = kGipPowerOn;
         bool ok = SendGip(wcid, c, kGipPower, kGipOptInternal, &on, 1) &&
-                  SendLed(wcid, c, LedBrightness(SettingsFor(c.addr), c.lastStatus)) && SendRumble(wcid, c, 0, 0, 0, 0);
+                  SendLed(wcid, c, BatteryLed(c)) && SendRumble(wcid, c, 0, 0, 0, 0);
         printf("  %s -> power on, guide LED on, rumble stop: %s\n", Now().c_str(), ok ? "sent" : Err().c_str());
         // What else it will tell us: its extended capabilities and its serial
         // number (xone asks for the serial number). Both replies are logged whole.
@@ -3757,6 +3862,9 @@ private:
         if (len < 2) return;
         static const char* kStatus[] = {"ok", "not supported", "not ready", "access denied", "failed"};
         const char* status = d[1] < 5 ? kStatus[d[1]] : "?";
+        if (d[0] == kGipExtTelemetry) return HandleTelemetry(wcid, c, d[1], status, d + 2, len - 2);
+        // Which commands it has: bit n of the data is command n.
+        if (d[0] == kGipExtCapabilities && d[1] == 0 && len > 2 && !(d[2] & (1 << kGipExtTelemetry))) c.telemetryOff = true;
         printf("  %s GIP EXTENDED reply from wcid %u: subcommand 0x%02X, %s, %u bytes: %s\n", Now().c_str(), wcid, d[0],
                status, len - 2, Hex(d + 2, len - 2 > 64 ? 64 : len - 2).c_str());
         if (d[0] == kGipExtSerialNumber && d[1] == 0) {
@@ -3768,8 +3876,86 @@ private:
         }
     }
 
+    // Asks for its telemetry when that is due. Not while something long is on
+    // its way from it, such as the security handshake: there is one buffer.
+    void AskTelemetry(uint8_t wcid, Client& c, ULONGLONG now) {
+        if (!c.identified || c.telemetryOff) return;
+        if (!c.telemetryAt) c.telemetryAt = now + kTelemetryFirstMs;
+        const bool due = now >= c.telemetryAt, lost = now >= c.telemetryAskedAt + kTelemetryLostMs;
+        const bool live = c.telemetryTold && now < c.telemetryLiveUntil &&
+                          (c.telemetryAsked ? lost : now >= c.telemetryAskedAt + kTelemetryLiveMs);
+        if (!due && !live) return;
+        if (c.chunkActive && !(c.chunkCmd == kGipExtended && lost)) return;  // an answer that broke off blocks nothing
+        if (c.auth && c.auth->state() != gipauth::Handshake::State::kDone &&
+            c.auth->state() != gipauth::Handshake::State::kFailed)
+            return;
+        if (!c.telemetryTold && c.telemetryAsked >= 3) {
+            c.telemetryOff = true;
+            printf("  %s TELEMETRY: wcid %u does not answer, so it is not asked again\n", Now().c_str(), wcid);
+            return;
+        }
+        const uint8_t ask = kGipExtTelemetry;
+        SendGip(wcid, c, kGipExtended, kGipOptInternal, &ask, 1);
+        ++c.telemetryAsked;
+        c.telemetryAskedAt = now;
+        if (!due) return;
+        c.telemetryKeep = true;
+        c.telemetryAt = now + (c.telemetryTold ? kTelemetryMs : kTelemetrySecondMs);
+    }
+
+    // Its telemetry: logged whole, and printed when a value is new or changed.
+    // While it is watched live, only what changed is logged in between, with
+    // what was pressed and moved meanwhile.
+    void HandleTelemetry(uint8_t wcid, Client& c, uint8_t result, const char* status, const uint8_t* d, uint32_t len) {
+        c.telemetryAsked = 0;
+        if (result != 0) {
+            if (result != 2) c.telemetryOff = true;  // "not ready" may be ready next time
+            printf("  %s TELEMETRY from wcid %u: %s\n", Now().c_str(), wcid, status);
+            return;
+        }
+        telemetry::Records now;
+        std::string text;
+        if (telemetry::Parse(d, len, &now)) text = telemetry::Text(now);
+        else text = "raw " + Hex(d, len);  // not as documented: keep every byte
+        const telemetry::Records changed = telemetry::Changed(c.telemetry, now);
+        const bool keep = c.telemetryKeep || !c.telemetryTold;
+        c.telemetryKeep = false;
+        if (keep) telemetryLog_.Write(c.addr, c.lastStatus, c.rumble, text);
+        else if (!changed.empty())
+            telemetryLog_.Write(c.addr, c.lastStatus, c.rumble, "live " + telemetry::Text(changed) + " | " + c.moved.Text());
+        c.moved = telemetry::Moved{};
+        if (telemetryLog_.WriteFailed() && !telemetryLogFailed_) {
+            telemetryLogFailed_ = true;
+            printf("  %s TELEMETRY: its log can't be written\n", Now().c_str());
+        }
+        if (!c.telemetryTold || (keep && text.compare(0, 4, "raw ") == 0))
+            printf("  %s TELEMETRY from wcid %u, %zu values: %s\n", Now().c_str(), wcid, now.size(), text.c_str());
+        else if (keep && !changed.empty())
+            printf("  %s TELEMETRY from wcid %u, changed: %s\n", Now().c_str(), wcid, telemetry::Text(changed).c_str());
+        c.telemetryTold = true;
+        c.telemetry = now;
+    }
+
+    // The brightness for this controller's guide button LED now.
+    uint8_t BatteryLed(const Client& c) {
+        return LedBrightness(SettingsFor(c.addr), c.lastStatus, batteries_.Rechargeable(c.addr));
+    }
+    // Sends it if it has changed while the status byte has not.
+    void FollowBatteryLed(uint8_t wcid, Client& c) {
+        if (c.identified && SettingsFor(c.addr).ledFollowsBattery && c.led >= 0 && BatteryLed(c) != c.led)
+            SendLed(wcid, c, BatteryLed(c));
+    }
+
+    // Is its headset jack playing?
+    static bool JackPlays(const Client& c) {
+        for (const auto& sub : c.subs)
+            if (sub.second.audio == SubDevice::Audio::kStreaming) return true;
+        return false;
+    }
+
     // Guide button LED: mode on, brightness 0-50.
     bool SendLed(uint8_t wcid, Client& c, uint8_t brightness) {
+        c.led = brightness;
         const uint8_t led[3] = {0x00, kGipLedOn, brightness};
         return SendGip(wcid, c, kGipLed, kGipOptInternal, led, sizeof led);
     }
@@ -3814,7 +4000,7 @@ private:
         c.slot = -1;
         if (s.wcid != wcid) return;
         s.wcid = 0;
-        if (s.reserve && s.pad) {
+        if (s.reserve && (s.pad || s.wantPad)) {
             memset(s.lastReport, 0, sizeof s.lastReport);
             SendToPad(s);
         } else {
@@ -3835,8 +4021,10 @@ private:
         RemoveSlotPad(slot);
     }
 
-    // A pad for every slot that has a controller, or is kept for one.
+    // A pad for every slot that has a controller, or is kept for one. Each
+    // gets a fresh chance at its player number.
     void CreateWantedPads() {
+        unnumbered_ = false;
         for (int i = 0; i < kSlots; ++i) {
             const Slot& s = slots_[size_t(i)];
             if (s.wcid || (s.assigned && s.reserve)) EnsurePad(i);
@@ -3888,6 +4076,7 @@ private:
         printf("  %s VIRTUAL PADS: a program still holds an old virtual pad, which hides the new ones from many "
                "games. Freeing it; the pads come back in a few seconds...\n", Now().c_str());
         for (int i = 0; i < kSlots; ++i) RemoveSlotPad(i);
+        DropPlaceholders();
         padCheckWanted_ = false;
         padFreeTried_ = true;
         padDevice_ = PadDevice::kFreeing;
@@ -3902,13 +4091,251 @@ private:
         });
     }
 
-    // One of Windows' built-in virtual Xbox controllers for the slot.
+    // Asks for the slot's virtual pad, if it has none. FollowPads makes it.
     void EnsurePad(int slot) {
         Slot& s = slots_[size_t(slot)];
         if (s.pad || !bridge_ || padDevice_ == PadDevice::kFreeing) return;
-        bool first = true;
-        for (const Slot& other : slots_) first = first && !other.pad;
-        printf("  %s creating the virtual pad for slot %d...\n", Now().c_str(), slot + 1);
+        if (!AnyPad()) unnumbered_ = false;  // a fresh start: try again
+        s.wantPad = true;
+    }
+
+    bool AnyPad() const {
+        bool any = !placeholders_.empty();
+        for (const Slot& s : slots_) any = any || s.pad;
+        return any;
+    }
+
+    // Makes the pads that are asked for, so that slot N's is XInput player N
+    // whichever controller connects first.
+    //
+    // Windows gives a new pad the lowest free player number, and the pad keeps
+    // that number for as long as it exists. So slot 2's pad needs player 1 to
+    // be taken when it is made: by slot 1's pad, or, if slot 1 has none, by a
+    // placeholder, a pad nobody feeds, which is removed again once slot 2's
+    // has its number. Player 1 is then free for slot 1's controller. If that
+    // one connects meanwhile, it gets the placeholder as its pad.
+    //
+    // The pads are made one at a time, each once XInput shows the one before.
+    // Looking can block while pads come and go, so that happens on another
+    // thread, and this thread never waits for it. If XInput doesn't show a pad
+    // (see FollowPadDevice), the rest are made without waiting.
+    void FollowPads() {
+        const ULONGLONG now = GetTickCount64();
+        bool looked = false;
+        players::Seen seen;
+        unsigned inUse = 0;
+        if (playersTask_.valid()) {
+            if (playersTask_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                seen = playersTask_.get();
+                inUse = seen.inUse;
+                looked = true;
+            } else if (now - lookedAt_ < kPlayerMs) {
+                return;
+            } else if (PadsPending() && !unnumbered_) {
+                printf("  %s XInput does not answer: making the virtual pads without their player numbers\n",
+                       Now().c_str());
+                unnumbered_ = true;
+            }
+        }
+        if (!bridge_ || padDevice_ == PadDevice::kFreeing) return;
+        int slot = 0;
+        while (slot < kSlots && !slots_[size_t(slot)].wantPad) ++slot;
+        if (unnumbered_ || padDevice_ == PadDevice::kBlocked) {
+            DropPlaceholders();
+            for (; slot < kSlots; ++slot)
+                if (slots_[size_t(slot)].wantPad) MakeSlotPad(slot);
+            WatchPlayers(looked, seen, now);
+            return;
+        }
+        if (!numbering_ && slot == kSlots) {
+            DropPlaceholders();
+            WatchPlayers(looked, seen, now);
+            return;
+        }
+        if (!looked) {
+            lookedAt_ = now;
+            playersTask_ = std::async(std::launch::async, players::Look);
+            return;
+        }
+        if (numbering_) {  // has the pad just made shown up?
+            playersBefore_ &= inUse;  // another controller may have left meanwhile
+            const unsigned fresh = inUse & ~playersBefore_;
+            if (fresh) {
+                int player = 0;
+                while (!(fresh >> player & 1)) ++player;
+                SetPlayer(numbering_, player);
+                numbering_ = nullptr;
+            } else if (now >= settleBy_) {
+                printf("  %s XInput does not show the new virtual pad: making the rest without player numbers\n",
+                       Now().c_str());
+                unnumbered_ = true;
+            }
+            return;
+        }
+        leaving_ &= inUse;  // pads just removed still hold their numbers for a moment
+        if (leaving_ && now < settleBy_) return;
+        leaving_ = 0;
+        for (size_t i = 0; i < placeholders_.size(); ++i)
+            if (placeholders_[i].player == slot) {
+                Slot& s = slots_[size_t(slot)];
+                s.pad = placeholders_[i].pad;
+                s.player = slot;
+                placeholders_.erase(placeholders_.begin() + ptrdiff_t(i));
+                SlotPadReady(slot);
+                printf("  %s slot %d takes over the placeholder: XInput player %d\n", Now().c_str(), slot + 1, slot + 1);
+                return;
+            }
+        const unsigned lower = (1u << slot) - 1;
+        void* made = nullptr;
+        if ((inUse & lower) != lower && placeholders_.size() < kSlots - 1) {
+            printf("  %s a placeholder takes a lower player number, so that slot %d's pad gets its own...\n",
+                   Now().c_str(), slot + 1);
+            made = MakePad("the placeholder");
+            if (made)
+                placeholders_.push_back({made, -1});
+            else
+                unnumbered_ = true;
+        } else {
+            made = MakeSlotPad(slot);
+        }
+        if (made && inUse != players::kAll) {  // with every number taken, it gets none
+            numbering_ = made;
+            playersBefore_ = inUse;
+            settleBy_ = GetTickCount64() + kPlayerMs;
+        }
+    }
+
+    // Once every pad is made: every second, which XInput player each slot's pad
+    // really is, from its input, as the window's "Games see XInput player N"
+    // works it out. When a slot is found on another's number, the pads are made
+    // again in slot order, as Rebuild does, and the log says what was seen.
+    // A safety net: the numbering has never been seen to go wrong. The swapped
+    // numbers reported on 2026-12-21 were most likely the window's mistake: it
+    // took a stale XInput state for proof (players::kSettleMs).
+    void WatchPlayers(bool looked, const players::Seen& seen, ULONGLONG now) {
+        if (PadsPending() || !AnyPad()) return;
+        if (looked) {
+            CheckPlayers(seen, now);
+        } else if (now >= checkAt_ && !playersTask_.valid()) {
+            lookedAt_ = now;
+            playersTask_ = std::async(std::launch::async, players::Look);
+        }
+    }
+
+    void CheckPlayers(const players::Seen& seen, ULONGLONG now) {
+        checkAt_ = now + kCheckMs;
+        // Which player each slot's pad is: the only one showing exactly what it
+        // was sent, and had been sent for a while when XInput was read. Pads
+        // sending the same thing (both at rest, with deadzones) can't be told
+        // apart until one moves.
+        int as[kSlots];
+        bool unknown = false, all = true;
+        unsigned ours = 0;
+        for (int i = 0; i < kSlots; ++i) {
+            const Slot& s = slots_[size_t(i)];
+            as[i] = -1;
+            if (!s.pad) continue;
+            int matches = 0, found = -1;
+            const bool steady = s.changedAt + players::kSettleMs <= lookedAt_;
+            for (int p = 0; steady && p < int(XUSER_MAX_COUNT); ++p)
+                if ((seen.inUse >> p & 1) && players::Same(s.lastReport, seen.pad[p])) {
+                    found = p;
+                    ++matches;
+                }
+            if (matches == 1) {
+                as[i] = found;
+                ours |= 1u << found;
+                all = all && found == i;
+            } else {
+                unknown = true;
+            }
+        }
+        // Acting on a mistake would drop every controller in the middle of a
+        // game, so a slot only counts as wrong when it is seen so twice in a row.
+        int wrong = -1;
+        for (int i = 0; i < kSlots; ++i) {
+            if (as[i] >= 0 && as[i] != i && as[i] == checkedAs_[i] && wrong < 0) wrong = i;
+            checkedAs_[i] = as[i];
+        }
+        if (all && !unknown) {  // every pad seen, each on its own number
+            autoRebuilds_ = 0;
+            toldTaken_ = toldGaveUp_ = false;
+            return;
+        }
+        if (wrong < 0 || padDevice_ != PadDevice::kIdle) return;
+        const unsigned own = 1u << wrong;
+        if ((seen.inUse & own) && !(ours & own)) {  // its number is held by something that isn't ours
+            if (unknown) return;  // or by one of ours that can't be told yet
+            if (!toldTaken_)
+                printf("  %s PLAYERS: games see slot %d as XInput player %d: player %d belongs to something else, "
+                       "so making the pads again would not help\n",
+                       Now().c_str(), wrong + 1, as[wrong] + 1, wrong + 1);
+            toldTaken_ = true;
+            return;
+        }
+        if (autoRebuilds_ >= kAutoRebuilds) {
+            if (!toldGaveUp_)
+                printf("  %s PLAYERS: slot %d is still XInput player %d after making the pads again %d times; not "
+                       "trying again until they are right or Rebuild is pressed\n",
+                       Now().c_str(), wrong + 1, as[wrong] + 1, kAutoRebuilds);
+            toldGaveUp_ = true;
+            return;
+        }
+        ++autoRebuilds_;
+        ++autoRebuildsTotal_;
+        std::string seenText, others;
+        for (int i = 0; i < kSlots; ++i) {
+            const Slot& s = slots_[size_t(i)];
+            if (!s.pad) continue;
+            char b[96];
+            snprintf(b, sizeof b, "%sslot %d is %s (the driver had %s)", seenText.empty() ? "" : ", ", i + 1,
+                     as[i] < 0 ? "not known" : ("player " + std::to_string(as[i] + 1)).c_str(),
+                     s.player < 0 ? "no number" : ("player " + std::to_string(s.player + 1)).c_str());
+            seenText += b;
+        }
+        for (int p = 0; p < int(XUSER_MAX_COUNT); ++p)
+            if ((seen.inUse >> p & 1) && !(ours >> p & 1)) others += (others.empty() ? "" : ", ") + std::to_string(p + 1);
+        printf("  %s PLAYERS: games see %s%s%s. Making the pads again in slot order (%d of %d)\n", Now().c_str(),
+               seenText.c_str(), others.empty() ? "" : "; other players in use: ", others.c_str(), autoRebuilds_,
+               kAutoRebuilds);
+        RebuildPads(true);
+        for (int& a : checkedAs_) a = -1;
+    }
+
+    // The XInput player a pad turned out to be.
+    void SetPlayer(void* pad, int player) {
+        for (Placeholder& p : placeholders_)
+            if (p.pad == pad) p.player = player;
+        for (int i = 0; i < kSlots; ++i) {
+            if (slots_[size_t(i)].pad != pad) continue;
+            slots_[size_t(i)].player = player;
+            printf("  %s slot %d is XInput player %d%s\n", Now().c_str(), i + 1, player + 1,
+                   player == i ? "" : ": another controller had its number");
+        }
+    }
+
+    // Makes the slot's pad. It gets one try for each time it is asked for.
+    void* MakeSlotPad(int slot) {
+        Slot& s = slots_[size_t(slot)];
+        s.wantPad = false;
+        s.pad = MakePad(("the virtual pad for slot " + std::to_string(slot + 1)).c_str());
+        if (s.pad) SlotPadReady(slot);
+        return s.pad;
+    }
+
+    void SlotPadReady(int slot) {
+        Slot& s = slots_[size_t(slot)];
+        s.wantPad = false;
+        s.reportsSent = s.reportsFailed = 0;
+        ++padsCreated_;
+        SendLatest(s);
+    }
+
+    // One of Windows' built-in virtual Xbox controllers, connected; null if
+    // that failed.
+    void* MakePad(const char* what) {
+        const bool first = !AnyPad();
+        printf("  %s creating %s...\n", Now().c_str(), what);
         void* pad = nullptr;
         const ULONGLONG t0 = GetTickCount64();
         HRESULT hr;
@@ -3925,20 +4352,29 @@ private:
             hr = synth_.connect(pad);
         }
         if (FAILED(hr)) {
-            printf("  %s VIRTUAL PAD for slot %d FAILED: 0x%08lX %s\n", Now().c_str(), slot + 1,
-                   static_cast<unsigned long>(hr), gip::ErrorText(DWORD(hr)).c_str());
+            printf("  %s creating %s FAILED: 0x%08lX %s\n", Now().c_str(), what, static_cast<unsigned long>(hr),
+                   gip::ErrorText(DWORD(hr)).c_str());
             if (pad) {
                 PadCall call("RemoveController");
                 synth_.remove(pad);
             }
-            return;
+            return nullptr;
         }
-        s.pad = pad;
-        s.reportsSent = s.reportsFailed = 0;
-        ++padsCreated_;
-        printf("  %s VIRTUAL PAD for slot %d created and connected (%llu ms)\n", Now().c_str(), slot + 1,
-               GetTickCount64() - t0);
+        printf("  %s %s created and connected (%llu ms)\n", Now().c_str(), what, GetTickCount64() - t0);
         if (first) padCheckWanted_ = true;
+        return pad;
+    }
+
+    // Sends a slot's pad its controller's latest input, if it has both.
+    void SendLatest(Slot& s) {
+        auto it = clients_.find(s.wcid);
+        if (!s.pad || !s.wcid || it == clients_.end()) return;
+        memset(s.lastReport, 0, sizeof s.lastReport);
+        if (it->second.inputs) {
+            memcpy(s.lastReport, it->second.input, sizeof s.lastReport);
+            ApplyDeadzones(s.lastReport, SettingsFor(it->second.addr));
+        }
+        SendToPad(s);
     }
 
     // Sends a slot's pad its lastReport.
@@ -3950,36 +4386,70 @@ private:
             PadReport r(s.lastReport);
             hr = synth_.send(s.pad, 0, r.bytes, sizeof r.bytes);
         }
+        s.changedAt = GetTickCount64();
         if (SUCCEEDED(hr))
             ++s.reportsSent;
         else
             ++s.reportsFailed;
     }
 
+    // Takes the slot's pad away, or the wish for one. While a new pad waits for
+    // its number no pad may go, or the new one could take the number that
+    // frees, or take one after it was itself removed. So this one becomes a
+    // placeholder for that moment, and FollowPads then uses it or drops it.
     void RemoveSlotPad(int slot) {
         Slot& s = slots_[size_t(slot)];
+        s.wantPad = false;
         if (!s.pad) return;
+        printf("  %s slot %d: %d reports sent, %d failed\n", Now().c_str(), slot + 1, s.reportsSent, s.reportsFailed);
+        if (numbering_) {
+            memset(s.lastReport, 0, sizeof s.lastReport);
+            SendToPad(s);
+            placeholders_.push_back({s.pad, s.player});
+        } else {
+            RemovePad(s.pad, s.player, "the virtual pad for slot " + std::to_string(slot + 1));
+        }
+        s.pad = nullptr;
+        s.player = -1;
+        memset(s.lastReport, 0, sizeof s.lastReport);
+    }
+
+    void DropPlaceholders() {
+        numbering_ = nullptr;
+        for (const Placeholder& p : placeholders_) RemovePad(p.pad, p.player, "the placeholder");
+        placeholders_.clear();
+    }
+
+    void RemovePad(void* pad, int player, const std::string& what) {
         {
             std::lock_guard<std::mutex> lock(g_rumbleMu);
-            g_rumble.erase(s.pad);
+            g_rumble.erase(pad);
         }
-        printf("  %s removing the virtual pad for slot %d...\n", Now().c_str(), slot + 1);
+        printf("  %s removing %s...\n", Now().c_str(), what.c_str());
         const ULONGLONG t0 = GetTickCount64();
         {
             PadCall call("Disconnect");
-            synth_.disconnect(s.pad);
+            synth_.disconnect(pad);
         }
         {
             PadCall call("RemoveController");
-            synth_.remove(s.pad);
+            synth_.remove(pad);
         }
-        s.pad = nullptr;
-        memset(s.lastReport, 0, sizeof s.lastReport);
-        printf("  %s virtual pad for slot %d removed in %llu ms (%d reports sent, %d failed)\n", Now().c_str(), slot + 1,
-               GetTickCount64() - t0, s.reportsSent, s.reportsFailed);
+        printf("  %s %s removed in %llu ms\n", Now().c_str(), what.c_str(), GetTickCount64() - t0);
+        // The next pad waits until this one's number is free again. If that is
+        // not known, it can be any that none of our other pads has.
+        unsigned left = 1u << std::max(player, 0);
+        if (player < 0) {
+            left = players::kAll;
+            for (const Slot& s : slots_)
+                if (s.player >= 0) left &= ~(1u << s.player);
+        }
+        leaving_ |= left;
+        settleBy_ = GetTickCount64() + kPlayerMs;
     }
 
     bool SendRumble(uint8_t wcid, Client& c, uint8_t lt, uint8_t rt, uint8_t left, uint8_t right) {
+        c.rumble = (lt + rt + left + right) / 400.0;
         // xone: all four motors, magnitudes 0-100, duration 0xff and repeat 0xeb
         const uint8_t r[9] = {0x00, 0x0F, lt, rt, left, right, 0xff, 0x00, 0xeb};
         return SendGip(wcid, c, kGipRumble, 0, r, sizeof r);
@@ -4131,6 +4601,8 @@ private:
         Slot* s = c.slot >= 0 ? &slots_[size_t(c.slot)] : nullptr;
         if (s && s->pad) {  // Stage 4: the report goes to the slot's virtual pad, with the controller's deadzones
             LONGLONG before = QpcNow();
+            uint8_t was[sizeof s->lastReport];
+            memcpy(was, s->lastReport, sizeof was);
             memcpy(s->lastReport, d, sizeof s->lastReport);
             ApplyDeadzones(s->lastReport, SettingsFor(c.addr));
             HRESULT hr;
@@ -4139,6 +4611,7 @@ private:
                 PadReport r(s->lastReport);
                 hr = synth_.send(s->pad, 0, r.bytes, sizeof r.bytes);
             }
+            if (memcmp(was, s->lastReport, sizeof was) != 0) s->changedAt = GetTickCount64();
             LONGLONG after = QpcNow();
             if (SUCCEEDED(hr)) {
                 ++s->reportsSent;
@@ -4155,6 +4628,7 @@ private:
         uint16_t b = gip::Rd16(d), lt = gip::Rd16(d + 2), rt = gip::Rd16(d + 4);
         int16_t v[4];
         for (int i = 0; i < 4; ++i) v[i] = int16_t(gip::Rd16(d + 6 + 2 * i));
+        c.moved.Input(b, lt, rt, v);
         // idle power-off: does this count as use?
         bool used = b != c.activeButtons || abs(int(lt) - int(c.activeLt)) >= kIdleTriggerMove ||
                     abs(int(rt) - int(c.activeRt)) >= kIdleTriggerMove;
@@ -4240,7 +4714,33 @@ private:
     bool padCheckWanted_ = false, padFreeTried_ = false;
     std::future<paddevice::State> padTask_;
     std::array<Slot, kSlots> slots_ = {};
+    // FollowPads: each pad's XInput player number
+    static constexpr ULONGLONG kPlayerMs = 3000;  // the longest wait for XInput to show a change
+    struct Placeholder {
+        void* pad;
+        int player;  // -1 while not known
+    };
+    std::vector<Placeholder> placeholders_;
+    void* numbering_ = nullptr;   // the pad just made, until XInput shows it
+    unsigned playersBefore_ = 0;  // the players in use just before it was made, as bits
+    unsigned leaving_ = 0;        // the players whose pads were just removed
+    // CheckPlayers: when it looks next, the player each slot was seen as last
+    // time (-1: not known), and the rebuilds it did since the pads were last
+    // all right.
+    static constexpr ULONGLONG kCheckMs = 1000;
+    static constexpr int kAutoRebuilds = 2;
+    ULONGLONG checkAt_ = 0;
+    int checkedAs_[kSlots] = {-1, -1, -1, -1};
+    int autoRebuilds_ = 0, autoRebuildsTotal_ = 0;
+    bool toldTaken_ = false, toldGaveUp_ = false;
+    ULONGLONG settleBy_ = 0, lookedAt_ = 0;
+    bool unnumbered_ = false;     // XInput doesn't show our pads: don't wait for it
+    std::future<players::Seen> playersTask_;
     std::map<Mac, ControllerSettings> settings_;  // by radio address
+    battery::Book batteries_;
+    bool batteryLogFailed_ = false;
+    telemetry::Log telemetryLog_;
+    bool telemetryLogFailed_ = false;
     // desktop controls: on while gipui sees no game using the controllers
     bool desktop_ = false;
     std::unique_ptr<PointerOutput> pointer_ = std::make_unique<SendInputPointer>();
