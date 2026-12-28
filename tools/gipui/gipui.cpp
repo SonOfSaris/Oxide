@@ -2481,7 +2481,7 @@ void DrawHeadphoneSettings(const Mac& m, ControllerSettings& s, const Controller
         ApplySettings(m, s);
     }
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("The headset's volume with Windows' volume at 100%; Windows' volume keys turn it down from there");
+        ImGui::SetTooltip("The headset's volume with Windows' volume at 100%%; Windows' volume keys turn it down from there");
     ImGui::SetNextItemWidth(-1);
     if (ImGui::SliderInt("##sidetone", &side, 0, 100, "Sidetone %d")) {
         s.sidetone = uint8_t(side);
