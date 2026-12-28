@@ -1223,6 +1223,7 @@ struct Client {
     std::vector<uint8_t> out;
     uint8_t nextSeq = 1;  // our sequence numbers, never 0
     bool identified = false;
+    bool spoke = false;  // it has sent a GIP packet (see StalledCheck)
     // a chunked packet being received
     bool chunkActive = false;
     uint8_t chunkCmd = 0, chunkOpts = 0;
@@ -1635,6 +1636,8 @@ public:
         }
         bool restart = on && headphones_ && record != headphonesRecord_;
         headphones_ = on;
+        headphonesDevice_ = device;
+        headphonesCopy_ = copy;
         headphonesRecord_ = record;
         headphonesAutomatic_ = device.empty() && !record.empty();
         if (!on) {
@@ -1985,6 +1988,13 @@ public:
         }
     }
     void LoadSettings(const std::map<Mac, ControllerSettings>& s) { settings_ = s; }
+    // As they are now (with Slots), for a driver that starts again by itself.
+    const std::map<Mac, ControllerSettings>& Settings() const { return settings_; }
+    bool Headphones(std::wstring* device, bool* copy) const {
+        *device = headphonesDevice_;
+        *copy = headphonesCopy_;
+        return headphones_;
+    }
     // Learns from the battery log, and goes on writing it.
     void OpenBatteryLog(const std::wstring& path) { batteries_.Open(path); }
     void OpenTelemetryLog(const std::wstring& path) { telemetryLog_.Open(path); }
@@ -2079,6 +2089,7 @@ public:
         }
         FollowPadDevice();
         FollowPads();
+        StalledCheck(now);
         NonsenseCheck(now);
         HearingCheck(now);
     }
@@ -2087,6 +2098,55 @@ public:
     // controller can connect until the driver is started again, which resets
     // the chip (StartFirmware).
     bool RadioBroken() const { return radioBroken_; }
+
+    // True once a controller's connection has stalled in a way that only
+    // starting the driver again clears (StalledCheck).
+    bool RadioStalled() const { return radioStalled_; }
+    // Whether StalledCheck may ask for that; without it, it only drops the controller.
+    void AllowStallRestart(bool allow) { stallRestart_ = allow; }
+    // Whether any controller has sent a GIP packet since the start.
+    bool AnySpoke() const { return anySpoke_; }
+    bool Pairing() const { return pairing_; }
+
+    // A controller that associated but never sent a GIP packet; one that works
+    // announces itself within a second. On 2026-12-27 and 28 this happened
+    // twice, each time as a controller associated while pairing was on, with no
+    // pairing request seen. The chip still held received frames when the driver
+    // stopped, which it doesn't after a working session, and the controller
+    // stayed like that for as long as the driver ran. It worked after the
+    // driver was started again, with no replug. xone drops such controllers too.
+    //
+    // So it is dropped and told so, to associate again. If the chip is holding
+    // frames back, or it is the second stall in a row, the driver has to start
+    // again; not while another controller is connected, which that would cut off.
+    void StalledCheck(ULONGLONG now) {
+        for (const auto& kv : clients_) {
+            if (kv.second.spoke || now - kv.second.connectedAt < kStalledMs) continue;
+            const uint8_t wcid = kv.first;
+            const Mac mac = kv.second.addr;
+            const bool held = clients_.size() == 1 && HoldsFrames();  // it takes 100 ms, which others' inputs would feel
+            ++stalls_;
+            printf("  %s STALLED: %s associated %d s ago and has sent nothing since%s; dropping it so that it can "
+                   "connect again\n", Now().c_str(), MacText(mac.data()).c_str(), int(kStalledMs / 1000),
+                   held ? ", and the chip holds received frames back" : "");
+            RemoveClient(wcid);
+            Disassociate(mac.data());
+            if (clients_.empty() && stallRestart_ && (held || stalls_ >= 2)) radioStalled_ = true;
+            return;  // clients_ has changed; any other waits for the next round
+        }
+    }
+
+    // Whether received frames stay in the chip: its page counts, as StopMac
+    // reads them, not empty once in 100 ms.
+    bool HoldsFrames() {
+        for (int i = 0; i < 20; ++i) {
+            uint32_t a = 0, b = 0, c = 0;
+            if (!d_.Read(0x0430, &a) || !d_.Read(0x0a30, &b) || !d_.Read(0x0a34, &c)) return false;
+            if (!(a & 0x00ff0000) && !b && !c) return false;
+            Sleep(5);
+        }
+        return true;
+    }
 
     // Every 5 s: frames whose sender is a group address, which no real sender
     // has, mean the chip is passing on nonsense. On 2026-12-14, after a stop
@@ -2108,23 +2168,24 @@ public:
 
     // A radio that receives nothing at all. On 2026-12-14 the chip twice went
     // deaf after the driver stopped: not a frame in 40 s with a controller
-    // searching nearby, where a working radio here gets 20 a second from
-    // other devices. Only unplugging the adapter helped; resetting its MCU or
-    // loading its firmware again did not. A quiet place can be silent too, so
-    // this only says so, and only while no controller is connected.
+    // searching nearby. Only unplugging the adapter helped then; resetting its
+    // MCU or loading its firmware again did not. But silence alone proves
+    // nothing: on 2026-12-28 a working radio on channel 165 had 160 such gaps in
+    // a night. So this only says so, once until a controller has connected, and
+    // only while none is.
     void HearingCheck(ULONGLONG now) {
         if (!heardAt_) heardAt_ = now;  // the first check counts from the start
         if (deaf_ || !clients_.empty() || now - heardAt_ < kDeafMs) return;
         deaf_ = true;
-        printf("  %s RADIO: nothing received in %d s. If a controller won't connect, unplug the adapter and plug it "
-               "back in.\n", Now().c_str(), int(kDeafMs / 1000));
+        if (toldDeaf_) return;
+        toldDeaf_ = true;
+        printf("  %s RADIO: nothing received in %d s, which is normal on a quiet channel (said once until a "
+               "controller connects)\n", Now().c_str(), int(kDeafMs / 1000));
     }
 
     void Heard() {
         heardAt_ = GetTickCount64();
-        if (!deaf_) return;
         deaf_ = false;
-        printf("  %s RADIO: receiving again\n", Now().c_str());
     }
 
     // Idle power-off (see kKeepAwakeMs): every minute, "full power" keeps the
@@ -2781,6 +2842,7 @@ private:
         c.connectedAt = c.activeAt = c.keptAwakeAt = GetTickCount64();
         clients_[uint8_t(wcid)] = c;
         if (!again) ++associations_;
+        toldDeaf_ = false;
     }
 
     // A connected controller reports that it waits too long for the air to clear (kClientContentionDelay):
@@ -2904,10 +2966,7 @@ private:
         ULONGLONG& last = toldNotConnected_[mac];
         if (last && now - last < 1000) return;
         last = now;
-        std::vector<uint8_t> f;
-        PutHeader(&f, kFcDisassoc, addr, addr_.data(), addr_.data());
-        Put16(&f, 7);  // reason
-        const bool ok = SendWlan(f);
+        const bool ok = Disassociate(addr);
         if (++notConnectedSent_ <= 5 || notConnectedSent_ % 30 == 0)
             printf("  %s data from %s, which is not connected: %s (%d so far)\n", Now().c_str(), MacText(addr).c_str(),
                    ok ? "told it so (disassociation)" : ("telling it so FAILED: " + Err()).c_str(), notConnectedSent_);
@@ -2929,6 +2988,15 @@ private:
             !d_.WriteBurst(kWcidKeyBase + wcid * 32u, kZero, 16))
             printf("  removing it from the chip failed: %s\n", Err().c_str());
         if (clients_.empty() && !pairing_) d_.SetLed(kLedOff);
+    }
+
+    // Tells a controller that it is not connected (reason 7: data from a station
+    // that is not associated), so that it associates again.
+    bool Disassociate(const uint8_t* addr) {
+        std::vector<uint8_t> f;
+        PutHeader(&f, kFcDisassoc, addr, addr_.data(), addr_.data());
+        Put16(&f, 7);
+        return SendWlan(f);
     }
 
     // xone_mt76_pair_client: answer a pairing request, then end pairing.
@@ -3244,6 +3312,10 @@ private:
             }
             if (++decrypted_ == 1)
                 printf("  %s first encrypted frame from wcid %u, decrypted by the chip\n", Now().c_str(), wcid);
+        }
+        if (n > 3) {
+            it->second.spoke = true;
+            anySpoke_ = true;
         }
         while (n > 3) {
             GipHeader h;
@@ -4757,6 +4829,8 @@ private:
     bool auth_ = false, jackTest_ = false;
     // headphones: the recording, and the one 8 ms clock every jack is fed by
     bool headphones_ = false;
+    std::wstring headphonesDevice_;  // as SetHeadphones was last asked, with headphonesCopy_
+    bool headphonesCopy_ = false;
     std::wstring headphonesRecord_;  // the controllers' own output; empty: copy the default output
     bool headphonesAutomatic_ = false;  // it was picked automatically
     std::unique_ptr<loopback::Capture> capture_;
@@ -4826,7 +4900,11 @@ private:
     // HearingCheck
     static constexpr ULONGLONG kDeafMs = 30000;
     ULONGLONG heardAt_ = 0;
-    bool deaf_ = false;
+    bool deaf_ = false, toldDeaf_ = false;
+    // StalledCheck
+    static constexpr ULONGLONG kStalledMs = 6000;
+    bool radioStalled_ = false, stallRestart_ = true, anySpoke_ = false;
+    int stalls_ = 0;
     std::map<Mac, ULONGLONG> toldNotConnected_;  // NotConnected: when each was last told
     int notConnectedSent_ = 0;
     ULONGLONG nonsenseCheckAt_ = 0;

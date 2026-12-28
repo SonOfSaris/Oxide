@@ -353,9 +353,23 @@ private:
         // A radio that passes on nonsense (Radio::RadioBroken) is started again,
         // which resets the chip; twice in a row at most.
         constexpr int kRestarts = 2;
+        // So is one where a controller's connection stalled (Radio::StalledCheck),
+        // and pairing goes on if it was on. After three of those in a row with no
+        // controller getting through, a stalled controller is only dropped, so
+        // that one faulty controller can't keep the others out.
+        constexpr int kStallRestarts = 3;
+        stallRestarts_ = 0;
+        pairAgain_ = false;
         for (int restarts = 0;;) {
             const ULONGLONG started = GetTickCount64();
-            if (!RunOnce(o) || stop_) break;
+            const End end = RunOnce(o, stallRestarts_ < kStallRestarts);
+            if (end == End::kStopped || stop_) break;
+            if (end == End::kStalled) {
+                ++stallRestarts_;
+                printf("Starting the driver again, which resets the adapter's chip...\n");
+                state_ = State::kStarting;
+                continue;
+            }
             if (GetTickCount64() - started > 10 * 60 * 1000) restarts = 0;  // it worked for a while
             if (restarts++ == kRestarts) {
                 Fail("The adapter still passes on nonsense after being reset. Unplug it, plug it back in, then press "
@@ -368,8 +382,19 @@ private:
         state_ = State::kStopped;
     }
 
-    // One run of the driver. True if it stopped because the radio passes on nonsense.
-    bool RunOnce(const Options& o) {
+    static void LoadChoices(const Radio& radio, Options* o) {
+        o->slots = radio.Slots();  // LoadSlots takes only the choices from it, not the pads
+        o->settings = radio.Settings();
+        o->headphones = radio.Headphones(&o->headphonesDevice, &o->headphonesCopy);
+    }
+
+    // Why a run of the driver ended: stopped or failed, the radio passes on
+    // nonsense, or a controller's connection stalled.
+    enum class End { kStopped, kNonsense, kStalled };
+
+    // One run of the driver. If it has to start again, `o` gets what was changed
+    // since it started: slots, controllers' settings and headphones.
+    End RunOnce(Options& o, bool stallRestart) {
         printf("Starting the driver...\n");
         {
             std::lock_guard<std::mutex> lock(errMu_);
@@ -382,7 +407,7 @@ private:
                      ? "Another program has the adapter open (gipdongle, or Oxide from another folder). Close it, then "
                        "press Start."
                      : "The driver could not start. Is the adapter on WinUSB? (See the log.)");
-            return false;
+            return End::kStopped;
         }
         d.FlushInPipes();
         inbox_.Clear();  // a run before this one may have left messages
@@ -401,10 +426,13 @@ private:
         }
         if (o.bridge) radio.SetBridge(true);
         if (o.headphones) radio.SetHeadphones(true, o.headphonesDevice, o.headphonesCopy);
-        bool broken = false;
+        radio.AllowStallRestart(stallRestart);
+        End ended = End::kStopped;
         if (radio.Init()) {  // pairing waits for Pair or the adapter's button
             state_ = State::kRunning;
             printf("Driver running. Turn a controller on; to pair a new one, press Pair (or the adapter's button).\n");
+            if (pairAgain_) radio.TogglePairing(true);
+            pairAgain_ = false;
             Message m;
             RaisedThread raised;  // inputs and sound ahead of a busy game
             while (!stop_) {
@@ -424,10 +452,17 @@ private:
                 radio.Tick();
                 Publish(radio, !got);
                 if (radio.RadioBroken() && !radio.HasClients()) {
-                    broken = true;
+                    ended = End::kNonsense;
+                    break;
+                }
+                if (radio.AnySpoke()) stallRestarts_ = 0;
+                if (radio.RadioStalled() && !radio.HasClients()) {
+                    ended = End::kStalled;
+                    pairAgain_ = radio.Pairing();
                     break;
                 }
             }
+            if (ended != End::kStopped) LoadChoices(radio, &o);
             state_ = State::kStopping;
             if (powerOff_) {
                 radio.PowerOffClients();
@@ -448,12 +483,14 @@ private:
         frames.join();
         g_inbox = nullptr;
         printf("Driver stopped.\n");
-        return broken;
+        return ended;
     }
 
     std::thread thread_;
     std::atomic<State> state_{State::kStopped};
     std::atomic<bool> stop_{false}, powerOff_{false};
+    int stallRestarts_ = 0;   // driver thread only: in a row, see Run
+    bool pairAgain_ = false;  // driver thread only: pairing was on when it had to start again
     std::mutex cmdMu_, errMu_;
     Inbox inbox_;
     std::deque<std::function<void(Radio&)>> cmds_;
@@ -3403,10 +3440,11 @@ void DrawTopBar(const RadioView& rv, bool running) {
     ImGui::Text("%s", state);
     if (running && rv.deaf) {
         ImGui::SameLine();
-        ImGui::TextColored(warn, "Hearing nothing");
+        ImGui::TextDisabled("quiet");
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("The adapter has received nothing for 30 s. If a controller won't connect, unplug the\n"
-                              "adapter and plug it back in. (A quiet place can be this silent too.)");
+            ImGui::SetTooltip("The adapter has received nothing for 30 s, which is normal on a quiet channel.\n"
+                              "If a controller won't connect, press Stop, then Start: that resets the adapter.\n"
+                              "If it still won't, press Pair and hold the controller's pair button.");
     }
     ImGui::SameLine();
     const bool canSwitch = g_guard == GuardState::kHeld;
