@@ -2543,7 +2543,7 @@ void DrawGeneral(const Mac& m, const ControllerView* c) {
         ApplySettings(m, s);
     }
     bool rumble = s.rumble;
-    if (ImGui::Checkbox("Pass game rumble on", &rumble)) {
+    if (ImGui::Checkbox("Rumble", &rumble)) {
         s.rumble = rumble;
         ApplySettings(m, s);
     }

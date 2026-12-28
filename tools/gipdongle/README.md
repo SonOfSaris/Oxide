@@ -383,7 +383,8 @@ While a headset plays, the log has a report every 10 s:
 **Rumble.** Game rumble arrives through the pad's report callback, on the DLL's thread.
 - **Sending it on:** the driver's thread sends it over the radio, to whichever controller feeds that pad now.
 - **Spacing:** at most every 10 ms per controller, keeping only the newest.
-- **Off switch:** each controller has a setting that stops it.
+- **Off switch:** each controller has a setting that stops it, also in the middle of a rumble. Turned on again while the game still rumbles, it carries on.
+- **Leaving a pad:** a controller that is unplugged from its slot or moved to another stops rumbling, because the game's own stop goes to the old pad.
 
 **Per-controller settings.** They are kept by radio address:
 - **Rumble:** whether game rumble is passed on, and whether [Smart Rumble](#smart-rumble) shares it out.

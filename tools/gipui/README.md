@@ -95,7 +95,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 **Controllers:** a 2 × 2 grid of large live drawings. It holds the connected controllers first, then the remembered ones, which are dimmed. The gears in a cell's top right corner open **Customize**, a dialog with five tabs:
 - **General:**
   - a nickname;
-  - whether game rumble is passed on;
+  - **Rumble:** whether game rumble is passed on;
   - **Smart Rumble** (off by default): moves part of a game's rumble to the trigger that caused it, with a strength, and a tick for each trigger so that one with a dead motor can be left out ([how](../gipdongle/README.md#smart-rumble));
   - **Rechargeable AAs:** tick it for NiMH cells such as eneloop. A controller reports those as medium even when fully charged ([why](../gipdongle/README.md#battery-levels)), so medium then counts as full, for the battery and the Xbox button's light. Oxide also notices by itself, once two sets in a row have started at medium;
   - the Xbox button's light: by default it shows the battery, bright when full and dimmer as it runs down, and the slider shows the brightness it is using. Untick **Xbox button light shows the battery** to set the brightness yourself with the slider;

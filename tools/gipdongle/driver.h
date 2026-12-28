@@ -1721,6 +1721,7 @@ public:
             const PendingRumble& r = kv.second;
             if (!SettingsFor(c.addr).rumble) {
                 c.steer.Game({r.lt, r.rt, r.left, r.right}, QpcToMs(r.qpc));  // so that it isn't stale once turned on
+                c.steeredPad = kv.first;
                 continue;
             }
             if (c.lastRumbleQpc && QpcToUs(now - c.lastRumbleQpc) < 10000) {
@@ -1742,14 +1743,21 @@ public:
             else if (rumblesForwarded_ == 21)
                 printf("  %s (further game rumble is only counted)\n", Now().c_str());
         }
-        // Smart Rumble moves on without a new command from the game when a
-        // trigger is let go, or when its settings change.
+        // The motors keep going until told otherwise, so some changes are sent
+        // without a new command from the game: Smart Rumble's, as a trigger is
+        // let go or its settings change, and a stop when rumble is turned off
+        // or the controller leaves the pad whose game set it off, as the
+        // game's own stop then no longer reaches it.
         for (auto& kv : clients_) {
             Client& c = kv.second;
-            if (!c.steeredPad || c.rumbleStep >= 0 || !SettingsFor(c.addr).rumble) continue;
-            if (c.slot < 0 || slots_[size_t(c.slot)].pad != c.steeredPad) continue;
+            if (!c.steeredPad || c.rumbleStep >= 0) continue;
             if (QpcToUs(now - c.lastRumbleQpc) < 10000) continue;
-            const smartrumble::Motors m = c.steer.Out(SteerOptions(c), QpcToMs(now));
+            if (c.slot < 0 || slots_[size_t(c.slot)].pad != c.steeredPad) {
+                c.steer.Game({}, QpcToMs(now));
+                c.steeredPad = nullptr;
+            }
+            smartrumble::Motors m;  // all still
+            if (SettingsFor(c.addr).rumble) m = c.steer.Out(SteerOptions(c), QpcToMs(now));
             if (m == c.steered) continue;
             SendSteered(kv.first, c, m);
             c.lastRumbleQpc = QpcNow();
