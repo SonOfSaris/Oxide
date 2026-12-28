@@ -55,7 +55,7 @@ build\gipsvc.exe uninstall        rem stop, unregister, delete the copies
 
 Run `install` again after rebuilding to update the service and its copy of gipbind. If the existing service already runs as LocalSystem, the update keeps that account. If Oxide is running meanwhile, the new service carries on watching it.
 
-**The log:** `C:\Program Files\XboxControllerCustom\gipsvc.log`, with what the service did and everything gipbind printed. It starts afresh once past 1 MB.
+**The log:** `C:\Program Files\XboxControllerCustom\gipsvc.log`, with what the service did and everything gipbind printed. If it is past 1 MB when the service starts, it starts afresh.
 
 ## Giving the adapter back when Oxide ends
 

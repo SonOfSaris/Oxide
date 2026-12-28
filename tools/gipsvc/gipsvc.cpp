@@ -365,6 +365,7 @@ void LoadGuardAtStart() {
     g_guard.name = "gone";
     g_guard.owed = true;
     Remember("guard: " + PidText(g_guard) + " ended while the service was stopped; putting the adapter back");
+    SetEvent(g_guardChanged);  // nothing else would wake the hand-back thread
 }
 
 // The "guard" request. The program asking is the one at the other end of the
