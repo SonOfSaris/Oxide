@@ -41,6 +41,7 @@
 #include <dwmapi.h>
 #include <dxgi.h>
 #include <fcntl.h>
+#include <share.h>
 #include <io.h>
 #include <shellapi.h>
 #include <xinput.h>
@@ -2420,8 +2421,6 @@ void DrawColorChoice(const Mac& m) {
     ImGui::TextDisabled("Controllers don't report their colour, so pick it here.");
 }
 
-// The General tab: nickname, rumble, LED, colour, then tests (or Forget for a
-// controller that is off).
 // Under the battery bar: what Oxide knows about this set of batteries, and a
 // button to say that it is new. Oxide mostly sees that by itself (battery.h).
 void DrawBatteryLearning(const Mac& m, const battery::Estimate& e) {
@@ -2431,7 +2430,8 @@ void DrawBatteryLearning(const Mac& m, const battery::Estimate& e) {
         say = "Charged, or only rested? Oxide knows after half an hour of use.";
     else if (e.learned)
         say = "Learned from " + (e.sets == 1 ? std::string("one earlier set") : std::to_string(e.sets) + " earlier sets") +
-              ". Used for " + Duration(ULONGLONG(e.secondsUsed * 1000)) + " since full.";
+              ". Used for " + Duration(ULONGLONG(e.secondsUsed * 1000)) +
+              (e.fromStart ? " since full." : " since Oxide first saw them.");
     else if (e.fromStart)
         say = "Used for " + Duration(ULONGLONG(e.secondsUsed * 1000)) + " since full. Once they have run down, Oxide can "
               "tell how much is left.";
@@ -2498,6 +2498,8 @@ std::string IdleOffText(unsigned minutes) {
     return "Turns off after " + std::to_string(minutes) + " minutes idle";
 }
 
+// The General tab: nickname, rumble, LED, colour, then tests (or Forget for a
+// controller that is off).
 void DrawGeneral(const Mac& m, const ControllerView* c) {
     ControllerSettings s = g_config.settings[m];
     ImGui::TextUnformatted("Nickname");
