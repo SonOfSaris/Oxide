@@ -276,7 +276,7 @@ The window never waits for the driver:
 | Two-player play session | Worked throughout, including random disconnects and reconnects |
 | Swapping slots, many times quickly | Held up after the fix above |
 | Deadzones | Worked as set, in game |
-| Serial numbers (extended command `0x04`) | `02990005062538` (02DD), `02VO0138334711` (02EA) |
+| Serial numbers (extended command `0x04`) | both controllers answer, with 14 characters |
 
 **Not measured yet:**
 - **Game rumble:** the round trip from a game through Oxide.

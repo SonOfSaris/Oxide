@@ -452,8 +452,8 @@ While the pads were missing from Raw Input, before the repair, the second route 
 
 | Controller | Capabilities reply | Serial number |
 |---|---|---|
-| 045E:02DD | `0x17`, then zeros | `02990005062538` |
-| 045E:02EA | not seen (only the serial number came) | `02VO0138334711` |
+| 045E:02DD | `0x17`, then zeros | 14 digits |
+| 045E:02EA | not seen (only the serial number came) | 14 letters and digits |
 
 Neither reply carries the controller's colour. In the capabilities, bit n stands for command n ([MS-GIPUSB](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gipusb/817c9a60-4630-4c1e-a202-fc27180f7195) 3.1.5.5.10.1), so `0x17` is:
 - **0, 1 and 4:** capabilities, [telemetry](#telemetry) and serial number.
