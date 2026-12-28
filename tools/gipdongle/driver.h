@@ -24,6 +24,7 @@
 #include "loopback.h"
 #include "paddevice.h"
 #include "players.h"
+#include "smartrumble.h"
 #include "telemetry.h"
 
 #include <bcrypt.h>
@@ -922,6 +923,7 @@ double QpcToUs(LONGLONG ticks) {
     }();
     return double(ticks) / perUs;
 }
+int64_t QpcToMs(LONGLONG ticks) { return int64_t(QpcToUs(ticks) / 1000); }
 
 // A message from one of the IN pipes, stamped when the USB read returned.
 struct Message {
@@ -1252,6 +1254,10 @@ struct Client {
     // Stage 4: the virtual slot whose pad this controller feeds, or -1
     int slot = -1;
     LONGLONG lastRumbleQpc = 0;  // xone sends rumble at most every 10 ms (a firmware bug)
+    smartrumble::Steer steer;    // which motors game rumble goes to (smartrumble.h)
+    smartrumble::Motors steered;  // what it last came to, and for which virtual pad
+    void* steeredPad = nullptr;
+    std::string steeredWhy;      // why, as last logged
     double rumble = 0;           // how hard the motors were last told to work, 0-1 (for battery.h)
     int led = -1;                // the guide button LED's brightness as last sent, -1 before
     // Telemetry (telemetry.h): whether it has none to give, when to ask next
@@ -1287,6 +1293,11 @@ struct Client {
 struct ControllerSettings {
     std::string name;            // a nickname; empty shows the model
     bool rumble = true;          // pass game rumble on to the controller
+    // Smart Rumble (smartrumble.h): part of it moves to the trigger that caused it.
+    // The strength is 0-100; smartTrigger is whether LT and RT may be used.
+    bool smartRumble = false;
+    uint8_t smartStrength = 80;
+    bool smartTrigger[2] = {true, true};
     bool rechargeable = false;   // its AAs are rechargeable (NiMH): see BatteryLevel
     bool ledFollowsBattery = true;  // the guide button LED shows the battery level (LedBrightness)
     uint8_t ledBrightness = 20;     // guide button LED, 0-50, when it doesn't (xone's default is 20)
@@ -1707,14 +1718,19 @@ public:
             auto it = clients_.find(wcid);
             if (it == clients_.end()) continue;
             Client& c = it->second;
-            if (!SettingsFor(c.addr).rumble) continue;
+            const PendingRumble& r = kv.second;
+            if (!SettingsFor(c.addr).rumble) {
+                c.steer.Game({r.lt, r.rt, r.left, r.right}, QpcToMs(r.qpc));  // so that it isn't stale once turned on
+                continue;
+            }
             if (c.lastRumbleQpc && QpcToUs(now - c.lastRumbleQpc) < 10000) {
                 std::lock_guard<std::mutex> lock(g_rumbleMu);  // too soon: keep it, unless newer arrived
                 g_rumble.emplace(kv.first, kv.second);
                 continue;
             }
-            const PendingRumble& r = kv.second;
-            bool ok = SendRumble(wcid, c, r.lt, r.rt, r.left, r.right);
+            c.steer.Game({r.lt, r.rt, r.left, r.right}, QpcToMs(r.qpc));
+            bool ok = SendSteered(wcid, c, c.steer.Out(SteerOptions(c), QpcToMs(now)));
+            c.steeredPad = kv.first;
             c.lastRumbleQpc = QpcNow();
             double us = QpcToUs(c.lastRumbleQpc - r.qpc);
             if (rumbleLatencyUs_.size() < 200000) rumbleLatencyUs_.push_back(us);
@@ -1725,6 +1741,18 @@ public:
                        ok ? "" : (": FAILED " + Err()).c_str());
             else if (rumblesForwarded_ == 21)
                 printf("  %s (further game rumble is only counted)\n", Now().c_str());
+        }
+        // Smart Rumble moves on without a new command from the game when a
+        // trigger is let go, or when its settings change.
+        for (auto& kv : clients_) {
+            Client& c = kv.second;
+            if (!c.steeredPad || c.rumbleStep >= 0 || !SettingsFor(c.addr).rumble) continue;
+            if (c.slot < 0 || slots_[size_t(c.slot)].pad != c.steeredPad) continue;
+            if (QpcToUs(now - c.lastRumbleQpc) < 10000) continue;
+            const smartrumble::Motors m = c.steer.Out(SteerOptions(c), QpcToMs(now));
+            if (m == c.steered) continue;
+            SendSteered(kv.first, c, m);
+            c.lastRumbleQpc = QpcNow();
         }
     }
 
@@ -4448,6 +4476,27 @@ private:
         settleBy_ = GetTickCount64() + kPlayerMs;
     }
 
+    smartrumble::Options SteerOptions(const Client& c) {
+        const ControllerSettings& s = SettingsFor(c.addr);
+        return {s.smartRumble, s.smartStrength, {s.smartTrigger[0], s.smartTrigger[1]}};
+    }
+
+    // Game rumble as Smart Rumble shared it out. The log says when its reason
+    // changes, for tuning it.
+    bool SendSteered(uint8_t wcid, Client& c, const smartrumble::Motors& m) {
+        const bool any = m.lt || m.rt || m.left || m.right;
+        if (any && SettingsFor(c.addr).smartRumble && c.steeredWhy != c.steer.Why()) {
+            c.steeredWhy = c.steer.Why();
+            if (++steerPrints_ <= 200)
+                printf("  %s SMART RUMBLE wcid %u: %s -> LT %d RT %d left %d right %d\n", Now().c_str(), wcid,
+                       c.steer.Why(), m.lt, m.rt, m.left, m.right);
+            else if (steerPrints_ == 201)
+                printf("  %s (further Smart Rumble changes are not logged)\n", Now().c_str());
+        }
+        c.steered = m;
+        return SendRumble(wcid, c, uint8_t(m.lt), uint8_t(m.rt), uint8_t(m.left), uint8_t(m.right));
+    }
+
     bool SendRumble(uint8_t wcid, Client& c, uint8_t lt, uint8_t rt, uint8_t left, uint8_t right) {
         c.rumble = (lt + rt + left + right) / 400.0;
         // xone: all four motors, magnitudes 0-100, duration 0xff and repeat 0xeb
@@ -4605,6 +4654,7 @@ private:
             memcpy(was, s->lastReport, sizeof was);
             memcpy(s->lastReport, d, sizeof s->lastReport);
             ApplyDeadzones(s->lastReport, SettingsFor(c.addr));
+            c.steer.Triggers(gip::Rd16(s->lastReport + 2), gip::Rd16(s->lastReport + 4), QpcToMs(rxQpc_));
             HRESULT hr;
             {
                 PadCall call("SendReport");
@@ -4746,7 +4796,7 @@ private:
     std::unique_ptr<PointerOutput> pointer_ = std::make_unique<SendInputPointer>();
     LONGLONG rxQpc_ = 0;
     std::vector<double> inputGapsUs_, inputLatencyUs_, sendReportUs_, rumbleLatencyUs_;
-    int rumblesForwarded_ = 0, padsCreated_ = 0;
+    int rumblesForwarded_ = 0, padsCreated_ = 0, steerPrints_ = 0;
     ULONGLONG pairingEnds_ = 0;
     int savedChannel_ = 0;  // radio-channel.txt as read at start or last written
     int pick_ = 0;          // xone's choice: the first channel with the highest power

@@ -857,6 +857,10 @@ void LoadConfig() {
             ControllerSettings& cs = g_config.settings[m];
             if (field == "name") cs.name = val;
             if (field == "rumble") cs.rumble = val == "1";
+            if (field == "smartrumble") cs.smartRumble = val == "1";
+            if (field == "smartstrength") cs.smartStrength = uint8_t(std::clamp(atoi(val.c_str()), 0, 100));
+            if (field == "smartlt") cs.smartTrigger[0] = val == "1";
+            if (field == "smartrt") cs.smartTrigger[1] = val == "1";
             if (field == "led") cs.ledBrightness = uint8_t(std::clamp(atoi(val.c_str()), 0, 50));
             if (field == "ledbattery") cs.ledFollowsBattery = val == "1";
             if (field == "rechargeable") cs.rechargeable = val == "1";
@@ -910,6 +914,10 @@ void SaveConfig() {
             fprintf(f, "pad.%s.name=%s\npad.%s.rumble=%d\npad.%s.led=%u\n", m.c_str(), s->second.name.c_str(), m.c_str(),
                     s->second.rumble ? 1 : 0, m.c_str(), s->second.ledBrightness);
             const ControllerSettings& d = s->second;
+            fprintf(f, "pad.%s.smartrumble=%d\npad.%s.smartstrength=%u\n", m.c_str(), d.smartRumble ? 1 : 0, m.c_str(),
+                    d.smartStrength);
+            fprintf(f, "pad.%s.smartlt=%d\npad.%s.smartrt=%d\n", m.c_str(), d.smartTrigger[0] ? 1 : 0, m.c_str(),
+                    d.smartTrigger[1] ? 1 : 0);
             fprintf(f, "pad.%s.ledbattery=%d\n", m.c_str(), d.ledFollowsBattery ? 1 : 0);
             fprintf(f, "pad.%s.rechargeable=%d\n", m.c_str(), d.rechargeable ? 1 : 0);
             fprintf(f, "pad.%s.idleoff=%u\n", m.c_str(), d.idleOffMinutes);
@@ -2498,6 +2506,29 @@ std::string IdleOffText(unsigned minutes) {
     return "Turns off after " + std::to_string(minutes) + " minutes idle";
 }
 
+// Smart Rumble (gipdongle's smartrumble.h): on or off, how much it moves, and
+// which triggers it may use.
+void DrawSmartRumble(const Mac& m, ControllerSettings& s) {
+    if (ImGui::Checkbox("Smart Rumble", &s.smartRumble)) ApplySettings(m, s);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Moves part of a game's rumble to the trigger that caused it: fire with RT, and RT buzzes.\n"
+                          "Games that rumble the triggers themselves are left alone.");
+    if (!s.smartRumble) return;
+    for (int k = 0; k < 2; ++k) {
+        ImGui::SameLine();
+        if (ImGui::Checkbox(k ? "RT" : "LT", &s.smartTrigger[k])) ApplySettings(m, s);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Untick it if this trigger's motor doesn't work: its share then stays in the grips.");
+    }
+    int strength = s.smartStrength;
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::SliderInt("##smartstrength", &strength, 0, 100, "Smart Rumble strength %d")) {
+        s.smartStrength = uint8_t(strength);
+        ApplySettings(m, s);
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("How much of the rumble moves to the trigger");
+}
+
 // The General tab: nickname, rumble, LED, colour, then tests (or Forget for a
 // controller that is off).
 void DrawGeneral(const Mac& m, const ControllerView* c) {
@@ -2516,6 +2547,9 @@ void DrawGeneral(const Mac& m, const ControllerView* c) {
         s.rumble = rumble;
         ApplySettings(m, s);
     }
+    ImGui::BeginDisabled(!s.rumble);
+    DrawSmartRumble(m, s);
+    ImGui::EndDisabled();
     bool rechargeable = s.rechargeable;
     if (ImGui::Checkbox("Rechargeable AAs (NiMH, such as eneloop)", &rechargeable)) {
         s.rechargeable = rechargeable;

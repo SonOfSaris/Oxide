@@ -386,7 +386,7 @@ While a headset plays, the log has a report every 10 s:
 - **Off switch:** each controller has a setting that stops it.
 
 **Per-controller settings.** They are kept by radio address:
-- **Rumble:** whether game rumble is passed on.
+- **Rumble:** whether game rumble is passed on, and whether [Smart Rumble](#smart-rumble) shares it out.
 - **Light:** the Xbox button's brightness (GIP LED command, 0–50). By default it follows the battery level from the controller's GIP status:
   - critical 5, low 10, medium 20 (xone's fixed value), full 40, doubling each step so that each looks different;
   - full with no batteries (powered by its cable), and medium until the first status report, which comes about a second after the identify;
@@ -407,6 +407,27 @@ While a headset plays, the log has a report every 10 s:
 **Swapping slots creates and removes nothing.** Each slot keeps its pad, and only the controller feeding it changes. An earlier version removed and created both pads on every swap.
 - **The hang:** after about 20 of each in ten seconds, Windows' `CreateController` never returned (2026-12-07). Every earlier call had taken 0–47 ms.
 - **Naming the call:** every call into the DLL is now recorded, so gipui can name one that hangs.
+
+### Smart Rumble
+
+Most games rumble through XInput, which has two strengths: one for the heavy motor in the left grip, one for the light motor in the right. It has none for the trigger motors. Smart Rumble ([smartrumble.h](smartrumble.h)) moves part of that rumble to the trigger that caused it. It is off by default, and each controller has its own setting.
+
+| What it sees | What it takes it for | At strength 80 |
+|---|---|---|
+| Rumble starts or jumps within 200 ms of a trigger press | **Fired:** it belongs to that trigger for as long as it is held, so automatic fire stays there | The trigger gets 80% of the stronger motor's strength. The heavy motor keeps 68%, the light one 36%. |
+| A trigger is held, but the rumble didn't start with it | **Held:** perhaps the trigger, perhaps not | The trigger gets 40% of the light motor's strength, which keeps 68%. The heavy motor stays as it was. |
+| No trigger is held | Not the triggers | As the game sent it |
+
+- **Jolts:** if the heavy motor goes 30 points above what the press set off, as in a crash or an explosion, Fired ends until the next press.
+- **Aiming with LT and firing with RT:** only the trigger pressed last gets the shot. Two pressed within 30 ms share it.
+- **Letting go:** a burst stays in a released trigger for up to 500 ms, so a quick tap keeps its shot.
+- **Games with trigger rumble of their own** (through Windows.Gaming.Input) are left alone, until two minutes after they last used it.
+- **A dead trigger motor** can be left out with **LT** or **RT**. Its share stays in the grips.
+- **Between the grips** nothing moves: their motors differ in feel, not only in side.
+- **In the log:** `SMART RUMBLE` lines say what it took the rumble for each time that changes (the first 200).
+- **Known limits:** a crash within 200 ms of pressing the throttle goes to the throttle. Buttons other than the triggers, and the game itself, play no part.
+
+**Not checked yet:** how it feels. The times and shares are first guesses, tried only on simulated scenes and not on a controller.
 
 ### Pads only some games see
 
