@@ -112,6 +112,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   - One that changes lights up. The **+** is how much it has gone up since the tab was first opened for that controller, also while another tab was open. **Start over** counts from now.
   - The top line has the hours it has been switched on and all its button presses.
   - Microsoft doesn't say what they count; the names come from pressing everything in turn. A question mark means a guess, or not known.
+  - **Sticks and triggers,** only for Series X|S controllers: where each trigger rests and how far it pulls, as set in the factory and now, and about how far each stick usually gets pushed.
 - **Details:**
   - model and USB ID;
   - firmware;

@@ -618,6 +618,34 @@ Controllers can have a Get Telemetry Data command (extended command `0x01`, [MS-
 | `0010` | 47 | 265 | doesn't fit the headset jack, which was used more on the 02DD |
 | `0036` | none | 68 | not pairing mode: it stayed the same when the 02EA was paired again. Not Bluetooth use either: it was never used that way |
 
+**Series X|S controllers** (0B12) give 87 or 112 values. One of them was logged from its first minute, with every counter at 0 (2026-12-26 to 28), and compared with a second one. Tags `0001` to `0067` are the same as above. These come on top:
+
+| Tag | What it seems to be |
+|---|---|
+| `0038` | the Share button? 0 on one, 11 on the other. Not checked by pressing it. |
+| `0072`, `0074`, `0076`, `0078` | left stick far right, left, up, down? They go up with `0051`-`0054`, but less often |
+| `007C`, `007E`, `0080`, `0082` | the same for the right stick |
+| `0070`, `0071`, `007A`, `007B` | not known; they go up when the left (`0070`, `0071`) or right stick is used |
+| `00C3`, `00C4` | times connected, times paired |
+| `00C1`, `00C2` | how long the last connection and the last pairing took, probably in ms |
+| `00C5`-`00C8` | not known, 0 so far. The same four for Bluetooth? |
+
+**Some values are two 16-bit numbers in one,** and measurements rather than counters. They go down as well as up:
+
+| Tag | High half | Low half |
+|---|---|---|
+| `00D6` | left trigger at rest, from the factory (never changes) | right trigger |
+| `00D9` | left trigger pulled, from the factory (never changes) | right trigger |
+| `00DA`, `00DD` | the same two as they are now. On the new controller they started out equal to the factory's | right trigger |
+| `00DE`, `00E1` | how much `00DA` and `00DD` vary? 0 on the new controller | right trigger |
+| `009E`, `009F` | left stick: how far it usually goes right; up (the middle is 32768) | left; down |
+| `00A2`, `00A3` | right stick: the same | left; down |
+| `009C`, `009D` | left stick, near the middle: something about its rest position, not worked out | |
+| `00A0`, `00A1` | right stick: the same | |
+| `00A8`, `00A9`, `00AE`, `00AF` | how much those vary? | |
+
+The halves' sides come from the log: in 10 stretches where only the right trigger was pulled, `00DA`'s low half changed in 9 and its high half in 2. The other tags between `009A` and `00B3` were 0.
+
 **Worth knowing:**
 - **"Back to the middle" counts tiny moves.** The 02EA's right stick rests up to 8% off the middle. Pulling a trigger made it tremble, and `0055` went up by as much as 14 in a second.
 - **No voltage:** both controllers had eneloops and reported medium, so a voltage should be about the same on both. No value small enough to be one was.

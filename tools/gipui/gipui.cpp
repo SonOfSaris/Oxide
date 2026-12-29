@@ -2872,12 +2872,32 @@ const char* CounterName(uint16_t tag) {
     if (tag == 0x01) return "Minutes on";
     if (tag == 0x05) return "Times saved?";
     if (tag == 0x11) return "USB cable?";
+    if (tag == 0x38) return "Share button?";
     if (tag >= 0x20 && tag <= 0x2F) return kButtons[tag - 0x20];
     if (tag >= 0x40 && tag <= 0x43) return kTriggers[tag - 0x40];
     if (tag >= 0x50 && tag <= 0x59) return kSticks[tag - 0x50];
     if (tag >= 0x60 && tag <= 0x67) return kMotors[tag - 0x60];
+    // From here on, only Series X|S controllers have them.
+    switch (tag) {
+        case 0x72: return "L stick far right?";
+        case 0x74: return "L stick far left?";
+        case 0x76: return "L stick far up?";
+        case 0x78: return "L stick far down?";
+        case 0x7C: return "R stick far right?";
+        case 0x7E: return "R stick far left?";
+        case 0x80: return "R stick far up?";
+        case 0x82: return "R stick far down?";
+        case 0xC1: return "Last connect, ms?";
+        case 0xC2: return "Last pairing, ms?";
+        case 0xC3: return "Times connected";
+        case 0xC4: return "Times paired";
+    }
     return "?";
 }
+
+// Series X|S controllers also give measurements among the counters: two 16-bit
+// numbers in one value, which go down as well as up.
+bool IsMeasurement(uint16_t tag) { return (tag >= 0x9A && tag <= 0xB3) || (tag >= 0xD6 && tag <= 0xE1); }
 
 // Every press of every button in its life, triggers and stick directions aside.
 uint64_t ButtonPresses(const telemetry::Records& r) {
@@ -2896,6 +2916,73 @@ struct StatsSeen {
     ULONGLONG since = 0, asked = 0;
 };
 std::map<Mac, StatsSeen> g_stats;
+
+// The Stats tab's measurements, for controllers that have them: where the
+// triggers are at rest and pulled, as set in the factory and now, and how far the
+// sticks usually go (tools/gipdongle/README.md, "Telemetry").
+void DrawMeasurements(const telemetry::Records& all) {
+    auto find = [&all](uint16_t tag) -> const uint32_t* {
+        for (const auto& x : all)
+            if (x.first == tag) return &x.second;
+        return nullptr;
+    };
+    const uint32_t *restMade = find(0xD6), *pullMade = find(0xD9), *rest = find(0xDA), *pull = find(0xDD);
+    const uint32_t *lx = find(0x9E), *ly = find(0x9F), *rx = find(0xA2), *ry = find(0xA3);
+    const bool triggers = restMade && pullMade && rest && pull, sticks = lx && ly && rx && ry;
+    if (!triggers && !sticks) return;
+    auto high = [](uint32_t v) { return int(v >> 16); };
+    auto low = [](uint32_t v) { return int(v & 0xFFFF); };
+    auto cell = [](const std::string& s, bool faint = false) {
+        ImGui::TableNextColumn();
+        if (faint) ImGui::TextDisabled("%s", s.c_str());
+        else ImGui::TextUnformatted(s.c_str());
+    };
+    ImGui::SeparatorText("Sticks and triggers");
+    const ImGuiTableFlags flags = ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoSavedSettings;
+    ImGui::BeginGroup();  // so that the tooltip belongs to the whole table
+    if (triggers && ImGui::BeginTable("triggers", 5, flags)) {
+        for (const char* h : {"", "Rest, factory", "Rest, now", "Pulled, factory", "Pulled, now"}) cell(h, true);
+        auto percent = [](int v) {
+            char b[16];
+            snprintf(b, sizeof b, "%.1f%%", v * 100 / 65535.0);
+            return std::string(b);
+        };
+        auto row = [&](const char* name, auto half) {
+            cell(name);
+            for (const uint32_t* v : {restMade, rest, pullMade, pull}) cell(percent(half(*v)));
+        };
+        row("LT", high);
+        row("RT", low);
+        ImGui::EndTable();
+    }
+    ImGui::EndGroup();
+    if (triggers && ImGui::IsItemHovered())
+        ImGui::SetTooltip("What the trigger's sensor reads, as a part of its whole range. If \"now\" moves far\n"
+                          "from \"factory\" over time, the trigger may be wearing.");
+    ImGui::BeginGroup();
+    if (sticks && ImGui::BeginTable("sticks", 5, flags)) {
+        for (const char* h : {"Usual push", "Right", "Left", "Up", "Down"}) cell(h, true);
+        // 32768 is the middle; a pair that was never measured is 0.
+        auto row = [&](const char* name, uint32_t x, uint32_t y) {
+            cell(name);
+            auto push = [&](uint32_t pair, int away) {
+                cell(pair ? std::to_string(std::max(0, away) * 100 / 32768) + "%" : "-");
+            };
+            push(x, high(x) - 32768);
+            push(x, 32768 - low(x));
+            push(y, high(y) - 32768);
+            push(y, 32768 - low(y));
+        };
+        row("L stick", *lx, *ly);
+        row("R stick", *rx, *ry);
+        ImGui::EndTable();
+    }
+    ImGui::EndGroup();
+    if (sticks && ImGui::IsItemHovered())
+        ImGui::SetTooltip("About how far the stick has usually been pushed each way, as the controller\n"
+                          "seems to measure it. 100%% is as far as its numbers go.");
+    ImGui::Spacing();
+}
 
 // The Stats tab: every lifetime counter the controller has, live.
 void DrawStats(const Mac& m, const ControllerView* c) {
@@ -2942,6 +3029,9 @@ void DrawStats(const Mac& m, const ControllerView* c) {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("The controller keeps these itself, for life. Microsoft doesn't say what they count, so the names\n"
                           "come from watching them. A question mark means that it's a guess, or not known at all.");
+
+    DrawMeasurements(all);
+    all.erase(std::remove_if(all.begin(), all.end(), [](const auto& x) { return IsMeasurement(x.first); }), all.end());
 
     // Two columns of counters, so that all of them are in view.
     const int half = (int(all.size()) + 1) / 2;
