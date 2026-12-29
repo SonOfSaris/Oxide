@@ -64,7 +64,14 @@ inline std::wstring Lower(std::wstring s) {
 }
 
 // NtQueryObject can block forever on some handles (synchronous named pipes),
-// so names are read on a worker thread that is abandoned if it stalls.
+// so names are read on a worker thread that is killed if it stalls.
+//
+// It is only ever killed once it has reached Run, which makes plain system
+// calls and takes no lock. Before that, Windows is still starting the thread,
+// which can mean waiting for the loader's lock. Killed there, it leaves an entry
+// on its own freed stack in Windows' list of waiting threads, and whichever
+// thread next walks that list crashes. That is most likely what ended Oxide on
+// 2026-12-28: its window's thread, in RtlWaitOnAddress, at such an entry.
 class NameReader {
 public:
     explicit NameReader(QueryObjectFn query) : query_(query) {}
@@ -72,10 +79,12 @@ public:
         Kill();
         CloseHandle(go_);
         CloseHandle(done_);
+        CloseHandle(started_);
     }
     bool Read(HANDLE h, std::wstring* out, DWORD timeoutMs = 200) {
         if (!thread_) thread_ = CreateThread(nullptr, 0, Run, this, 0, nullptr);
         if (!thread_) return false;
+        WaitForSingleObject(started_, INFINITE);  // Windows' part of the start doesn't count as a stall
         target_ = h;
         SetEvent(go_);
         if (WaitForSingleObject(done_, timeoutMs) != WAIT_OBJECT_0) {
@@ -91,6 +100,7 @@ public:
 private:
     static DWORD WINAPI Run(void* p) {
         auto self = static_cast<NameReader*>(p);
+        SetEvent(self->started_);
         for (;;) {
             WaitForSingleObject(self->go_, INFINITE);
             ULONG len = 0;
@@ -100,15 +110,18 @@ private:
     }
     void Kill() {
         if (!thread_) return;
+        WaitForSingleObject(started_, INFINITE);
         TerminateThread(thread_, 0);
         CloseHandle(thread_);
         thread_ = nullptr;
         ResetEvent(go_);
         ResetEvent(done_);
+        ResetEvent(started_);
     }
     QueryObjectFn query_;
     HANDLE go_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     HANDLE done_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE started_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);  // the thread is in Run; stays set
     HANDLE thread_ = nullptr;
     HANDLE target_ = nullptr;
     LONG status_ = 0;
