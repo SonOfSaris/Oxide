@@ -138,7 +138,7 @@ inline bool Sha256(const uint8_t* p, size_t n, uint8_t out[32]) {
 }
 
 // The name Microsoft's driver gives a controller in its list of allowed ones,
-// as in "{9a1f053b-...}": the first 16 bytes, as a GUID, of a SHA-256 over a
+// a GUID in braces: the first 16 bytes of a SHA-256 over a
 // fixed text with its ending zero and the certificate. Of a v2 certificate it
 // takes the first 256 bytes, of a v1 one everything. Read from xboxgip.sys and
 // devauthe.sys 10.0.19041.5794. Empty if the hash fails.
