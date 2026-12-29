@@ -27,6 +27,7 @@ build\gipui.exe
 - **Stop** or **Stop and turn controllers off** end the taking over until Oxide starts again or **Start** is pressed. The adapter stays on WinUSB meanwhile; Microsoft's driver comes back when Oxide ends.
 - **If the switch fails** (a game holding a controller can refuse to let go), Oxide leaves the adapter on Microsoft's driver and the log says why. **Start** tries again.
 - **Close to tray** still only hides the window: the driver runs on. **Quit** in the tray ends Oxide.
+- **Controllers stay paired.** Oxide puts each controller that connects on Microsoft's own list of allowed controllers. Otherwise Microsoft's driver would turn away a controller paired only in Oxide, and it would have to be paired again ([details](../gipdongle/README.md#authentication---auth)).
 
 Settings are kept in `%ProgramData%\XboxControllerCustom\gipui.ini`.
 
@@ -141,7 +142,8 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 - **Show log,** at the left, with the log's newest line beside it. It opens the log in a window of its own, which can filter the log and copy it, and shows errors in its warning colour.
   - **The log is also kept in a file:** `%ProgramData%\XboxControllerCustom\oxide-log.txt`, so it is still there after Oxide closes. The run before is in `oxide-log.old.txt`, and so is the first part of a run that passes 20 MB. It has the controllers' radio addresses and serial numbers, and stays on this PC.
 - **Fix doubled controllers,** at the right: SDL games list each controller once (see above). It is saved as `fixdoubled=` in `gipui.ini`.
-- **Close to tray,** beside it: closing the window keeps Oxide running (see above).
+- **Controllers off on close,** beside it (on unless you untick it): the controllers turn off when Oxide quits. Hiding Oxide in the tray leaves them on. It is saved as `offonclose=` in `gipui.ini`. If Oxide crashes or is ended in Task Manager, it can't turn them off.
+- **Close to tray,** beside that: closing the window keeps Oxide running (see above).
 - **Theme,** in the corner: picks a colour scheme (see [Themes](#themes)). Its menu opens upwards.
 
 ## Themes
@@ -268,7 +270,7 @@ The window never waits for the driver:
 
 **In the top bar.** If a call into Windows' virtual controller DLL does not return within a second, the top bar names it, for example: "driver stuck for 12 s: Windows' CreateController has not returned".
 
-**Closing.** Oxide waits at most 5 s for the driver to stop, then exits anyway. It doesn't linger in the background holding the adapter open.
+**Closing.** Oxide waits at most 5 s for the driver to stop, or 10 s when it also turns the controllers off, then exits anyway. It doesn't linger in the background holding the adapter open.
 
 ## Results (Windows 10 19045, 2026-12-07)
 

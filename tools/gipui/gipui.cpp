@@ -425,6 +425,7 @@ private:
             radio.OpenTelemetryLog(TelemetryLogFile());
         }
         if (o.bridge) radio.SetBridge(true);
+        radio.SetAuth(true);  // without it, controllers paired here lose their pairing once Oxide ends (TellMicrosoft)
         if (o.headphones) radio.SetHeadphones(true, o.headphonesDevice, o.headphonesCopy);
         radio.AllowStallRestart(stallRestart);
         End ended = End::kStopped;
@@ -816,6 +817,7 @@ struct Config {
     std::wstring headphonesDevice;      // the controllers' own output, Windows' while they play; empty: automatic
     bool headphonesCopy = false;        // the speakers play along
     bool closeToTray = false;           // closing the window only hides it; the tray icon brings it back
+    bool offOnClose = true;             // the controllers turn off when Oxide closes
     bool fixDoubled = true;             // SDL games list each controller once (sdlgames.h)
 };
 
@@ -866,6 +868,8 @@ void LoadConfig() {
         Mac m;
         if (key == "closetotray") {
             g_config.closeToTray = val == "1";
+        } else if (key == "offonclose") {
+            g_config.offOnClose = val == "1";
         } else if (key == "fixdoubled") {
             g_config.fixDoubled = val == "1";
         } else if (key == "headphones") {
@@ -931,8 +935,8 @@ void LoadConfig() {
 void SaveConfig() {
     FILE* f = nullptr;
     if (_wfopen_s(&f, ConfigPath().c_str(), L"w") != 0 || !f) return;
-    fprintf(f, "theme=%s\nclosetotray=%d\nfixdoubled=%d\n", kThemes[g_theme].id, g_config.closeToTray ? 1 : 0,
-            g_config.fixDoubled ? 1 : 0);
+    fprintf(f, "theme=%s\nclosetotray=%d\noffonclose=%d\nfixdoubled=%d\n", kThemes[g_theme].id,
+            g_config.closeToTray ? 1 : 0, g_config.offOnClose ? 1 : 0, g_config.fixDoubled ? 1 : 0);
     fprintf(f, "headphones=%d\nheadphones.copy=%d\nheadphones.device=%s\n", g_config.headphones ? 1 : 0,
             g_config.headphonesCopy ? 1 : 0, loopback::Utf8(g_config.headphonesDevice.c_str()).c_str());
     for (int i = 0; i < kSlots; ++i) {
@@ -3586,7 +3590,7 @@ void DrawUi() {
     DrawControllers(cs, running);
     ImGui::EndChild();
     // The bottom row: Show log and the log's newest line from the left; Fix
-    // doubled controllers, Close to tray and Theme at the right, which the line
+    // doubled controllers, Controllers off on close, Close to tray and Theme at the right, which the line
     // stops short of.
     const ImGuiStyle& style = ImGui::GetStyle();
     const std::string themeLabel = std::string("Theme: ") + kThemes[g_theme].name + "###theme";
@@ -3595,7 +3599,7 @@ void DrawUi() {
         return ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(label).x + style.ItemSpacing.x;
     };
     const float rightX = ImGui::GetWindowWidth() - style.WindowPadding.x - themeW - tickW("Close to tray") -
-                         tickW("Fix doubled controllers");
+                         tickW("Controllers off on close") - tickW("Fix doubled controllers");
     if (ImGui::Button(g_ui.logOpen ? "Hide log" : "Show log")) g_ui.logOpen = !g_ui.logOpen;
     if (!g_ui.log.empty()) {  // without the indent it has in the log
         const std::string& line = g_ui.log.back();
@@ -3623,6 +3627,12 @@ void DrawUi() {
                               ? "\n\nNot in use now: your account already has its own SDL_JOYSTICK_WGI, which Oxide\n"
                                 "leaves as it is."
                               : "");
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Controllers off on close", &g_config.offOnClose)) SaveConfig();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("On: the controllers turn off when Oxide quits.\n"
+                          "Off: they stay on and look for the adapter, which goes back to Microsoft's driver.\n"
+                          "Hiding Oxide in the tray leaves them on either way.");
     ImGui::SameLine();
     if (ImGui::Checkbox("Close to tray", &g_config.closeToTray)) SaveConfig();
     if (ImGui::IsItemHovered())
@@ -4288,11 +4298,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
 
     g_watch.Stop();
-    g_driver.RequestStop(false);
+    g_driver.RequestStop(g_config.offOnClose);
     // A call into Windows' virtual pad DLL that never returns leaves the driver
-    // thread unable to stop. Give it 5 s, then leave without it rather than
-    // linger invisibly with the adapter still open.
-    for (int i = 0; i < 50 && g_driver.state() != DriverHost::State::kStopped; ++i) Sleep(100);
+    // thread unable to stop. Give it 5 s, and 5 s more for controllers that are
+    // slow to turn off, then leave without it rather than linger invisibly with
+    // the adapter still open.
+    const int tenths = g_config.offOnClose ? 100 : 50;
+    for (int i = 0; i < tenths && g_driver.state() != DriverHost::State::kStopped; ++i) Sleep(100);
     const bool stuck = g_driver.state() != DriverHost::State::kStopped;
     DestroyUiContext(g_logWin);
     DestroyUiContext(g_main);

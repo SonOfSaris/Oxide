@@ -137,6 +137,24 @@ inline bool Sha256(const uint8_t* p, size_t n, uint8_t out[32]) {
     return Digest(Cng().sha256.get(), nullptr, 0, {{p, n}}, out);
 }
 
+// The name Microsoft's driver gives a controller in its list of allowed ones,
+// as in "{9a1f053b-...}": the first 16 bytes, as a GUID, of a SHA-256 over a
+// fixed text with its ending zero and the certificate. Of a v2 certificate it
+// takes the first 256 bytes, of a v1 one everything. Read from xboxgip.sys and
+// devauthe.sys 10.0.19041.5794. Empty if the hash fails.
+inline std::string MicrosoftName(const uint8_t* cert, size_t len, int version) {
+    static const char kText[] = "{6d49990a-6713-46e6-bacf-c1a3527fd839}";
+    if (version == 2) len = (std::min)(len, size_t(256));
+    std::vector<uint8_t> all(kText, kText + sizeof kText);
+    all.insert(all.end(), cert, cert + len);
+    uint8_t h[32];
+    if (!Sha256(all.data(), all.size(), h)) return {};
+    char b[40];
+    snprintf(b, sizeof b, "{%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x}", h[3], h[2], h[1],
+             h[0], h[5], h[4], h[7], h[6], h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]);
+    return b;
+}
+
 // gip_auth_compute_prf: TLS 1.2's P_SHA256 with the label prepended to the seed.
 //   A(1) = HMAC(key, label + seed), A(i+1) = HMAC(key, A(i))
 //   output = HMAC(key, A(1) + label + seed) + HMAC(key, A(2) + label + seed) + ...
@@ -371,6 +389,8 @@ public:
             return;
         }
         case kClientCertificate:
+            // The length from the packet's own header: nothing after the certificate counts.
+            microsoftName_ = MicrosoftName(body, (std::min)(bodyLen, uint32_t(d[8] << 8 | d[9])), 1);
             return OnCertificate(body, bodyLen);
         case kClient2Certificate: {
             if (bodyLen < kClient2CertLen) {
@@ -382,6 +402,7 @@ public:
                      reinterpret_cast<const char*>(body), reinterpret_cast<const char*>(body + 140),
                      reinterpret_cast<const char*>(body + 172));
             Log(b);
+            microsoftName_ = MicrosoftName(body, bodyLen, 2);
             Request(kClient2Pubkey, kClient2PubkeyLen);
             return;
         }
@@ -399,6 +420,8 @@ public:
     int version() const { return version_; }
     const uint8_t* sessionKey() const { return sessionKey_; }
     const std::string& error() const { return error_; }
+    // The controller's name in Microsoft's list (MicrosoftName), once its certificate is in.
+    const std::string& microsoftName() const { return microsoftName_; }
 
 private:
     bool ResetTranscript() {
@@ -598,7 +621,7 @@ private:
     SendFn send_;
     LogFn log_;
     State state_ = State::kRunning;
-    std::string error_;
+    std::string error_, microsoftName_;
     int version_ = 1;
     uint8_t lastSent_ = 0;
     BCRYPT_HASH_HANDLE transcript_ = nullptr;
@@ -693,6 +716,14 @@ inline bool SelfTest() {
         ec = false;
     }
     check("ECDH P-256: both sides agree, secret byte order", ec && !memcmp(hashA, hashB, 32));
+
+    // Against values from an independent implementation (Python's hashlib and uuid).
+    uint8_t sample[512] = {};
+    for (int i = 0; i < 256; ++i) sample[i] = uint8_t(i);
+    check("Microsoft's name for a controller, v2 (256 bytes count)",
+          MicrosoftName(sample, sizeof sample, 2) == "{3e374ddf-b1c6-a9ac-a311-cf9110697d7e}");
+    check("Microsoft's name for a controller, v1 (all bytes count)",
+          MicrosoftName(sample, sizeof sample, 1) == "{f9946ee4-dc21-a1c2-cabe-bdfeea9f6c44}");
     return all;
 }
 

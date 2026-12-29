@@ -1598,7 +1598,8 @@ public:
 
     void SetRumbleTest(RumbleTest t) { rumbleTest_ = t; }
     // Run the security handshake with each controller (xone's auth), so its
-    // sub-devices, such as the headset jack, show up. Off by default.
+    // sub-devices, such as the headset jack, show up, and so that Microsoft's
+    // driver lets it in later (TellMicrosoft). Off by default.
     void SetAuth(bool on) { auth_ = on; }
     // Also start the headset jack's audio and play a quiet test tone
     // (StartJackAudio). Needs the handshake, so it turns that on too.
@@ -2111,14 +2112,15 @@ public:
     // A controller that associated but never sent a GIP packet; one that works
     // announces itself within a second. On 2026-12-27 and 28 this happened
     // twice, each time as a controller associated while pairing was on, with no
-    // pairing request seen. The chip still held received frames when the driver
-    // stopped, which it doesn't after a working session, and the controller
-    // stayed like that for as long as the driver ran. It worked after the
-    // driver was started again, with no replug. xone drops such controllers too.
+    // pairing request seen, and it stayed like that for as long as the driver
+    // ran. It worked after the driver was started again, with no replug. xone
+    // drops such controllers too.
     //
-    // So it is dropped and told so, to associate again. If the chip is holding
-    // frames back, or it is the second stall in a row, the driver has to start
-    // again; not while another controller is connected, which that would cut off.
+    // So it is dropped and told so, to associate again. If the chip also has
+    // received frames waiting, or it is the second stall in a row, the driver
+    // has to start again; not while another controller is connected, which that
+    // would cut off. Waiting frames alone are no fault: a chip that let every
+    // sender's frames in, as it does for pairing, had some with no stall.
     void StalledCheck(ULONGLONG now) {
         for (const auto& kv : clients_) {
             if (kv.second.spoke || now - kv.second.connectedAt < kStalledMs) continue;
@@ -2128,7 +2130,7 @@ public:
             ++stalls_;
             printf("  %s STALLED: %s associated %d s ago and has sent nothing since%s; dropping it so that it can "
                    "connect again\n", Now().c_str(), MacText(mac.data()).c_str(), int(kStalledMs / 1000),
-                   held ? ", and the chip holds received frames back" : "");
+                   held ? ", and received frames are waiting in the chip" : "");
             RemoveClient(wcid);
             Disassociate(mac.data());
             if (clients_.empty() && stallRestart_ && (held || stalls_ >= 2)) radioStalled_ = true;
@@ -2745,7 +2747,10 @@ private:
         if (remembered >= 0 && next != remembered)
             printf("  %-32s %u, where a controller last connected, is %.1f%% busy\n", "", channels_[remembered].index,
                    busy[remembered]);
-        return TuneTo(next);  // also when staying: the survey left the radio elsewhere
+        if (!TuneTo(next)) return false;  // also when staying: the survey left the radio elsewhere
+        // The beacon was written before the survey and named the channel before
+        // it: on 2026-12-28 the radio was on 149 and its beacon said 165.
+        return WriteBeacon(pairing_);
     }
 
     bool SetWowTraffic(uint32_t traffic) {
@@ -3233,6 +3238,37 @@ private:
         printf("  %s AUTH wcid %u: session key loaded into the chip: %s\n", Now().c_str(), wcid,
                c.keyLoaded ? "ok" : Err().c_str());
         if (c.keyLoaded) ++authOk_;
+        TellMicrosoft(wcid, c);
+    }
+
+    // Puts a controller on the list of those Microsoft's driver lets in, as
+    // that driver does itself for one paired with it. It takes the adapter over
+    // when we end, and the controller then connects to it. One that isn't on
+    // the list is turned away and forgets its pairing with the adapter, so it
+    // doesn't connect to us any more either until it is paired again. Seen on
+    // 2026-12-28, with a controller only ever paired with us.
+    void TellMicrosoft(uint8_t wcid, const Client& c) {
+        const std::string& name = c.auth->microsoftName();
+        if (name.empty() || !c.vid) return;
+        const char* what = "Microsoft's driver isn't installed";
+        LSTATUS s = ERROR_SUCCESS;
+        HKEY service = nullptr;
+        if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\xboxgip", 0, KEY_READ, &service)) {
+            const std::wstring path = L"allowlist\\" + std::wstring(name.begin(), name.end());
+            HKEY key = nullptr;
+            what = "it was there already";
+            if (RegOpenKeyExW(service, path.c_str(), 0, KEY_READ, &key)) {
+                const DWORD ids = DWORD(c.vid) << 16 | c.pid;
+                s = RegCreateKeyExW(service, path.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr);
+                if (!s) s = RegSetValueExW(key, L"VID&PID", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&ids), sizeof ids);
+                what = "added";
+            }
+            if (key) RegCloseKey(key);
+            RegCloseKey(service);
+        }
+        if (s) printf("  %s MICROSOFT'S LIST: wcid %u could not be added (error %ld): it will need pairing again after "
+                      "Microsoft's driver has had the adapter\n", Now().c_str(), wcid, long(s));
+        else printf("  %s MICROSOFT'S LIST of allowed controllers: wcid %u: %s\n", Now().c_str(), wcid, what);
     }
 
     // xone_dongle_enable_client_encryption: the controller asks to switch
