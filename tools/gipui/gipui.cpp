@@ -4,8 +4,8 @@
 // Adapter driver. (gipui is its working name, kept by the exe, this source and
 // the settings file.) It runs the driver (tools/gipdongle/driver.h) on a
 // worker thread and shows:
-//   - along the top: our driver, starting and stopping it, the radio's figures,
-//     and the headphones' controls under them; the logo and the name are in
+//   - along the top: our driver, starting and stopping it, and
+//     the headphones' controls under that; the logo and the name are in
 //     the corner. It takes the adapter over by itself while it runs,
 //     moving it to WinUSB (through gipbind) and starting our driver, and the
 //     helper service (tools/gipsvc) gives it back to Microsoft's driver when
@@ -17,7 +17,8 @@
 //     drawings of their buttons, triggers and sticks, in each one's colour.
 //     Drag one onto a slot. Customize names it, sets its colour, and shows
 //     its details, tests, power off and settings;
-//   - the log, in a window of its own (Show log, bottom left), with its
+//   - the log, in a window of its own (Show log, bottom left) under the radio's
+//     figures and what the headphones play, with its
 //     newest line beside that button for 20 s;
 //   - themes after the major consoles (Theme, bottom right), for both
 //     windows;
@@ -3277,6 +3278,12 @@ std::string OutputLabel() {
     return "the picked device (not available)";
 }
 
+// Headphones are on and Automatic finds no device that plays nowhere, so the
+// headsets get a copy of Windows' output.
+bool NoDummyDevice() {
+    return g_config.headphones && g_config.headphonesDevice.empty() && g_ui.outputsListed && g_ui.automatic.id.empty();
+}
+
 // Sends the headphones settings to the driver.
 void PostHeadphones() {
     bool on = g_config.headphones, copy = g_config.headphonesCopy;
@@ -3293,8 +3300,9 @@ const char* const kCopyLabel = "Copy: Speakers keep playing";
 // driver plays the same sound on the speakers. The jack needs the security
 // handshake, which starts for each controller when this is on.
 // Two rows of the top bar, their controls starting at `labelW` as the rows
-// above do: the two checkboxes; then the device, and what is playing.
-void DrawAudioRows(const RadioView& rv, bool running, float labelW) {
+// above do: the two checkboxes; then the device, in the warning colour if none
+// fits. What is playing is in the log window.
+void DrawAudioRows(float labelW) {
     if (!g_ui.outputsListed) ListOutputs();  // once, for the label
     const ImGuiStyle& st = ImGui::GetStyle();
     ImGui::AlignTextToFramePadding();
@@ -3323,7 +3331,10 @@ void DrawAudioRows(const RadioView& rv, bool running, float labelW) {
     ImGui::TextDisabled("Using dummy device:");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(std::max(120 * U(), ticksEnd - ImGui::GetCursorScreenPos().x));  // ends level with Copy
-    if (ImGui::BeginCombo("##hpdevice", OutputLabel().c_str())) {
+    ImGui::PushStyleColor(ImGuiCol_Text, Vec(NoDummyDevice() ? T().warn : T().text));
+    const bool open = ImGui::BeginCombo("##hpdevice", OutputLabel().c_str());
+    ImGui::PopStyleColor();
+    if (open) {
         if (ImGui::IsWindowAppearing()) ListOutputs();
         if (ImGui::Selectable(AutomaticLabel().c_str(), g_config.headphonesDevice.empty()) &&
             !g_config.headphonesDevice.empty()) {
@@ -3355,25 +3366,6 @@ void DrawAudioRows(const RadioView& rv, bool running, float labelW) {
         ImGui::SetTooltip("The controllers' own output, one that plays nowhere. Windows switches to it while a\n"
                           "headset plays, so the speakers play only with Copy on. Automatic picks the quickest one:\n"
                           "Steam's virtual output if nothing listens to it, else Voicemeeter VAIO3 Input.");
-
-    std::string status;  // what is playing, or what is wrong
-    bool trouble = false;
-    if (g_config.headphones && g_config.headphonesDevice.empty() && g_ui.automatic.id.empty()) {
-        status = "nothing found that plays nowhere: copying Windows' output; pick a device";
-        trouble = true;
-    } else if (running && rv.headphones && !rv.headphonesSource.empty()) {
-        status = !rv.headphonesSwitched          ? rv.headphonesSource
-                 : rv.headphonesSpeakers.empty() ? "playing in the headsets only"
-                                                 : "playing in the headsets and on " + rv.headphonesSpeakers;
-    }
-    if (!status.empty()) {
-        ImGui::SameLine();
-        const float room = ImGui::GetContentRegionAvail().x;
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(Vec(trouble ? T().warn : T().muted), "%s", status.c_str());
-        if (ImGui::IsItemHovered() && ImGui::CalcTextSize(status.c_str()).x > room)  // cut off: show it whole
-            ImGui::SetTooltip("%s", status.c_str());
-    }
 }
 
 // The app's logo as a texture `height` pixels tall, and its width (defined with
@@ -3502,9 +3494,9 @@ void TakeOverStep() {
     }
 }
 
-// The top bar. From the left: our driver's row, and under it the radio's
-// figures while it runs, or what is wrong while it is stopped; under those, the
-// headphones' two rows; at the right, the logo.
+// The top bar. From the left: our driver's row, and under it
+// what is wrong while it is stopped, if anything; then the headphones' two
+// rows; at the right, the logo. The radio's figures are in the log window.
 void DrawTopBar(const RadioView& rv, bool running) {
     const AdapterStatus a = g_adapter.Get();
     const DriverHost::State st = g_driver.state();
@@ -3517,9 +3509,9 @@ void DrawTopBar(const RadioView& rv, bool running) {
     const ImGuiStyle& style = ImGui::GetStyle();
     const ImVec2 start = ImGui::GetCursorPos();
     const std::string err = g_driver.error();
-    // What is wrong while stopped, a row each. Two at once push the audio down a row.
+    // What is wrong while stopped, a row each. They push the audio down.
     const bool unplugged = a.known && !a.present, refused = g_guard == GuardState::kRefused;
-    const int audioRow = stopped && refused && (unplugged || !err.empty()) ? 3 : 2;
+    const int audioRow = 1 + (stopped && (unplugged || !err.empty()) ? 1 : 0) + (stopped && refused ? 1 : 0);
     const float rowH = ImGui::GetFrameHeight() + style.ItemSpacing.y;
     const float barH = rowH * float(audioRow + 2) - style.ItemSpacing.y;
     const float brandW = DrawBrand();
@@ -3588,13 +3580,7 @@ void DrawTopBar(const RadioView& rv, bool running) {
                               "again; quitting won't wait for the stuck call.");
     }
 
-    if (running) {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("Radio");
-        ImGui::SameLine(labelW);
-        ImGui::TextDisabled("channel %u, %s, %d associations, %d GIP sent, %d game rumbles", rv.channel,
-                            MacText(rv.addr.data()).c_str(), rv.associations, rv.gipSent, rv.rumblesForwarded);
-    } else if (stopped) {  // the rows below say what is wrong, if anything, a row each
+    if (stopped) {  // the rows below say what is wrong, if anything, a row each
         auto say = [&](const std::string& text) {
             ImGui::AlignTextToFramePadding();
             ImGui::SetCursorPosX(labelW);
@@ -3620,7 +3606,7 @@ void DrawTopBar(const RadioView& rv, bool running) {
         }
     }
     ImGui::SetCursorPos(ImVec2(0, rowH * float(audioRow)));
-    DrawAudioRows(rv, running, labelW);
+    DrawAudioRows(labelW);
     ImGui::EndChild();
     ImGui::SetCursorPos(ImVec2(start.x, start.y + barH + style.ItemSpacing.y));
 }
@@ -3759,6 +3745,45 @@ void DrawUi() {
 // own so the main window fits without scrolling
 // ---------------------------------------------------------------------------
 
+// The two rows above the log's buttons: the radio's figures, and what the
+// headphones play. Always two, so that the log doesn't move.
+void DrawLogStatus() {
+    RadioView rv;
+    std::vector<ControllerView> cs;
+    std::array<SlotView, kSlots> sv = {};
+    const bool running = g_driver.Snapshot(&rv, &cs, &sv);  // its own: the main window may be minimized
+    const float labelW = ImGui::GetStyle().WindowPadding.x + ImGui::CalcTextSize("Radio").x +
+                         ImGui::GetStyle().ItemSpacing.x * 2;
+    auto row = [labelW](const char* label, const std::string& text, bool trouble) {
+        ImGui::TextDisabled("%s", label);
+        ImGui::SameLine(labelW);
+        const float room = ImGui::GetContentRegionAvail().x;
+        ImGui::TextColored(Vec(trouble ? T().warn : T().muted), "%s", text.c_str());
+        if (ImGui::IsItemHovered() && ImGui::CalcTextSize(text.c_str()).x > room)  // cut off: show it whole
+            ImGui::SetTooltip("%s", text.c_str());
+    };
+    std::string radio = "driver not running";
+    if (running) {
+        char b[160];
+        snprintf(b, sizeof b, "channel %u, %s, %d associations, %d GIP sent, %d game rumbles", unsigned(rv.channel),
+                 MacText(rv.addr.data()).c_str(), rv.associations, rv.gipSent, rv.rumblesForwarded);
+        radio = b;
+    }
+    row("Radio", radio, false);
+
+    const bool trouble = NoDummyDevice();
+    std::string audio = "nothing playing in the headsets";
+    if (trouble)
+        audio = "nothing found that plays nowhere: copying Windows' output; pick a device";
+    else if (!g_config.headphones)
+        audio = "headphones off";
+    else if (running && rv.headphones && !rv.headphonesSource.empty())
+        audio = !rv.headphonesSwitched          ? rv.headphonesSource
+                : rv.headphonesSpeakers.empty() ? "playing in the headsets only"
+                                                : "playing in the headsets and on " + rv.headphonesSpeakers;
+    row("Audio", audio, trouble);
+}
+
 void DrawLogWindow() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
@@ -3766,6 +3791,7 @@ void DrawLogWindow() {
     ImGui::Begin("log", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_NoBringToFrontOnFocus);
+    DrawLogStatus();
     static std::vector<int> shown;
     shown.clear();
     for (size_t i = 0; i < g_ui.log.size(); ++i)

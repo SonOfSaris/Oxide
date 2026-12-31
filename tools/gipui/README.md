@@ -60,7 +60,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 
 **Top right corner:** the logo with the name under it, together as tall as three of the top bar's rows. The logo is the icon's largest picture, scaled down by gipui itself so that it stays sharp; the name is in Segoe UI Semibold.
 
-**Top bar:** the driver's, the radio's and the audio's rows on the left, and the logo on the right. There is no row for the adapter: Oxide moves it to our driver by itself.
+**Top bar:** the driver's and the audio's rows on the left, and the logo on the right. There is no row for the adapter: Oxide moves it to our driver by itself.
 - **Driver:**
   - **Start**, **Stop**, and **Stop and turn controllers off**. **Start** moves the adapter to WinUSB first if it is on Microsoft's driver; meanwhile the row says **taking the adapter over...**.
   - Hovering over **Driver** says that Microsoft's driver comes back when Oxide closes.
@@ -71,13 +71,11 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   - **A radio that passes on nonsense** ([why](../gipdongle/README.md#starting-the-firmware-demo-and-radio)) makes the driver start again by itself, which resets the adapter's chip, if no controller is connected. If that fails twice in a row, the driver stops and says to unplug the adapter and plug it back in, rather than looking ready while no controller can connect.
   - **A controller whose connection stalls** (it associated, but sent nothing for 6 s) is dropped so that it can connect again. If the adapter's chip is what is stuck, the driver starts again by itself, unless another controller is connected, and pairing goes on if it was on ([how](../gipdongle/README.md#starting-the-firmware-demo-and-radio)).
   - **quiet** beside **running**: the adapter has received nothing for 30 s, which is normal on a quiet channel. If a controller won't connect, Stop and then Start resets the adapter.
-- **Radio:** its channel, address and counts, while the driver runs.
-- **Audio,** under the radio's row: **Headphones: Send audio to headphone jack** sends what Windows plays to every controller's headset jack ([gipdongle's headphones](../gipdongle/README.md#headphones---headphones)). Its two checkboxes are on the first row, the device on the second.
+- **Audio,** under the driver's row: **Headphones: Send audio to headphone jack** sends what Windows plays to every controller's headset jack ([gipdongle's headphones](../gipdongle/README.md#headphones---headphones)). Its two checkboxes are on the first row, the device on the second.
   - **Using dummy device:** the controllers' own output device, one that plays nowhere. While a headset plays, Windows' output switches to it, so the speakers play only with Copy on. Windows' volume keys then set the headsets' volume. When the last headset stops, the output goes back.
     - **Automatic,** the default, picks the quickest device that plays nowhere: Steam's virtual output if nothing listens to it, or else *Voicemeeter VAIO3 Input*, which standard Voicemeeter and Banana have no strip for. The list shows what it picked. The headsets' volume carries over when the device changes.
-    - If nothing fits (neither is there, or Potato is running, which plays VAIO3), it says so in red, and the headsets get a copy of Windows' output until a device is picked.
+    - If nothing fits (neither is there, or Potato is running, which plays VAIO3), the device turns the warning colour, the log window says why, and the headsets get a copy of Windows' output until a device is picked.
   - **Copy: Speakers keep playing:** the driver plays the same sound on the speakers. Turning it on or off doesn't touch the headsets' sound ([how](../gipdongle/README.md#headphones---headphones)).
-  - Beside the device: where the sound is playing, or what is being recorded while no headset plays.
 
 **Virtual slots:** four cards. Each one is one of Windows' built-in virtual Xbox controllers.
 - **Virtual pads are always on** while the driver runs. A switch used to turn them off, which left the controllers connected but invisible to games; to keep one controller out of games, use **Unassign** on its slot. The old `bridge=` line in `gipui.ini` is ignored.
@@ -142,6 +140,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 
 **Bottom row:**
 - **Show log,** at the left, with the log's newest line beside it until it is 20 s old, when it fades out. It opens the log in a window of its own, which can filter the log and copy it, and shows errors in its warning colour.
+  - **Above its buttons** are two rows. **Radio** has the channel, the adapter's address and counts, while the driver runs. **Audio** says where the sound is playing, or what is being recorded while no headset plays.
   - **The log is also kept in a file:** `%ProgramData%\XboxControllerCustom\oxide-log.txt`, so it is still there after Oxide closes. The run before is in `oxide-log.old.txt`, and so is the first part of a run that passes 20 MB. It has the controllers' radio addresses and serial numbers, and stays on this PC.
 - **Fix doubled controllers,** at the right: SDL games list each controller once (see above). It is saved as `fixdoubled=` in `gipui.ini`.
 - **Controllers off on close,** beside it (on unless you untick it): the controllers turn off when Oxide quits. Hiding Oxide in the tray leaves them on. It is saved as `offonclose=` in `gipui.ini`. If Oxide crashes or is ended in Task Manager, it can't turn them off.
