@@ -58,12 +58,12 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 
 **Only one Oxide runs at a time,** since only one can use the adapter. Starting it again opens the one already running, from the tray too.
 
-**Top right corner:** the logo with the name under it, together as tall as the headphones' block, three rows. The logo is the icon's largest picture, scaled down by gipui itself so that it stays sharp; the name is in Segoe UI Semibold.
+**Top right corner:** the logo with the name under it, together as tall as three of the top bar's rows. The logo is the icon's largest picture, scaled down by gipui itself so that it stays sharp; the name is in Segoe UI Semibold.
 
-**Top bar:** our driver's rows on the left, then the headphones' block, then the logo. There is no row for the adapter: Oxide moves it to our driver by itself.
-- **Our driver:**
+**Top bar:** the driver's, the radio's and the audio's rows on the left, and the logo on the right. There is no row for the adapter: Oxide moves it to our driver by itself.
+- **Driver:**
   - **Start**, **Stop**, and **Stop and turn controllers off**. **Start** moves the adapter to WinUSB first if it is on Microsoft's driver; meanwhile the row says **taking the adapter over...**.
-  - Hovering over **Our driver** says that Microsoft's driver comes back when Oxide closes.
+  - Hovering over **Driver** says that Microsoft's driver comes back when Oxide closes.
   - **While it is stopped,** the rows under it say what is wrong, a row each:
     - **the adapter is not plugged in**: Oxide looks once a second, and takes the adapter over once it is plugged in, unless it was stopped.
     - why the driver stopped, if an error stopped it.
@@ -71,28 +71,29 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   - **A radio that passes on nonsense** ([why](../gipdongle/README.md#starting-the-firmware-demo-and-radio)) makes the driver start again by itself, which resets the adapter's chip, if no controller is connected. If that fails twice in a row, the driver stops and says to unplug the adapter and plug it back in, rather than looking ready while no controller can connect.
   - **A controller whose connection stalls** (it associated, but sent nothing for 6 s) is dropped so that it can connect again. If the adapter's chip is what is stuck, the driver starts again by itself, unless another controller is connected, and pairing goes on if it was on ([how](../gipdongle/README.md#starting-the-firmware-demo-and-radio)).
   - **quiet** beside **running**: the adapter has received nothing for 30 s, which is normal on a quiet channel. If a controller won't connect, Stop and then Start resets the adapter.
-  - **Pair**: lets a new controller pair for 60 s, as the adapter's own button does. Meanwhile the button reads **Pairing...**, and **Stop** under the mouse: a click ends the pairing early. Starting the driver does not pair: the radio starts on the channel where a controller last connected, so controllers paired before come straight back. If that channel is busy, it starts on a quieter one, and controllers follow in a few seconds. While running, it moves to a quieter channel when controllers report congestion, and they stay connected ([Channels](../gipdongle/README.md#channels)).
 - **Radio:** its channel, address and counts, while the driver runs.
-- **Headphones,** in a framed block of its own beside the logo: sends what Windows plays to every controller's headset jack ([gipdongle's headphones](../gipdongle/README.md#headphones---headphones)). Its two checkboxes are on the first row, the device on the second.
-  - **through:** the controllers' own output device, one that plays nowhere. While a headset plays, Windows' output switches to it, so the speakers play only with Copy on. Windows' volume keys then set the headsets' volume. When the last headset stops, the output goes back.
+- **Audio,** under the radio's row: **Headphones: Send audio to headphone jack** sends what Windows plays to every controller's headset jack ([gipdongle's headphones](../gipdongle/README.md#headphones---headphones)). Its two checkboxes are on the first row, the device on the second.
+  - **Using dummy device:** the controllers' own output device, one that plays nowhere. While a headset plays, Windows' output switches to it, so the speakers play only with Copy on. Windows' volume keys then set the headsets' volume. When the last headset stops, the output goes back.
     - **Automatic,** the default, picks the quickest device that plays nowhere: Steam's virtual output if nothing listens to it, or else *Voicemeeter VAIO3 Input*, which standard Voicemeeter and Banana have no strip for. The list shows what it picked. The headsets' volume carries over when the device changes.
     - If nothing fits (neither is there, or Potato is running, which plays VAIO3), it says so in red, and the headsets get a copy of Windows' output until a device is picked.
-  - **Copy: speakers keep playing:** the driver plays the same sound on the speakers. Turning it on or off doesn't touch the headsets' sound ([how](../gipdongle/README.md#headphones---headphones)).
-  - On the third row: where the sound is playing, or what is being recorded while no headset plays.
+  - **Copy: Speakers keep playing:** the driver plays the same sound on the speakers. Turning it on or off doesn't touch the headsets' sound ([how](../gipdongle/README.md#headphones---headphones)).
+  - Beside the device: where the sound is playing, or what is being recorded while no headset plays.
 
 **Virtual slots:** four cards. Each one is one of Windows' built-in virtual Xbox controllers.
-- **Virtual pads are always on** while the driver runs. A switch used to turn them off, which left the controllers connected but invisible to games; to keep one controller out of games, use **Unplug** on its slot. The old `bridge=` line in `gipui.ini` is ignored.
+- **Virtual pads are always on** while the driver runs. A switch used to turn them off, which left the controllers connected but invisible to games; to keep one controller out of games, use **Unassign** on its slot. The old `bridge=` line in `gipui.ini` is ignored.
 - **A new controller takes the first free slot.** This used to be a checkbox (**Auto-assign**); it is always on now, and a controller can be dragged to another slot afterwards.
 - **Slot 1 is XInput player 1,** slot 2 is player 2, and so on, whichever controller is turned on first ([how](../gipdongle/README.md#the-bridge-stage-4)). A controller in slot 2 is player 2 even on its own, so for a game that only listens to player 1, put it in slot 1.
 - **What games see:** while a controller feeds the slot, the card draws the slot's live XInput state in the controller's colour. Otherwise it draws the dashed outline of an empty port: the controller port of the theme's console ([Themes](#themes)).
 - **Plugging in:** drag a controller onto a slot. Drag from one slot to another to swap them; games see no disconnect (see [Swapping slots](#swapping-slots)).
 - **Keep:** keeps the slot's virtual pad while its controller is off, so games keep its player number.
-- **Unplug:** takes the controller out of the slot.
+- **Unassign:** takes the controller out of the slot.
 - **Recreate pads in slot order:** removes every pad and creates them again. It is only needed if another controller, one on a cable for example, had a slot's player number and is now gone.
 - **Wrong numbers put right by themselves:** if games see a slot on another slot's player number, the driver does what this button does, and the log says what games saw ([how](../gipdongle/README.md#the-bridge-stage-4)). Games see the controllers disconnect and come back once.
 - **Pads after Stop and Start:** Windows' pad library talks to its service over COM, and the pads' parent device lasts only as long as that connection. Oxide keeps COM running for as long as Oxide runs. Before, COM ended with the driver thread on Stop, the parent device went with it, and every pad made after Start was invisible to every game (14 December 2026). On quitting, Oxide unloads that library while COM still runs; left to the end, its cleanup crashed on every quit since 5 December.
   - **Not yet seen:** whether a clean quit also removes the parent device at once. A crashed Oxide's device stayed behind, and the next Oxide used it without trouble.
 - **An old pad in the way:** if a program still holds a pad from before, many games can't see the new ones. The driver notices and frees it, which takes a few seconds; the line above the slots says so. If it can't, the line turns into a warning and the log lists the programs to close ([why](../gipdongle/README.md#pads-only-some-games-see)).
+
+**Pair,** at the right above the controllers, lets a new controller pair for 60 s, as the adapter's own button does. Meanwhile the button reads **Pairing...**, and **Stop** under the mouse: a click ends the pairing early. Starting the driver does not pair: the radio starts on the channel where a controller last connected, so controllers paired before come straight back. If that channel is busy, it starts on a quieter one, and controllers follow in a few seconds. While running, it moves to a quieter channel when controllers report congestion, and they stay connected ([Channels](../gipdongle/README.md#channels)).
 
 **Controllers:** a 2 × 2 grid of large live drawings. It holds the connected controllers first, then the remembered ones, which are dimmed. The gears in a cell's top right corner open **Customize**, a dialog with five tabs:
 - **General:**
@@ -140,7 +141,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 **Colour.** Neither controller tested reports its colour. GIP has no documented field for it; the identify data and the extended capabilities reply carry none. So the colour is picked in Customize and kept by radio address. With a colour chosen, the sticks, D-pad and dark parts take shades of it; with none, the theme colours every part.
 
 **Bottom row:**
-- **Show log,** at the left, with the log's newest line beside it. It opens the log in a window of its own, which can filter the log and copy it, and shows errors in its warning colour.
+- **Show log,** at the left, with the log's newest line beside it until it is 20 s old, when it fades out. It opens the log in a window of its own, which can filter the log and copy it, and shows errors in its warning colour.
   - **The log is also kept in a file:** `%ProgramData%\XboxControllerCustom\oxide-log.txt`, so it is still there after Oxide closes. The run before is in `oxide-log.old.txt`, and so is the first part of a run that passes 20 MB. It has the controllers' radio addresses and serial numbers, and stays on this PC.
 - **Fix doubled controllers,** at the right: SDL games list each controller once (see above). It is saved as `fixdoubled=` in `gipui.ini`.
 - **Controllers off on close,** beside it (on unless you untick it): the controllers turn off when Oxide quits. Hiding Oxide in the tray leaves them on. It is saved as `offonclose=` in `gipui.ini`. If Oxide crashes or is ended in Task Manager, it can't turn them off.

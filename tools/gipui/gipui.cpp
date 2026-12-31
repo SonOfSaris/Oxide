@@ -4,21 +4,21 @@
 // Adapter driver. (gipui is its working name, kept by the exe, this source and
 // the settings file.) It runs the driver (tools/gipdongle/driver.h) on a
 // worker thread and shows:
-//   - along the top: our driver, starting and stopping it, and pairing; then
-//     the headphones' controls in a block of their own, and the logo and the
-//     name in the corner. It takes the adapter over by itself while it runs,
+//   - along the top: our driver, starting and stopping it, the radio's figures,
+//     and the headphones' controls under them; the logo and the name are in
+//     the corner. It takes the adapter over by itself while it runs,
 //     moving it to WinUSB (through gipbind) and starting our driver, and the
 //     helper service (tools/gipsvc) gives it back to Microsoft's driver when
 //     Oxide ends, however it ends;
 //   - a row of virtual slots, each one of Windows' built-in virtual Xbox
 //     controllers, showing what games see from it (its live XInput state) and
 //     the controller plugged into it. Drag between slots to swap;
-//   - the controllers, connected or remembered, in a 2 x 2 grid of large live
+//   - the controllers, with the Pair button, connected or remembered, in a 2 x 2 grid of large live
 //     drawings of their buttons, triggers and sticks, in each one's colour.
 //     Drag one onto a slot. Customize names it, sets its colour, and shows
 //     its details, tests, power off and settings;
 //   - the log, in a window of its own (Show log, bottom left), with its
-//     newest line beside that button;
+//     newest line beside that button for 20 s;
 //   - themes after the major consoles (Theme, bottom right), for both
 //     windows;
 //   - with Close to tray on, an icon beside the clock. Closing the window then
@@ -1538,7 +1538,7 @@ std::string DisplayName(const Mac& m) {
 // The main window: adapter and driver controls along the top, the virtual
 // slots in a row under them (each showing what games see), the controllers
 // below that (drag one onto a slot; Customize names it and shows its
-// details), and the newest log line along the bottom.
+// details), and the newest log line along the bottom, until it fades out.
 // ---------------------------------------------------------------------------
 
 static_assert(kSlots == 4, "the slot row is laid out for four slots");
@@ -1546,6 +1546,7 @@ static_assert(kSlots == 4, "the slot row is laid out for four slots");
 struct Ui {
     std::vector<std::string> log;  // everything printed, newest last
     size_t logSeen = 0;
+    ULONGLONG logAt = 0;  // when the newest line came (GetTickCount64)
     bool logOpen = false, logFollow = true;
     size_t connected = 0;  // controllers connected, as last counted (for the title)
     char logFilter[96] = {};
@@ -1604,7 +1605,7 @@ void PlugIn(int slot, const Mac& m) {
     g_driver.Post([slot, m](Radio& r) { r.AssignSlot(slot, true, m); });
 }
 
-void Unplug(int slot) {
+void Unassign(int slot) {
     Slot& cfg = g_config.slots[size_t(slot)];
     cfg.assigned = false;
     cfg.addr = {};
@@ -2009,7 +2010,7 @@ void DrawSlotCard(int i, const SlotView& v, bool running, ImVec2 size) {
                         : !running    ? "Driver stopped"
                         : live        ? "Live"
                         : kept        ? "Kept, waiting"
-                                      : "Waiting for it";
+                                      : "Waiting for controller";
     ImGui::PushID(i);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, Vec(T().card));
     ImGui::PushStyleColor(ImGuiCol_Border, Vec(cfg.assigned ? Mix(T().border, T().live, 0.45f) : T().border));
@@ -2068,7 +2069,7 @@ void DrawSlotCard(int i, const SlotView& v, bool running, ImVec2 size) {
     if (cfg.assigned) {
         const ImGuiStyle& st = ImGui::GetStyle();
         float rowW = ImGui::GetFrameHeight() + st.ItemInnerSpacing.x + ImGui::CalcTextSize("Keep").x + st.ItemSpacing.x +
-                     ImGui::CalcTextSize("Unplug").x + st.FramePadding.x * 2;
+                     ImGui::CalcTextSize("Unassign").x + st.FramePadding.x * 2;
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (ImGui::GetContentRegionAvail().x - rowW) / 2));
         bool reserve = cfg.reserve;
         if (ImGui::Checkbox("Keep", &reserve)) {
@@ -2079,7 +2080,7 @@ void DrawSlotCard(int i, const SlotView& v, bool running, ImVec2 size) {
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Keep this slot's virtual pad while its controller is off, so games keep its player number");
         ImGui::SameLine();
-        if (ImGui::Button("Unplug")) Unplug(i);
+        if (ImGui::Button("Unassign")) Unassign(i);
     }
     ImGui::EndChild();
     if (ImGui::BeginDragDropTarget()) {
@@ -2373,18 +2374,56 @@ void DrawEmptyCell(ImVec2 size) {
     DrawTextCentered(dl, p.x, size.x, p.y + size.y / 2 - ImGui::GetTextLineHeight() / 2, "No controller", MutedCol());
 }
 
+// Pair's labels share one width, or it would shrink away from under the mouse.
+float PairButtonWidth() { return ImGui::CalcTextSize("Pairing...").x + ImGui::GetStyle().FramePadding.x * 2; }
+
+// The Pair button: it starts 60 s of pairing, as the adapter's own button does.
+// While that runs it reads "Pairing...", or "Stop" under the mouse, and a click
+// ends it. Returns true when it is clicked.
+bool PairButton(bool pairing) {
+    // "Stop" waits until the mouse has left since the last click, so that it
+    // doesn't replace "Pair" the moment that is clicked.
+    static bool hovered = false, left = true;
+    if (!hovered) left = true;
+    const bool clicked = ImGui::Button(!pairing ? "Pair###pair" : hovered && left ? "Stop###pair" : "Pairing...###pair",
+                                       ImVec2(PairButtonWidth(), 0));
+    hovered = ImGui::IsItemHovered();  // for the next frame
+    if (clicked) left = false;
+    if (hovered && !pairing)
+        ImGui::SetTooltip("Lets a new controller pair for 60 seconds, as the adapter's own button does.");
+    return clicked;
+}
+
 // The controllers in a 2 x 2 grid (more rows if more are remembered), in the
-// same column as the slots.
-void DrawControllers(const std::vector<ControllerView>& cs, bool running) {
+// same column as the slots, with Pair at the right above them.
+void DrawControllers(const RadioView& rv, const std::vector<ControllerView>& cs, bool running) {
+    const ImGuiStyle& st = ImGui::GetStyle();
     ImGui::SeparatorText("Controllers");
     const float width = ColumnWidth(), left = ColumnLeft(width);
     ImGui::SetCursorPosX(left);
+    ImGui::AlignTextToFramePadding();
     if (!running)
-        ImGui::TextDisabled("Start our driver to see controllers connect.");
+        ImGui::TextDisabled("Start the driver to see controllers connect.");
     else if (cs.empty())
         ImGui::TextDisabled("No controllers connected. Turn one on, or press Pair to pair a new one.");
     else
         ImGui::TextDisabled("Drag a controller onto a slot. Its gears name it, set its colour and show its details.");
+
+    char pairing[32] = "";
+    if (running && rv.pairing) snprintf(pairing, sizeof pairing, "pairing, %d s left", rv.pairingSecondsLeft);
+    const float pairW = PairButtonWidth() + (pairing[0] ? ImGui::CalcTextSize(pairing).x + st.ItemSpacing.x : 0);
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), left + width - pairW));
+    if (pairing[0]) {
+        ImGui::TextColored(Vec(T().info), "%s", pairing);
+        ImGui::SameLine();
+    }
+    ImGui::BeginDisabled(g_driver.state() != DriverHost::State::kRunning);
+    if (PairButton(rv.pairing)) {
+        const bool on = !rv.pairing;
+        g_driver.Post([on](Radio& r) { r.TogglePairing(on); });
+    }
+    ImGui::EndDisabled();
 
     // Connected controllers first, then the ones we remember.
     std::vector<std::pair<Mac, const ControllerView*>> list;
@@ -2395,7 +2434,6 @@ void DrawControllers(const std::vector<ControllerView>& cs, bool running) {
         if (!connected) list.push_back({kv.first, nullptr});
     }
 
-    const ImGuiStyle& st = ImGui::GetStyle();
     const float gap = st.ItemSpacing.x;
     const size_t cells = std::max<size_t>(4, (list.size() + 1) / 2 * 2);
     const ImVec2 size((width - gap) / 2,
@@ -3246,31 +3284,22 @@ void PostHeadphones() {
     g_driver.Post([on, dev, copy](Radio& r) { r.SetHeadphones(on, dev, copy); });
 }
 
-const char* const kHeadphonesLabel = "Headphones: sound to the controllers' headset jacks";
-const char* const kCopyLabel = "Copy: speakers keep playing";
-
-// The headphones block's width: its two checkboxes side by side.
-float HeadphonesBlockWidth() {
-    const ImGuiStyle& st = ImGui::GetStyle();
-    auto box = [&st](const char* label) {
-        return ImGui::GetFrameHeight() + st.ItemInnerSpacing.x + ImGui::CalcTextSize(label).x;
-    };
-    return box(kHeadphonesLabel) + st.ItemSpacing.x * 2 + box(kCopyLabel) + st.WindowPadding.x * 2;
-}
+const char* const kHeadphonesLabel = "Headphones: Send audio to headphone jack";
+const char* const kCopyLabel = "Copy: Speakers keep playing";
 
 // Headphones: what Windows plays goes to every controller's headset jack.
 // Normally through the controllers' own output device, one that plays
 // nowhere, which Windows switches to while a headset plays; with "Copy", the
 // driver plays the same sound on the speakers. The jack needs the security
 // handshake, which starts for each controller when this is on.
-// A block of its own, of three rows: the two checkboxes, the device, and what
-// is playing.
-void DrawHeadphonesBlock(const RadioView& rv, bool running, ImVec2 size) {
+// Two rows of the top bar, their controls starting at `labelW` as the rows
+// above do: the two checkboxes; then the device, and what is playing.
+void DrawAudioRows(const RadioView& rv, bool running, float labelW) {
     if (!g_ui.outputsListed) ListOutputs();  // once, for the label
     const ImGuiStyle& st = ImGui::GetStyle();
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, Vec(T().card));
-    ImGui::BeginChild("headphones", size, ImGuiChildFlags_Borders,
-                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Audio");
+    ImGui::SameLine(labelW);
     if (ImGui::Checkbox(kHeadphonesLabel, &g_config.headphones)) {
         SaveConfig();
         PostHeadphones();
@@ -3287,11 +3316,13 @@ void DrawHeadphonesBlock(const RadioView& rv, bool running, ImVec2 size) {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("On: the speakers play along with the headsets. Windows' volume keys move both.\n"
                           "Off: only the headsets play. The headsets never notice the change.");
+    const float ticksEnd = ImGui::GetItemRectMax().x;
 
+    ImGui::SetCursorPosX(labelW);
     ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("through");
+    ImGui::TextDisabled("Using dummy device:");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(-FLT_MIN);  // the rest of the row
+    ImGui::SetNextItemWidth(std::max(120 * U(), ticksEnd - ImGui::GetCursorScreenPos().x));  // ends level with Copy
     if (ImGui::BeginCombo("##hpdevice", OutputLabel().c_str())) {
         if (ImGui::IsWindowAppearing()) ListOutputs();
         if (ImGui::Selectable(AutomaticLabel().c_str(), g_config.headphonesDevice.empty()) &&
@@ -3336,14 +3367,13 @@ void DrawHeadphonesBlock(const RadioView& rv, bool running, ImVec2 size) {
                                                  : "playing in the headsets and on " + rv.headphonesSpeakers;
     }
     if (!status.empty()) {
+        ImGui::SameLine();
         const float room = ImGui::GetContentRegionAvail().x;
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(Vec(trouble ? T().warn : T().muted), "%s", status.c_str());
         if (ImGui::IsItemHovered() && ImGui::CalcTextSize(status.c_str()).x > room)  // cut off: show it whole
             ImGui::SetTooltip("%s", status.c_str());
     }
-    ImGui::EndChild();
-    ImGui::PopStyleColor();
 }
 
 // The app's logo as a texture `height` pixels tall, and its width (defined with
@@ -3381,25 +3411,6 @@ float DrawBrand() {
     }
     dl->AddText(font, size, ImVec2(std::floor(left + (w - text.x) / 2), textY), ImGui::GetColorU32(ImGuiCol_Text), "Oxide");
     return w;
-}
-
-// The Pair button: it starts 60 s of pairing, as the adapter's own button does.
-// While that runs it reads "Pairing...", or "Stop" under the mouse, and a click
-// ends it. Returns true when it is clicked.
-bool PairButton(bool pairing) {
-    // Its labels share one width, or it would shrink away from under the mouse.
-    const float w = ImGui::CalcTextSize("Pairing...").x + ImGui::GetStyle().FramePadding.x * 2;
-    // "Stop" waits until the mouse has left since the last click, so that it
-    // doesn't replace "Pair" the moment that is clicked.
-    static bool hovered = false, left = true;
-    if (!hovered) left = true;
-    const bool clicked = ImGui::Button(!pairing ? "Pair###pair" : hovered && left ? "Stop###pair" : "Pairing...###pair",
-                                       ImVec2(w, 0));
-    hovered = ImGui::IsItemHovered();  // for the next frame
-    if (clicked) left = false;
-    if (hovered && !pairing)
-        ImGui::SetTooltip("Lets a new controller pair for 60 seconds, as the adapter's own button does.");
-    return clicked;
 }
 
 void StartDriver() {
@@ -3492,9 +3503,8 @@ void TakeOverStep() {
 }
 
 // The top bar. From the left: our driver's row, and under it the radio's
-// figures while it runs, or what is wrong while it is stopped; the headphones'
-// block; the logo. The block is the tallest, three rows in a frame, so the rows
-// and the logo start level with the block's own rows.
+// figures while it runs, or what is wrong while it is stopped; under those, the
+// headphones' two rows; at the right, the logo.
 void DrawTopBar(const RadioView& rv, bool running) {
     const AdapterStatus a = g_adapter.Get();
     const DriverHost::State st = g_driver.state();
@@ -3506,23 +3516,25 @@ void DrawTopBar(const RadioView& rv, bool running) {
     const ImVec4 warn = Vec(T().warn);
     const ImGuiStyle& style = ImGui::GetStyle();
     const ImVec2 start = ImGui::GetCursorPos();
-    const float rowsH = ImGui::GetFrameHeight() * 3 + style.ItemSpacing.y * 2;  // the block's three
-    const float barH = rowsH + style.WindowPadding.y * 2;
-    ImGui::SetCursorPosY(start.y + style.WindowPadding.y);
+    const std::string err = g_driver.error();
+    // What is wrong while stopped, a row each. Two at once push the audio down a row.
+    const bool unplugged = a.known && !a.present, refused = g_guard == GuardState::kRefused;
+    const int audioRow = stopped && refused && (unplugged || !err.empty()) ? 3 : 2;
+    const float rowH = ImGui::GetFrameHeight() + style.ItemSpacing.y;
+    const float barH = rowH * float(audioRow + 2) - style.ItemSpacing.y;
     const float brandW = DrawBrand();
-    const float blockW = HeadphonesBlockWidth();
-    // The rows get what the block and the logo leave, and are cut off there.
-    const float leftW = std::max(100 * U(), ImGui::GetWindowWidth() - style.WindowPadding.x - brandW - blockW -
-                                                style.ItemSpacing.x * 4 - start.x);
-    const float labelW = ImGui::CalcTextSize("Our driver").x + style.ItemSpacing.x * 2;
-    ImGui::SetCursorPos(ImVec2(start.x, start.y + style.WindowPadding.y));
-    ImGui::BeginChild("driver", ImVec2(leftW, rowsH), ImGuiChildFlags_None,
+    // The rows get what the logo leaves, and are cut off there.
+    const float leftW = std::max(100 * U(), ImGui::GetWindowWidth() - style.WindowPadding.x - brandW -
+                                                style.ItemSpacing.x * 2 - start.x);
+    const float labelW = ImGui::CalcTextSize("Driver").x + style.ItemSpacing.x * 2;
+    ImGui::SetCursorPos(start);
+    ImGui::BeginChild("driver", ImVec2(leftW, barH), ImGuiChildFlags_None,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground);
 
     ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("Our driver");
+    ImGui::TextDisabled("Driver");
     if (ImGui::IsItemHovered() && g_guard == GuardState::kHeld)
-        ImGui::SetTooltip("Oxide moves the adapter to our driver while it runs. When it closes, however it closes\n"
+        ImGui::SetTooltip("Oxide moves the adapter to its own driver while it runs. When it closes, however it closes\n"
                           "(Task Manager and shutdowns too), the helper service puts Microsoft's driver back.");
     ImGui::SameLine(labelW);
     const char* state = st == DriverHost::State::kRunning    ? "running"
@@ -3562,16 +3574,7 @@ void DrawTopBar(const RadioView& rv, bool running) {
         g_takeOver.off = true;
         g_driver.RequestStop(true);
     }
-    ImGui::SameLine();
-    if (PairButton(rv.pairing)) {
-        const bool on = !rv.pairing;
-        g_driver.Post([on](Radio& r) { r.TogglePairing(on); });
-    }
     ImGui::EndDisabled();
-    if (running && rv.pairing) {
-        ImGui::SameLine();
-        ImGui::TextColored(Vec(T().info), "pairing, %d s left", rv.pairingSecondsLeft);
-    }
     if (running && g_driver.BusyMs() > 1000) {  // the window shows its last copy meanwhile
         ImGui::SameLine();
         const char* call = g_padCall.load();
@@ -3599,27 +3602,26 @@ void DrawTopBar(const RadioView& rv, bool running) {
             ImGui::TextColored(warn, "%s", text.c_str());
             return ImGui::IsItemHovered() && ImGui::CalcTextSize(text.c_str()).x > room;  // cut off
         };
-        const std::string err = g_driver.error();
-        if (a.known && !a.present) {
+        if (unplugged) {
             say("the adapter is not plugged in");
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Oxide looks for the Xbox Wireless Adapter (USB ID 045E:02E6) once a second.");
         } else if (!err.empty() && say(err)) {
             ImGui::SetTooltip("%s", err.c_str());
         }
-        if (g_guard == GuardState::kRefused) {
+        if (refused) {
             say("not started by itself: " + g_guardWhy);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Oxide starts our driver by itself once the helper service has said it will put\n"
+                ImGui::SetTooltip("Oxide starts its driver by itself once the helper service has said it will put\n"
                                   "Microsoft's driver back when Oxide closes. But %s.\n"
                                   "Install it from an elevated terminal: gipsvc install\n"
                                   "Meanwhile Start works if the adapter is already on WinUSB (gipbind winusb).",
                                   g_guardWhy.c_str());
         }
     }
+    ImGui::SetCursorPos(ImVec2(0, rowH * float(audioRow)));
+    DrawAudioRows(rv, running, labelW);
     ImGui::EndChild();
-    ImGui::SetCursorPos(ImVec2(start.x + leftW + style.ItemSpacing.x * 2, start.y));
-    DrawHeadphonesBlock(rv, running, ImVec2(blockW, barH));
     ImGui::SetCursorPos(ImVec2(start.x, start.y + barH + style.ItemSpacing.y));
 }
 
@@ -3677,7 +3679,7 @@ void DrawUi() {
     // remembered than fit.
     const float bodyH = std::max(120 * U(), ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing());
     ImGui::BeginChild("controllers", ImVec2(0, bodyH));
-    DrawControllers(cs, running);
+    DrawControllers(rv, cs, running);
     ImGui::EndChild();
     // The bottom row: Show log and the log's newest line from the left; Fix
     // doubled controllers, Controllers off on close, Close to tray and Theme at the right, which the line
@@ -3691,7 +3693,9 @@ void DrawUi() {
     const float rightX = ImGui::GetWindowWidth() - style.WindowPadding.x - themeW - tickW("Close to tray") -
                          tickW("Controllers off on close") - tickW("Fix doubled controllers");
     if (ImGui::Button(g_ui.logOpen ? "Hide log" : "Show log")) g_ui.logOpen = !g_ui.logOpen;
-    if (!g_ui.log.empty()) {  // without the indent it has in the log
+    // The line fades out over a second once it is 20 s old. The log keeps it.
+    const float lineAlpha = std::clamp(21.0f - float(GetTickCount64() - g_ui.logAt) / 1000.0f, 0.0f, 1.0f);
+    if (!g_ui.log.empty() && lineAlpha > 0) {  // without the indent it has in the log
         const std::string& line = g_ui.log.back();
         const size_t from = line.find_first_not_of(' ');
         ImGui::SameLine();
@@ -3699,7 +3703,9 @@ void DrawUi() {
         const ImVec2 at = ImGui::GetCursorScreenPos();
         ImGui::PushClipRect(at, ImVec2(ImGui::GetWindowPos().x + rightX - style.ItemSpacing.x * 2,
                                        at.y + ImGui::GetFrameHeight()), true);
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, style.Alpha * lineAlpha);
         ImGui::TextDisabled("%s", from == std::string::npos ? "" : line.c_str() + from);
+        ImGui::PopStyleVar();
         ImGui::PopClipRect();
     }
     ImGui::SameLine();
@@ -3739,7 +3745,7 @@ void DrawUi() {
         g_ui.forgetPending = false;
         const Mac m = g_ui.forget;
         int s = SlotOf(m);
-        if (s >= 0) Unplug(s);
+        if (s >= 0) Unassign(s);
         g_config.models.erase(m);
         g_config.settings.erase(m);
         g_config.colors.erase(m);
@@ -4361,7 +4367,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         }
         if (done) break;
         TakeOverStep();
+        const size_t logBefore = g_ui.logSeen;
         g_log.Take(&g_ui.log, &g_ui.logSeen);
+        if (g_ui.logSeen != logBefore) g_ui.logAt = GetTickCount64();
         if (g_ui.log.size() > 5000) g_ui.log.erase(g_ui.log.begin(), g_ui.log.begin() + long(g_ui.log.size() - 5000));
 
         // Show or hide the log window as asked, between frames. It goes to the
