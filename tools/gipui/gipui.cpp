@@ -2268,9 +2268,10 @@ void DrawGearsIcon(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
 }
 
 // One cell of the controller grid: the controller as a large drawing in its
-// colour, which you drag onto a slot, with its nickname and battery under it.
-// In the top right corner two gears open Customize, with a headset's icon beside
-// them. A remembered controller that is off is dimmed, with only the gears.
+// colour, which you drag onto a slot, with its name and then its battery under
+// it. Its slot is in the top left corner. In the top right corner two gears open
+// Customize, with a headset's icon beside them. A remembered controller that is
+// off is dimmed, and says Off where the battery would be.
 void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
     const float u = U();
     const ImGuiStyle& st = ImGui::GetStyle();
@@ -2305,11 +2306,17 @@ void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
         if (ImGui::IsMouseHoveringRect(ImVec2(ctr.x - r, ctr.y - r), ImVec2(ctr.x + r, ctr.y + r)))
             ImGui::SetTooltip(c->headphonesPlaying ? "Headset: playing" : "Headset plugged in, not playing");
     }
+    // The top left corner: the slot it is assigned to, level with the gears.
+    const float lh = ImGui::GetTextLineHeight();
+    const int slot = SlotOf(m);
+    const std::string slotText = slot < 0 ? "No slot" : "Slot " + std::to_string(slot + 1);
+    dl->AddText(ImVec2(wp.x + start.x, std::floor(gear.y - lh / 2)), c && slot >= 0 ? TextCol() : MutedCol(),
+                slotText.c_str());
     ImGui::SetCursorPos(start);
 
-    // The drawing and the row under it, centred in the cell.
+    // The drawing and the two rows under it, the name and the battery, centred in the cell.
     const ImVec2 inner = ImGui::GetContentRegionAvail();
-    const float rowH = ImGui::GetFrameHeight();
+    const float rowH = lh * 2 + 3 * u;
     const float w =
         std::max(80 * u, std::min({inner.x, (inner.y - rowH - st.ItemSpacing.y) * kPadW / kPadH, 420 * u}));
     const float h = PadHeight(w);
@@ -2333,30 +2340,19 @@ void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
     }
     DrawPadAt(dl, p0, state, w, live, color);
 
-    // The row under it: the nickname, then the battery.
-    std::string name;
-    auto s = g_config.settings.find(m);
-    if (s != g_config.settings.end()) name = s->second.name;
-    if (!c) name = name.empty() ? "Off" : name + " (off)";
-    const Battery battery = BatteryOf(c);
-    const ImVec2 bs(battery.present ? 28 * u : 0, 14 * u);
-    const float nw = name.empty() ? 0 : ImGui::CalcTextSize(name.c_str()).x;
-    const float gap = name.empty() || !battery.present ? 0 : st.ItemSpacing.x;
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (inner.x - nw - gap - bs.x) / 2));
-    if (!name.empty()) {
-        ImGui::AlignTextToFramePadding();
-        if (c)
-            ImGui::TextUnformatted(name.c_str());
-        else
-            ImGui::TextDisabled("%s", name.c_str());
-        ImGui::SameLine(0, gap);
-    }
-    // The row keeps its place with nothing in it: without a nickname, there is
-    // nothing until the first battery report, or on its cable without batteries.
+    // Under it: the name (the nickname, or else the model), then the battery.
     const ImVec2 at = ImGui::GetCursorScreenPos();
-    ImGui::Dummy(ImVec2(bs.x, rowH));
+    DrawTextCentered(dl, wp.x + start.x, inner.x, at.y, Title(m, c).c_str(), c ? TextCol() : MutedCol());
+    const float y = at.y + lh + 3 * u;
+    if (!c) DrawTextCentered(dl, wp.x + start.x, inner.x, y, "Off", MutedCol());
+    // The row stays empty until the first battery report, or on its cable without batteries.
+    const Battery battery = BatteryOf(c);
     if (battery.present) {
-        DrawBatteryIcon(dl, ImVec2(at.x, at.y + (rowH - bs.y) / 2), bs, battery);
+        const ImVec2 bs(28 * u, 14 * u);
+        const ImVec2 b(wp.x + start.x + (inner.x - bs.x) / 2, y + (lh - bs.y) / 2);
+        DrawBatteryIcon(dl, b, bs, battery);
+        ImGui::SetCursorScreenPos(b);
+        ImGui::Dummy(bs);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip(battery.level ? "%s" : "%s. It can turn itself off within minutes.", battery.text.c_str());
     }

@@ -93,7 +93,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 
 **Pair,** at the right above the controllers, lets a new controller pair for 60 s, as the adapter's own button does. Meanwhile the button reads **Pairing...**, and **Stop** under the mouse: a click ends the pairing early. Starting the driver does not pair: the radio starts on the channel where a controller last connected, so controllers paired before come straight back. If that channel is busy, it starts on a quieter one, and controllers follow in a few seconds. While running, it moves to a quieter channel when controllers report congestion, and they stay connected ([Channels](../gipdongle/README.md#channels)).
 
-**Controllers:** a 2 × 2 grid of large live drawings. It holds the connected controllers first, then the remembered ones, which are dimmed. The gears in a cell's top right corner open **Customize**, a dialog with five tabs:
+**Controllers:** a 2 × 2 grid of large live drawings. It holds the connected controllers first, then the remembered ones, which are dimmed and say **Off**. Each has its slot in the top left corner (or **No slot**), and its name under the drawing: the nickname, or else the model. The gears in a cell's top right corner open **Customize**, a dialog with five tabs:
 - **General:**
   - a nickname;
   - **Rumble:** whether game rumble is passed on;
@@ -120,7 +120,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
   - slot;
   - how long it has been connected.
 
-**Battery.** A connected controller shows a small battery under its drawing, beside its nickname, as full as the level it reports. **Customize** shows the same as a bar.
+**Battery.** A connected controller shows a small battery under its name, as full as the level it reports. **Customize** shows the same as a bar.
 - **Four levels,** which is all a controller reports: critical (drawn at 5%), low (25%), medium (50%) and full.
 - **Learned from use:** Oxide times how long each level lasts, for each controller and kind of battery. After one set from full to empty, it shows a percentage and about how long is left ([how](../gipdongle/README.md#battery-profiles)). Hover over the battery, or open **Customize**.
 - **New batteries:** Oxide mostly sees by itself that they were changed or charged. **New or fully charged** in **Customize** tells it, which helps most with the first set. If the level is only one step up, it may just be that they rested, so Oxide waits for half an hour of use before it decides.
