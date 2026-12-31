@@ -2306,12 +2306,12 @@ void DrawControllerCell(const Mac& m, const ControllerView* c, ImVec2 size) {
         if (ImGui::IsMouseHoveringRect(ImVec2(ctr.x - r, ctr.y - r), ImVec2(ctr.x + r, ctr.y + r)))
             ImGui::SetTooltip(c->headphonesPlaying ? "Headset: playing" : "Headset plugged in, not playing");
     }
-    // The top left corner: the slot it is assigned to, level with the gears.
+    // The top left corner: the slot it is assigned to, if any, level with the gears.
     const float lh = ImGui::GetTextLineHeight();
     const int slot = SlotOf(m);
-    const std::string slotText = slot < 0 ? "No slot" : "Slot " + std::to_string(slot + 1);
-    dl->AddText(ImVec2(wp.x + start.x, std::floor(gear.y - lh / 2)), c && slot >= 0 ? TextCol() : MutedCol(),
-                slotText.c_str());
+    if (slot >= 0)
+        dl->AddText(ImVec2(wp.x + start.x, std::floor(gear.y - lh / 2)), c ? TextCol() : MutedCol(),
+                    ("Slot " + std::to_string(slot + 1)).c_str());
     ImGui::SetCursorPos(start);
 
     // The drawing and the two rows under it, the name and the battery, centred in the cell.
@@ -2422,7 +2422,8 @@ void DrawControllers(const RadioView& rv, const std::vector<ControllerView>& cs,
     }
     ImGui::EndDisabled();
 
-    // Connected controllers first, then the ones we remember.
+    // The ones in slots first, on or off, in slot order. Then the other connected
+    // controllers, then the others we remember.
     std::vector<std::pair<Mac, const ControllerView*>> list;
     for (const auto& c : cs) list.push_back({c.addr, &c});
     for (const auto& kv : g_config.models) {
@@ -2430,6 +2431,12 @@ void DrawControllers(const RadioView& rv, const std::vector<ControllerView>& cs,
         for (const auto& c : cs) connected = connected || c.addr == kv.first;
         if (!connected) list.push_back({kv.first, nullptr});
     }
+    auto order = [](const Mac& m) {
+        const int slot = SlotOf(m);
+        return slot < 0 ? int(kSlots) : slot;
+    };
+    std::stable_sort(list.begin(), list.end(),
+                     [&order](const auto& a, const auto& b) { return order(a.first) < order(b.first); });
 
     const float gap = st.ItemSpacing.x;
     const size_t cells = std::max<size_t>(4, (list.size() + 1) / 2 * 2);

@@ -93,7 +93,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 
 **Pair,** at the right above the controllers, lets a new controller pair for 60 s, as the adapter's own button does. Meanwhile the button reads **Pairing...**, and **Stop** under the mouse: a click ends the pairing early. Starting the driver does not pair: the radio starts on the channel where a controller last connected, so controllers paired before come straight back. If that channel is busy, it starts on a quieter one, and controllers follow in a few seconds. While running, it moves to a quieter channel when controllers report congestion, and they stay connected ([Channels](../gipdongle/README.md#channels)).
 
-**Controllers:** a 2 × 2 grid of large live drawings. It holds the connected controllers first, then the remembered ones, which are dimmed and say **Off**. Each has its slot in the top left corner (or **No slot**), and its name under the drawing: the nickname, or else the model. The gears in a cell's top right corner open **Customize**, a dialog with five tabs:
+**Controllers:** a 2 × 2 grid of large live drawings. The controllers in slots come first, on or off, in slot order; then the other connected ones, then the other remembered ones. Those that are off are dimmed and say **Off**. Each has its slot, if any, in the top left corner, and its name under the drawing: the nickname, or else the model. The gears in a cell's top right corner open **Customize**, a dialog with five tabs:
 - **General:**
   - a nickname;
   - **Rumble:** whether game rumble is passed on;
