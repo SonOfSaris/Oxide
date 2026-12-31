@@ -3380,16 +3380,23 @@ ImFont* MarkFont() {
 }
 
 // Draws the logo, with the name centred under it, at the window's right edge.
-// Together they are as tall as three of the top bar's rows. Returns the width
-// they take. Call it with the cursor at the first of those rows.
+// Together they fill the height from the top bar's first row to just above the
+// line under its three rows; the picture takes what the name leaves. They keep
+// that size when warnings make the bar taller. Returns the width they take.
+// Call it with the cursor at the first row.
 float DrawBrand() {
     const ImGuiStyle& style = ImGui::GetStyle();
-    const float logoH = std::floor(ImGui::GetFrameHeight() * 2 + style.ItemSpacing.y);
     const float top = std::floor(ImGui::GetCursorScreenPos().y);
     const float right = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - style.WindowPadding.x;
     ImFont* font = MarkFont();
     const float size = std::floor(ImGui::GetFontSize() * 1.45f);
     const ImVec2 text = font->CalcTextSizeA(size, FLT_MAX, 0, "Oxide");
+    // The line runs through the middle of the "Virtual slots" text, a spacing
+    // below the rows. The gap above it is about the window's own padding.
+    const float height = ImGui::GetFrameHeight() * 3 + style.ItemSpacing.y * 3 + ImGui::GetFontSize() / 2 - 6 * U();
+    const float nameH = std::floor(size * 0.8f);  // down to the letters' feet
+    // The picture's last rows hold only its shadow, so the name tucks up into them.
+    const float logoH = std::floor(height - nameH + size * 0.15f);
     int logoW = 0;
     const ImTextureID logo = LogoTexture(int(logoH), &logoW);
     const float w = std::max(float(logoW), text.x), left = std::floor(right - w);
@@ -3398,8 +3405,7 @@ float DrawBrand() {
     if (logo) {
         const float x = std::floor(left + (w - float(logoW)) / 2);
         dl->AddImage(logo, ImVec2(x, top), ImVec2(x + float(logoW), top + logoH));  // pixel for pixel
-        // The picture's last rows hold only its shadow, so the name tucks up into them.
-        textY = top + logoH - std::floor(size * 0.15f);
+        textY = std::floor(top + height - nameH);
     }
     dl->AddText(font, size, ImVec2(std::floor(left + (w - text.x) / 2), textY), ImGui::GetColorU32(ImGuiCol_Text), "Oxide");
     return w;

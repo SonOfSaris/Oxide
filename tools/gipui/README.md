@@ -58,7 +58,7 @@ The title keeps up while the window is minimized, so the taskbar shows it. The l
 
 **Only one Oxide runs at a time,** since only one can use the adapter. Starting it again opens the one already running, from the tray too.
 
-**Top right corner:** the logo with the name under it, together as tall as three of the top bar's rows. The logo is the icon's largest picture, scaled down by gipui itself so that it stays sharp; the name is in Segoe UI Semibold.
+**Top right corner:** the logo with the name under it, together filling the height of the top bar's three rows, down to the line under them. The logo is the icon's largest picture, scaled down by gipui itself so that it stays sharp; the name is in Segoe UI Semibold.
 
 **Top bar:** the driver's and the audio's rows on the left, and the logo on the right. There is no row for the adapter: Oxide moves it to our driver by itself.
 - **Driver:**
