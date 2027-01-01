@@ -18,12 +18,14 @@
 // Where the device has its own volume control (a USB DAC, Voicemeeter's
 // inputs), the recording is taken before it, so the volume and mute are
 // applied here. Where Windows does the volume in software (Steam's virtual
-// device), the recording already has it. Both were checked by measuring.
+// device), the recording already has it. Both were checked by measuring. The
+// mute is always applied here (mutegate.h).
 //
 // What waits between the recording and the jacks is in soundbuffer.h.
 #pragma once
 
 #include "../common/gip.h"
+#include "mutegate.h"
 #include "soundbuffer.h"
 
 #include <objbase.h>
@@ -849,11 +851,9 @@ private:
             BOOL muted = FALSE;
             float db = 0;
             if (vol && SUCCEEDED(vol->GetMute(&muted)) && SUCCEEDED(vol->GetMasterVolumeLevel(&db))) {
-                target = muted ? ((hardware & ENDPOINT_HARDWARE_SUPPORT_MUTE) ? 0.0f : 1.0f)
-                               : ((hardware & ENDPOINT_HARDWARE_SUPPORT_VOLUME) ? float(std::pow(10.0, db / 20.0)) : 1.0f);
+                target = (hardware & ENDPOINT_HARDWARE_SUPPORT_VOLUME) ? float(std::pow(10.0, db / 20.0)) : 1.0f;
                 volumeDb_ = muted ? kMutedDb : db;
-                plainTarget = muted ? 0.0f
-                              : (hardware & ENDPOINT_HARDWARE_SUPPORT_VOLUME)
+                plainTarget = (hardware & ENDPOINT_HARDWARE_SUPPORT_VOLUME)
                                   ? 1.0f
                                   : float(std::pow(10.0, std::min(-db, 60.0f) / 20.0));
                 speakers_.Follow(muted ? std::nanf("") : db);
@@ -869,6 +869,9 @@ private:
             if (tookOutput_) KeepLevel(openedId);
         };
 
+        // The mute, for the jacks and for the speakers: read for every packet,
+        // as 50 ms of a muted device's sound could be painfully loud.
+        MuteGate gate(rate), plainGate(rate);
         std::vector<float> in, plain;
         ULONGLONG nextCheck = GetTickCount64() + 1000;
         bool recording = false, first = true;
@@ -920,6 +923,13 @@ private:
                     plain[f * 2 + 1] = r * plainGain;
                 }
                 cap->ReleaseBuffer(frames);
+                BOOL muted = FALSE;
+                if (vol && SUCCEEDED(vol->GetMute(&muted))) {  // else: as it was
+                    gate.Set(muted != FALSE);
+                    plainGate.Set(muted != FALSE);
+                }
+                gate.Apply(in.data(), frames);
+                plainGate.Apply(plain.data(), frames);
                 std::lock_guard<std::mutex> lock(mu_);
                 buffer_.Write(in.data(), frames);
                 plain_.Write(plain.data(), frames);

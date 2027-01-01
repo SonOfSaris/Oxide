@@ -297,7 +297,8 @@ What Windows plays goes to every controller with headphones in its jack. gipui h
 
 **Volume.**
 - **Devices with hardware volume** (the FiiO USB DAC, Voicemeeter's inputs) are recorded before their volume and mute: the recorded level stayed at -37.8 dBFS whether the volume was 48% or 100%. There gipdongle applies the volume and mute itself. It reads them every 50 ms and eases a change in over about 5 ms, so there is no click.
-- **Devices without it** (Steam's) are recorded after their volume: 30% gave -48.2 dBFS and 100% gave -30.0. There gipdongle applies nothing more.
+- **Devices without it** (Steam's) are recorded after their volume: 30% gave -48.2 dBFS and 100% gave -30.0. There gipdongle applies no volume of its own.
+- **The mute is always applied here** ([`mutegate.h`](mutegate.h)), on every device. Until 2027-01-01 gipdongle left it to Windows on devices without hardware mute, and muting made the headsets much louder instead. The mute is read for every packet of sound, and nothing recorded while muted is let through.
 - **The level moves with the headsets.** `%ProgramData%\XboxControllerCustom\headphones-level.txt` keeps the device and volume they last played at. When they play through another device, its volume is set to that level, so a change of device never makes them louder. With nothing saved yet, VAIO3's volume is used, or else -18 dB (30%).
 - While the switch holds, Windows' volume keys set the headsets' volume. The jack's own speaker volume is the ceiling.
 - The jack's scale is steep. At 30 the headset was very quiet even with VAIO3 at -7.7 dB; at 100, VAIO3 at 20% to 30% (-24.4 to -18.2 dB) matched the speakers. Windows' volume at 100% is about 20 dB above that, so keep it low.
